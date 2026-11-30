@@ -10,7 +10,7 @@
 //!   under `output` (default `api/<domain>`), each item a section with its
 //!   signature and its doc comment, plus an index page listing the
 //!   modules. Doc comments are split into sections by
-//!   [`lsdocs_apidoc::docstring`] and their text parsed by the site's
+//!   [`lsdocs_apidoc::docstring`] and their text parsed by the project's
 //!   parser for the language's doc markup (`host/parse`), so Markdown or
 //!   reStructuredText in a docstring becomes real document nodes;
 //! - **declares the domain's directives and roles** (syntax extensions):
@@ -99,7 +99,7 @@ pub trait Language: Send + Sync + 'static {
 
     /// Extracts the API: the top-level items (usually modules), the files
     /// read, and problems found. `options` are the plugin's settings, as
-    /// its settings file has them; `root` is the site directory, which
+    /// its settings file has them; `root` is the project directory, which
     /// relative paths start from.
     fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String>;
 
@@ -397,7 +397,7 @@ impl<L: Language> Transformer for Api<L> {
         }
         if options.generate {
             let root = ctx
-                .site()
+                .project()
                 .root
                 .clone()
                 .map(PathBuf::from)
