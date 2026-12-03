@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/lsdocs/lsdocs-apidoc/compare/lsdocs-apidoc/v0.1.0...lsdocs-apidoc/v0.2.0) - 2026-12-03
+
+### Added
+
+- [**breaking**] unresolved references stay as PendingReference; items are ObjectTargets ([#16](https://github.com/lsdocs/lsdocs-apidoc/pull/16))
+
 ## [0.1.0](https://github.com/lsdocs/lsdocs-apidoc/releases/tag/lsdocs-apidoc/v0.1.0) - 2026-11-22
 
 ### Added
