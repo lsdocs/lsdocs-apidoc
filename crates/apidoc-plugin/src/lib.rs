@@ -721,3 +721,22 @@ fn split_top(text: &str) -> Vec<String> {
     }
     parts
 }
+
+/// The target an item of `kind` at `path` is linked to: its anchor, as an
+/// object of the language's domain (for inventories).
+fn object_target(
+    language: &impl Language,
+    kind: &lsdocs_apidoc::ItemKind,
+    path: &[String],
+    span: Option<lsdocs_plugin_sdk::doctree::Span>,
+) -> lsdocs_plugin_sdk::doctree::Node {
+    lsdocs_plugin_sdk::doctree::ObjectTarget {
+        span,
+        id: lsdocs_apidoc::anchor(language.domain(), path),
+        domain: language.domain().to_owned(),
+        kind: kind.objtype(language.domain()).to_owned(),
+        name: path.join(language.separator()),
+        display: None,
+    }
+    .into()
+}

@@ -7,9 +7,9 @@ use std::sync::{Mutex, PoisonError};
 use lsdocs_apidoc::docstring::{self, Docs, Entry};
 use lsdocs_apidoc::{Index, Item, anchor};
 use lsdocs_plugin_sdk::doctree::{
-    Admonition, Anchor, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm,
-    Document, Emphasis, Heading, InlineCode, Link, LinkTarget, List, ListItem, Node, Paragraph,
-    Section, Strong, text,
+    Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Document,
+    Emphasis, Heading, InlineCode, Link, LinkTarget, List, ListItem, Node, Paragraph, Section,
+    Strong, text,
 };
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use lsdocs_plugin_sdk::{Context, relative_path};
@@ -223,12 +223,8 @@ impl<'a, L: Language> Renderer<'a, L> {
         members: bool,
         index: &Index,
     ) -> Node {
-        let id = anchor(self.language.domain(), &item.path);
         let mut children = vec![
-            Node::Anchor(Anchor {
-                span: None,
-                id: id.clone(),
-            }),
+            crate::object_target(self.language, &item.kind, &item.path, None),
             self.signature(item),
         ];
         children.extend(self.documentation(item, page, parsed, index));
@@ -279,6 +275,13 @@ impl<'a, L: Language> Renderer<'a, L> {
             id: None,
             children: heading,
         })];
+        // The section's id, as an object (for inventories).
+        children.push(crate::object_target(
+            self.language,
+            &item.kind,
+            &item.path,
+            None,
+        ));
         if !item.kind.is_module() {
             children.push(self.signature(item));
         }
