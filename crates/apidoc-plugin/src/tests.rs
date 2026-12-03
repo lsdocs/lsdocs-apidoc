@@ -120,6 +120,7 @@ fn find<'a>(doc: &'a Document, id: &str) -> &'a Node {
         .find(|n| match n {
             Node::Section(s) => s.id.as_deref() == Some(id),
             Node::Anchor(a) => a.id == id,
+            Node::ObjectTarget(t) => t.id == id,
             _ => false,
         })
         .unwrap_or_else(|| panic!("no {id} in {doc:#?}"))
@@ -346,4 +347,78 @@ fn unknown_settings_are_errors() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(err.contains("`ouptut`"), "{err}");
     assert!(ok.is_ok(), "{ok:?}");
+}
+
+/// The one `PendingReference` in `doc`.
+fn pending(doc: &Document) -> &lsdocs_plugin_sdk::doctree::PendingReference {
+    let found: Vec<_> = doc
+        .descendants()
+        .filter_map(|n| match n {
+            Node::PendingReference(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{doc:#?}");
+    found[0]
+}
+
+#[tokio::test]
+async fn missing_role_target_is_a_pending_reference() {
+    let rst = ".. fk:module:: pkg
+
+See :fk:func:`os.path.join`.
+";
+    let out = build(&[("a.rst", rst)], json!({"items": items()})).await;
+    let (a, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let p = pending(a);
+    assert_eq!(
+        (p.domain.as_str(), p.role.as_str(), p.target.as_str()),
+        ("fk", "func", "os.path.join")
+    );
+    assert_eq!(p.scope, ["pkg"]);
+    assert!(!p.explicit);
+    assert!(
+        matches!(&p.children[..], [Node::InlineCode(c)] if c.value == "os.path.join()"),
+        "{p:?}"
+    );
+}
+
+#[tokio::test]
+async fn titled_missing_reference_is_explicit() {
+    let rst = "See :fk:func:`the joiner <os.path.join>`.
+";
+    let out = build(&[("a.rst", rst)], json!({"items": items()})).await;
+    let p = pending(&out[0].0);
+    assert!(p.explicit);
+    assert_eq!(p.target, "os.path.join");
+    assert_eq!(plain_text(&p.children), "the joiner");
+}
+
+#[tokio::test]
+async fn items_get_object_targets() {
+    let out = build(&[], json!({"items": items()})).await;
+    let (pkg, _) = &out[1];
+    // In the item's section, sharing its id.
+    let Node::Section(section) = find(pkg, "fk.pkg.helper") else {
+        panic!("{pkg:#?}")
+    };
+    let Node::ObjectTarget(t) = &section.children[1] else {
+        panic!("{section:#?}")
+    };
+    assert_eq!(t.id, "fk.pkg.helper");
+    assert_eq!(
+        (t.domain.as_str(), t.kind.as_str(), t.name.as_str()),
+        ("fk", "function", "pkg.helper")
+    );
+    assert_eq!(t.display, None);
+    // Hand-written descriptions too.
+    let rst = ".. fk:module:: pkg
+
+.. fk:function:: local(x: int) -> int
+";
+    let out = build(&[("a.rst", rst)], json!({"items": items()})).await;
+    let (a, _) = out.iter().find(|(d, _)| d.source == "a.rst").unwrap();
+    assert!(matches!(find(a, "fk.pkg"), Node::ObjectTarget(t) if t.kind == "module"));
+    assert!(matches!(find(a, "fk.pkg.local"), Node::ObjectTarget(t) if t.name == "pkg.local"));
 }

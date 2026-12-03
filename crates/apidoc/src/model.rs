@@ -102,6 +102,41 @@ impl ItemKind {
         )
     }
 
+    /// Sphinx's object type for items of this kind in `domain` (`py`,
+    /// `c`, `cpp`, `js`, ...), as inventories (`objects.inv`) name it.
+    pub fn objtype(&self, domain: &str) -> &str {
+        let c_like = matches!(domain, "c" | "cpp");
+        let py_like = matches!(domain, "py" | "js");
+        match self {
+            ItemKind::Module | ItemKind::Package => "module",
+            ItemKind::Namespace => "namespace",
+            ItemKind::Class => "class",
+            ItemKind::Struct if domain == "cpp" => "class",
+            ItemKind::Struct => "struct",
+            ItemKind::Union => "union",
+            ItemKind::Interface => "interface",
+            ItemKind::Trait => "trait",
+            ItemKind::Enum => "enum",
+            ItemKind::Variant if c_like => "enumerator",
+            ItemKind::Variant if py_like => "attribute",
+            ItemKind::Variant => "variant",
+            ItemKind::Function => "function",
+            ItemKind::Method | ItemKind::Constructor if c_like => "function",
+            ItemKind::Method | ItemKind::Constructor => "method",
+            ItemKind::Field | ItemKind::Constant | ItemKind::Variable if c_like => "member",
+            ItemKind::Field if py_like => "attribute",
+            ItemKind::Field => "field",
+            ItemKind::Property if domain == "js" => "attribute",
+            ItemKind::Property => "property",
+            ItemKind::Constant | ItemKind::Variable if py_like => "data",
+            ItemKind::Constant => "constant",
+            ItemKind::Variable => "variable",
+            ItemKind::TypeAlias => "type",
+            ItemKind::Macro => "macro",
+            ItemKind::Other(name) => name,
+        }
+    }
+
     /// Whether this is a kind of function.
     pub fn is_callable(&self) -> bool {
         matches!(
@@ -293,6 +328,26 @@ impl Item {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn objtypes_follow_sphinx_per_domain() {
+        let cases = [
+            (ItemKind::Function, "py", "function"),
+            (ItemKind::Method, "py", "method"),
+            (ItemKind::Field, "py", "attribute"),
+            (ItemKind::Constant, "py", "data"),
+            (ItemKind::Method, "cpp", "function"),
+            (ItemKind::Struct, "cpp", "class"),
+            (ItemKind::Struct, "c", "struct"),
+            (ItemKind::Variant, "c", "enumerator"),
+            (ItemKind::Field, "c", "member"),
+            (ItemKind::TypeAlias, "cpp", "type"),
+            (ItemKind::Other("concept".into()), "cpp", "concept"),
+        ];
+        for (kind, domain, objtype) in cases {
+            assert_eq!(kind.objtype(domain), objtype, "{kind:?} in {domain}");
+        }
+    }
 
     fn path(s: &str) -> Vec<String> {
         s.split('.').map(str::to_owned).collect()

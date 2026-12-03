@@ -2,10 +2,11 @@
 //! `module`, `auto`, and references.
 
 use lsdocs_apidoc::index::{Resolved, split_name};
-use lsdocs_apidoc::{Index, ItemKind, anchor};
-use lsdocs_plugin_sdk::doctree::{Anchor, Custom, Document, Node, Span, Text};
+use lsdocs_apidoc::{Index, ItemKind};
+use lsdocs_plugin_sdk::doctree::{Custom, Document, Node, PendingReference, Span, Text};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 use crate::render::{Renderer, api_item, code, link};
 use crate::{Language, State, warning};
@@ -182,10 +183,12 @@ fn expand(
             Some(Directive::Module { anchored }) => {
                 *scope = split_name(argument(c));
                 if anchored && !flag(c, "noindex") {
-                    out.push(Node::Anchor(Anchor {
-                        span: c.span,
-                        id: anchor(language.domain(), scope),
-                    }));
+                    out.push(crate::object_target(
+                        language,
+                        &ItemKind::Module,
+                        scope,
+                        c.span,
+                    ));
                 }
                 // A marker: references after it are in the module.
                 out.push(Node::Custom(Custom {
@@ -208,10 +211,9 @@ fn expand(
                 };
                 let mut children = Vec::new();
                 if !flag(c, "noindex") {
-                    children.push(Node::Anchor(Anchor {
-                        span: c.span,
-                        id: anchor(language.domain(), &item.path),
-                    }));
+                    children.push(crate::object_target(
+                        language, &item.kind, &item.path, c.span,
+                    ));
                 }
                 children.push(Node::CodeBlock(lsdocs_plugin_sdk::doctree::CodeBlock {
                     span: c.span,
@@ -377,6 +379,7 @@ fn role(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let (title, target) = split_title(raw);
+    let explicit = title.is_some();
     let (short, target) = match target.strip_prefix('~') {
         Some(rest) => (true, rest.to_owned()),
         None => (false, target),
@@ -423,7 +426,17 @@ fn role(
             *node.span_mut() = c.span;
             vec![node]
         }
-        None => vec![shown_node],
+        // Left for other resolvers (inventories); shown as is if none.
+        None => vec![Node::PendingReference(PendingReference {
+            span: c.span,
+            domain: language.domain().into(),
+            role: role.into(),
+            target,
+            scope: scope.to_vec(),
+            explicit,
+            attrs: BTreeMap::new(),
+            children: vec![shown_node],
+        })],
     })
 }
 
