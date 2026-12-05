@@ -33,12 +33,15 @@ documentation (https://lsdocs.github.io, "API documentation").
 - `collect` and `generate` run in `structure`, before every `resolve`
   hook: `collect` sees a page as parsed, so an object directive another
   plugin would remove in `resolve` (inside a false sphinx `only`, say) is
-  still indexed. `collect` does not read `documents`: object directives
+  still indexed, and a legacy (undeclared) transformer listed before
+  apidoc now runs after `collect`, so object directives it adds are not
+  indexed. `collect` does not read `documents`: object directives
   in pages other plugins generate are not indexed (the legacy plugin
   indexed those of generators listed before it).
-- The exports `apidoc-<domain>-described` and `apidoc-<domain>-index`
-  are named by domain, so two configured instances of one language
-  plugin clash at startup. The node kinds `custom:api-item` and
+- Two configured instances of one language plugin clash at startup:
+  their directive and role definitions clash, and so do the exports
+  `apidoc-<domain>-described` and `apidoc-<domain>-index`, named by
+  domain. The node kinds `custom:api-item` and
   `custom:api-kind` are shared by every language plugin, so each defines
   them as an override (the host logs which one wins at `info`).
 
