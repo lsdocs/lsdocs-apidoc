@@ -23,6 +23,24 @@ documentation (https://lsdocs.github.io, "API documentation").
   `std`'s `option` / `program`, `envvar` and `productionlist` / `token`
   (`py`, `c`, `cpp`, `js`, `rs` come with their language packages).
 - One page per module; no page per item.
+- Hook declarations (`apidoc-plugin`): `apply` writes anything (`any`),
+  since `auto` inserts doc comments parsed by the project's parsers, which
+  can hold any node kind; it is ordered against every hook of its stage.
+  It writes the roles, directives, links, pending references and object
+  targets that sphinx-addons, transform-links and ext-ref read, so it runs
+  before them whatever their order in the config (the legacy plugin ran
+  in config order).
+- `collect` and `generate` run in `structure`, before every `resolve`
+  hook: `collect` sees a page as parsed, so an object directive another
+  plugin would remove in `resolve` (inside a false sphinx `only`, say) is
+  still indexed. `collect` does not read `documents`: object directives
+  in pages other plugins generate are not indexed (the legacy plugin
+  indexed those of generators listed before it).
+- The exports `apidoc-<domain>-described` and `apidoc-<domain>-index`
+  are named by domain, so two configured instances of one language
+  plugin clash at startup. The node kinds `custom:api-item` and
+  `custom:api-kind` are shared by every language plugin, so each defines
+  them as an override (the host logs which one wins at `info`).
 
 ## TODO
 
