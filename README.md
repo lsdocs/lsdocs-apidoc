@@ -33,9 +33,7 @@ documentation (https://lsdocs.github.io, "API documentation").
 - `collect` and `generate` run in `structure`, before every `resolve`
   hook: `collect` sees a page as parsed, so an object directive another
   plugin would remove in `resolve` (inside a false sphinx `only`, say) is
-  still indexed, and a legacy (undeclared) transformer listed before
-  apidoc now runs after `collect`, so object directives it adds are not
-  indexed. `collect` does not read `documents`: object directives
+  still indexed. `collect` does not read `documents`: object directives
   in pages other plugins generate are not indexed (the legacy plugin
   indexed those of generators listed before it).
 - Two configured instances of one language plugin clash at startup:
