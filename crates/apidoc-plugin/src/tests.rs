@@ -5,7 +5,7 @@ use std::path::Path;
 use lsdocs_apidoc::{Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{Document, Node, plain_text};
 use lsdocs_plugin_sdk::protocol::{Diagnostic, InitializeParams, SiteInfo};
-use lsdocs_plugin_sdk::testing::{context_with_parsers, run_transform_in};
+use lsdocs_plugin_sdk::testing::{context_with_parsers, run_hooks_in};
 use serde_json::{Value, json};
 
 use super::{Extracted, Language, default_describe, default_signature, plugin, syntax};
@@ -112,7 +112,7 @@ async fn build(pages: &[(&str, &str)], options: Value) -> Vec<(Document, Vec<Dia
             lsdocs_parser_rst::plugin(),
         ],
     );
-    run_transform_in(&plugin, &ctx, documents).await.unwrap()
+    run_hooks_in(&plugin, &ctx, documents).await.unwrap()
 }
 
 fn find<'a>(doc: &'a Document, id: &str) -> &'a Node {
@@ -421,4 +421,178 @@ async fn items_get_object_targets() {
     let (a, _) = out.iter().find(|(d, _)| d.source == "a.rst").unwrap();
     assert!(matches!(find(a, "fk.pkg"), Node::ObjectTarget(t) if t.kind == "module"));
     assert!(matches!(find(a, "fk.pkg.local"), Node::ObjectTarget(t) if t.name == "pkg.local"));
+}
+
+/// The hook declarations and definitions, as written down in the PR
+/// description.
+#[test]
+fn declares_hooks() {
+    let plugin = plugin(Fake, "0.0.0");
+    let setup = lsdocs_plugin_sdk::testing::setup(&plugin, InitializeParams::default());
+    let capabilities = plugin.capabilities_for(&setup);
+    let describing: Vec<Value> = [
+        "function",
+        "class",
+        "method",
+        "attribute",
+        "property",
+        "data",
+        "exception",
+        "type",
+        "module",
+        "currentmodule",
+    ]
+    .iter()
+    .map(|d| json!({"node": format!("custom:fk:{d}")}))
+    .collect();
+    let mut applying = describing.clone();
+    applying.extend([
+        json!({"node": "custom:fk:auto"}),
+        json!({"node": "custom:role"}),
+        json!({"node": "custom:api-item"}),
+        json!({"export": "apidoc-fk-index"}),
+        json!({"documents": {}}),
+    ]);
+    assert_eq!(
+        serde_json::to_value(&capabilities.hooks).unwrap(),
+        json!([
+            {
+                "id": "collect",
+                "scope": "document",
+                "stage": "structure",
+                "reads": describing,
+                "writes": [{"export": "apidoc-fk-described"}]
+            },
+            {
+                "id": "generate",
+                "scope": "project",
+                "stage": "structure",
+                "reads": [{"export": "apidoc-fk-described"}],
+                "writes": [{"export": "apidoc-fk-index"}, {"documents": {}}]
+            },
+            {
+                "id": "apply",
+                "scope": "document",
+                "stage": "resolve",
+                "reads": applying,
+                "writes": [{"any": {}}]
+            }
+        ])
+    );
+    assert!(capabilities.cache.is_some());
+    let defines = serde_json::to_value(&capabilities.defines).unwrap();
+    assert_eq!(
+        defines["nodes"],
+        json!([
+            {"name": "custom:api-item", "override": true},
+            {"name": "custom:api-kind", "override": true}
+        ])
+    );
+    // The directives and roles are the syntax the legacy declaration gave
+    // (`syntax()`), none an override.
+    let names = |items: &Value| -> Vec<String> {
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&defines["directives"]),
+        [
+            "fk:function",
+            "fk:class",
+            "fk:method",
+            "fk:attribute",
+            "fk:property",
+            "fk:data",
+            "fk:exception",
+            "fk:type",
+            "fk:module",
+            "fk:currentmodule",
+            "fk:auto"
+        ]
+    );
+    let roles = [
+        "fk:func", "fk:meth", "fk:class", "fk:attr", "fk:data", "fk:mod", "fk:type", "fk:obj",
+    ];
+    assert_eq!(names(&defines["roles"]), roles);
+    let legacy = syntax(&Fake, false);
+    let definitions = |items: &Value| -> Vec<Value> { items.as_array().unwrap().clone() };
+    assert_eq!(
+        definitions(&defines["directives"]),
+        serde_json::to_value(&legacy.directives)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+    assert_eq!(
+        definitions(&defines["roles"]),
+        serde_json::to_value(&legacy.roles)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+
+    // With `primary`, the roles without their prefix too.
+    let setup = lsdocs_plugin_sdk::Setup::with_settings(
+        InitializeParams::default(),
+        json!({"primary": true}),
+    );
+    let defines = serde_json::to_value(plugin.capabilities_for(&setup).defines).unwrap();
+    let mut both: Vec<&str> = roles.to_vec();
+    both.extend([
+        "func", "meth", "class", "attr", "data", "mod", "type", "obj",
+    ]);
+    assert_eq!(names(&defines["roles"]), both);
+}
+
+/// The items a page describes by hand are found from pages `collect` is
+/// not sent (no object or module directive): their roles, and `auto`.
+#[tokio::test]
+async fn pages_collect_is_not_sent_still_resolve() {
+    let described = ".. fk:module:: pkg\n\n.. fk:function:: local(x: int) -> int\n";
+    let roles = "See {fk:func}`pkg.local` and {fk:func}`pkg.helper`.\n";
+    let auto = "```{fk:auto} pkg.helper\n```\n";
+    let out = build(
+        &[("a.rst", described), ("b.md", roles), ("c.md", auto)],
+        json!({"items": items()}),
+    )
+    .await;
+    let (b, diagnostics) = out.iter().find(|(d, _)| d.source == "b.md").unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(
+        links(&b.children),
+        [
+            "pkg.local() -> a.rst#fk.pkg.local",
+            "pkg.helper() -> api/fk/pkg.md#fk.pkg.helper"
+        ]
+    );
+    let (c, diagnostics) = out.iter().find(|(d, _)| d.source == "c.md").unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    find(c, "fk.pkg.helper");
+    let all: Vec<String> = c.children.iter().flat_map(codes).collect();
+    assert_eq!(all, ["helper(x: int)"]);
+}
+
+/// Generated pages go through `apply`: a directive of the domain in a doc
+/// comment is expanded there.
+#[tokio::test]
+async fn generated_pages_are_applied() {
+    let items = json!([{
+        "kind": "module",
+        "path": ["pkg"],
+        "docs": "The package.\n\n```{fk:function} extra(x)\nMore.\n```\n"
+    }]);
+    let out = build(&[], json!({"items": items})).await;
+    let (pkg, diagnostics) = out
+        .iter()
+        .find(|(d, _)| d.source == "api/fk/pkg.md")
+        .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(matches!(find(pkg, "fk.extra"), Node::ObjectTarget(_)));
+    assert_eq!(codes(&pkg.children[0]), ["extra(x)"]);
 }

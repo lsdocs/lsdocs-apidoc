@@ -125,9 +125,9 @@ pub(crate) async fn apply<L: Language>(
     let mut rendered = Vec::new();
     for (name, members, span, scope) in autos {
         let path = split_name(&name);
-        let found = state.items.get(&path).or_else(|| {
+        let found = state.item(&path).or_else(|| {
             match state.index.resolve(language.domain(), &name, &scope, None) {
-                Resolved::Found(entry) => state.items.get(&entry.path),
+                Resolved::Found(entry) => state.item(&entry.path),
                 _ => None,
             }
         });
