@@ -443,14 +443,39 @@ fn declares_hooks() {
         "currentmodule",
     ]
     .iter()
-    .map(|d| json!({"node": format!("custom:fk:{d}")}))
+    .map(|d| json!({"directive": format!("fk:{d}")}))
     .collect();
+    let described = json!({"collection": {
+        "name": "apidoc-fk-described",
+        "shape": {"record": {"path": {"list": "string"}, "kind": "any"}}
+    }});
+    let index = json!({"collection": {
+        "name": "apidoc-fk-index",
+        "shape": {"record": {"index": "any", "items": "any"}}
+    }});
+    let link_targets = json!({"collection": {
+        "name": "link-targets",
+        "shape": {"record": {
+            "domain": "string",
+            "kind": "string",
+            "name": "string",
+            "target": "target",
+            "title": {"optional": "inline"},
+            "priority": {"optional": "integer"}
+        }}
+    }});
     let mut applying = describing.clone();
+    applying.push(json!({"directive": "fk:auto"}));
+    applying.push(json!({"role": "fk:*"}));
+    applying.extend(
+        [
+            "func", "meth", "class", "attr", "data", "mod", "type", "obj",
+        ]
+        .map(|r| json!({"role": r})),
+    );
     applying.extend([
-        json!({"node": "custom:fk:auto"}),
-        json!({"node": "custom:role"}),
         json!({"node": "custom:api-item"}),
-        json!({"export": "apidoc-fk-index"}),
+        index.clone(),
         json!({"documents": {}}),
     ]);
     assert_eq!(
@@ -461,21 +486,21 @@ fn declares_hooks() {
                 "scope": "document",
                 "stage": "structure",
                 "reads": describing,
-                "writes": [{"export": "apidoc-fk-described"}]
+                "writes": [described]
             },
             {
                 "id": "generate",
                 "scope": "project",
                 "stage": "structure",
-                "reads": [{"export": "apidoc-fk-described"}],
-                "writes": [{"export": "apidoc-fk-index"}, {"documents": {}}]
+                "reads": [described],
+                "writes": [index, link_targets, {"documents": {}}]
             },
             {
                 "id": "apply",
                 "scope": "document",
                 "stage": "resolve",
                 "reads": applying,
-                "writes": [{"any": {}}]
+                "writes": [{"node": "*"}]
             }
         ])
     );
@@ -595,4 +620,61 @@ async fn generated_pages_are_applied() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert!(matches!(find(pkg, "fk.extra"), Node::ObjectTarget(_)));
     assert_eq!(codes(&pkg.children[0]), ["extra(x)"]);
+}
+
+/// `generate` adds every item, generated or described by hand, to
+/// `link-targets`, for the site's resolver.
+#[tokio::test]
+async fn items_are_link_targets() {
+    let plugin = plugin(Fake, "0.0.0");
+    let init = lsdocs_plugin_sdk::Setup::with_settings(
+        InitializeParams::default(),
+        json!({"items": items()}),
+    );
+    let ctx = context_with_parsers(
+        &plugin,
+        &init,
+        vec![
+            lsdocs_parser_markdown::myst::plugin(),
+            lsdocs_parser_rst::plugin(),
+        ],
+    );
+    let syntax = syntax(&Fake, false);
+    let (doc, _) = lsdocs_parser_rst::parse(
+        "a.rst",
+        ".. fk:module:: other\n\n.. fk:function:: local(x)\n",
+        None,
+        &syntax,
+    );
+    let run = lsdocs_plugin_sdk::testing::run(&plugin, &ctx, vec![doc])
+        .await
+        .unwrap();
+    let targets: Vec<Value> = run
+        .entries("link-targets")
+        .into_iter()
+        .map(|e| {
+            let v = e.value;
+            json!([
+                v["kind"],
+                v["name"],
+                v["target"]["document"],
+                v["target"]["anchor"]
+            ])
+        })
+        .collect();
+    let expect =
+        |kind: &str, name: &str, page: &str| json!([kind, name, page, format!("fk.{name}")]);
+    assert_eq!(
+        targets,
+        [
+            expect("module", "other", "a.rst"),
+            expect("function", "other.local", "a.rst"),
+            expect("module", "pkg", "api/fk/pkg.md"),
+            expect("class", "pkg.Greeter", "api/fk/pkg.md"),
+            expect("method", "pkg.Greeter.greet", "api/fk/pkg.md"),
+            expect("function", "pkg.helper", "api/fk/pkg.md"),
+            expect("module", "pkg.sub", "api/fk/pkg.sub.md"),
+            expect("constant", "pkg.sub.LIMIT", "api/fk/pkg.sub.md"),
+        ]
+    );
 }

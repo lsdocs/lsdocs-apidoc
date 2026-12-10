@@ -3,7 +3,9 @@
 
 use lsdocs_apidoc::index::{Resolved, split_name};
 use lsdocs_apidoc::{Index, ItemKind};
-use lsdocs_plugin_sdk::doctree::{Custom, Document, Node, PendingReference, Span, Text};
+use lsdocs_plugin_sdk::doctree::{
+    Custom, Directive as DirectiveNode, Document, Node, PendingReference, Span, Text,
+};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -35,24 +37,21 @@ fn directive(language: &impl Language, kind: &str) -> Option<Directive> {
     }
 }
 
-fn argument(c: &Custom) -> &str {
-    c.attrs
-        .get("argument")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
+fn argument(c: &DirectiveNode) -> &str {
+    c.argument.as_deref().unwrap_or_default()
 }
 
-fn flag(c: &Custom, name: &str) -> bool {
-    c.attrs.get("options").and_then(|o| o.get(name)).is_some()
+fn flag(c: &DirectiveNode, name: &str) -> bool {
+    c.options.contains_key(name)
 }
 
-fn option<'c>(c: &'c Custom, name: &str) -> Option<&'c str> {
-    c.attrs.get("options")?.get(name)?.as_str()
+fn option<'c>(c: &'c DirectiveNode, name: &str) -> Option<&'c str> {
+    c.options.get(name)?.as_str()
 }
 
 /// The scope an object directive's item is in: its `:module:` option, or
 /// the page's current scope.
-fn object_scope(c: &Custom, scope: &[String]) -> Vec<String> {
+fn object_scope(c: &DirectiveNode, scope: &[String]) -> Vec<String> {
     match option(c, "module") {
         Some(module) => split_name(module),
         None => scope.to_vec(),
@@ -72,11 +71,11 @@ pub(crate) fn described(
         out: &mut Vec<(Vec<String>, ItemKind)>,
     ) {
         for node in nodes {
-            let Node::Custom(c) = node else {
+            let Node::Directive(c) = node else {
                 walk(language, node.children(), scope, out);
                 continue;
             };
-            match directive(language, &c.kind) {
+            match directive(language, &c.name) {
                 Some(Directive::Module { anchored }) => {
                     *scope = split_name(argument(c));
                     if anchored && !flag(c, "noindex") {
@@ -126,14 +125,18 @@ pub(crate) async fn apply<L: Language>(
     for (name, members, span, scope) in autos {
         let path = split_name(&name);
         let found = state.item(&path).or_else(|| {
-            match state.index.resolve(language.domain(), &name, &scope, None) {
+            match state
+                .index
+                .0
+                .resolve(language.domain(), &name, &scope, None)
+            {
                 Resolved::Found(entry) => state.item(&entry.path),
                 _ => None,
             }
         });
         match found {
             Some(item) => {
-                rendered.push(renderer.auto(item, members, &page, &state.index).await);
+                rendered.push(renderer.auto(item, members, &page, &state.index.0).await);
             }
             None => {
                 diagnostics.push(warning(
@@ -152,7 +155,7 @@ pub(crate) async fn apply<L: Language>(
     let mut children = std::mem::take(&mut document.children);
     resolve_scoped(
         language,
-        &state.index,
+        &state.index.0,
         &mut children,
         &page,
         &mut Vec::new(),
@@ -171,7 +174,7 @@ fn expand(
 ) -> Vec<Node> {
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
-        let Node::Custom(c) = &mut node else {
+        let Node::Directive(c) = &mut node else {
             if let Some(children) = node.children_mut() {
                 let expanded = expand(language, std::mem::take(children), scope, diagnostics);
                 *children = expanded;
@@ -179,7 +182,7 @@ fn expand(
             out.push(node);
             continue;
         };
-        match directive(language, &c.kind) {
+        match directive(language, &c.name) {
             Some(Directive::Module { anchored }) => {
                 *scope = split_name(argument(c));
                 if anchored && !flag(c, "noindex") {
@@ -205,7 +208,7 @@ fn expand(
                 let Some(item) = language.describe(kind, argument(c), &outer) else {
                     diagnostics.push(warning(
                         c.span,
-                        format!("{}: cannot read the signature {:?}", c.kind, argument(c)),
+                        format!("{}: cannot read the signature {:?}", c.name, argument(c)),
                     ));
                     continue;
                 };
@@ -233,9 +236,17 @@ fn expand(
                 out.push(node);
             }
             Some(Directive::Auto) => {
-                c.kind = "api-auto".into();
-                c.attrs.insert("scope".into(), json!(scope));
-                out.push(node);
+                out.push(Node::Custom(Custom {
+                    span: c.span,
+                    kind: "api-auto".into(),
+                    attrs: [
+                        ("name".to_owned(), json!(argument(c))),
+                        ("members".to_owned(), json!(!flag(c, "no-members"))),
+                        ("scope".to_owned(), json!(scope)),
+                    ]
+                    .into(),
+                    children: Vec::new(),
+                }));
             }
             None => {
                 let children = std::mem::take(&mut c.children);
@@ -260,8 +271,15 @@ fn collect_autos(nodes: &[Node], out: &mut Vec<Auto>) {
                 .and_then(|s| serde_json::from_value(s.clone()).ok())
                 .unwrap_or_default();
             out.push((
-                argument(c).to_owned(),
-                !flag(c, "no-members"),
+                c.attrs
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                c.attrs
+                    .get("members")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
                 c.span,
                 scope,
             ));
@@ -359,13 +377,10 @@ fn role(
     scope: &[String],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Vec<Node>> {
-    let Node::Custom(c) = node else {
+    let Node::Role(c) = node else {
         return None;
     };
-    if c.kind != "role" {
-        return None;
-    }
-    let name = c.attrs.get("name")?.as_str()?;
+    let name = c.name.as_str();
     // `py:func`, or `func` where the domain is the primary one (such role
     // nodes exist only if declared).
     let role = name
@@ -373,11 +388,7 @@ fn role(
         .and_then(|r| r.strip_prefix(':'))
         .unwrap_or(name);
     let kinds = language.roles().into_iter().find(|(r, _)| r == role)?.1;
-    let raw = c
-        .attrs
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let raw = c.text.as_str();
     let (title, target) = split_title(raw);
     let explicit = title.is_some();
     let (short, target) = match target.strip_prefix('~') {
