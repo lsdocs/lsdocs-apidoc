@@ -8,8 +8,8 @@ use lsdocs_apidoc::docstring::{self, Docs, Entry};
 use lsdocs_apidoc::{Index, Item, anchor};
 use lsdocs_plugin_sdk::doctree::{
     Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Document,
-    Emphasis, Heading, InlineCode, Link, LinkTarget, List, ListItem, Node, Paragraph, Section,
-    Strong, text,
+    Emphasis, Heading, InlineCode, Link, LinkTarget, List, ListItem, Node, Paragraph, Role,
+    Section, Strong, text,
 };
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use lsdocs_plugin_sdk::{Context, relative_path};
@@ -422,17 +422,10 @@ impl<'a, L: Language> Renderer<'a, L> {
                 if i > 0 {
                     inlines.push(text(", "));
                 }
-                inlines.push(Node::Custom(Custom {
+                inlines.push(Node::Role(Role {
                     span: None,
-                    kind: "role".into(),
-                    attrs: [
-                        (
-                            "name".to_owned(),
-                            json!(format!("{}:obj", self.language.domain())),
-                        ),
-                        ("text".to_owned(), json!(name)),
-                    ]
-                    .into(),
+                    name: format!("{}:obj", self.language.domain()),
+                    text: name.clone(),
                     children: vec![text(name)],
                 }));
             }
@@ -601,6 +594,7 @@ pub(crate) fn link(from: &str, to: &str, anchor: Option<&str>, children: Vec<Nod
             document: Some(to.to_owned()),
             anchor: anchor.map(str::to_owned),
             label: None,
+            url: None,
         }),
         children,
     })
