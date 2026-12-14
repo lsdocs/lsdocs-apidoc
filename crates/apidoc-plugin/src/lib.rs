@@ -49,7 +49,7 @@
 //!   (domain, object type, qualified name, page and anchor), so the
 //!   site's resolver (transform-links) and inventories find them; and the
 //!   generated pages (`documents`).
-//! - `apply` (document, `draft`): expands the directives and resolves
+//! - `apply` (document, `edit`): expands the directives and resolves
 //!   the roles. It writes every node kind (`{"node": "*"}`): `auto`
 //!   inserts doc comments parsed by the project's parsers. Sent only
 //!   pages with one of the domain's directives, a role or an `api-item`.
@@ -57,9 +57,12 @@
 //!   `pending_reference` (domain, role, target, scope), for the site's
 //!   resolver to look up in `link-targets` (inventories of other sites).
 //!
-//! All three run in `draft`: they bring in content (the generated pages
-//! and the expanded directives), so every `edit` and `layout` hook
-//! (links, toc, nav, highlight, ...) sees it, whatever the config order.
+//! `collect` and `generate` run in `draft`: they bring in content, so
+//! every later hook sees the generated pages. `apply` runs in `edit`, so
+//! every language plugin's pages exist before any plugin's `apply` (a
+//! Python docstring may name a C function); it writes the links, pending
+//! references and object targets that transform-links and ext-ref read
+//! in that stage, so data flow runs it before them.
 
 mod domain;
 mod render;
@@ -432,7 +435,7 @@ pub fn plugin<L: Language>(language: L, version: &str) -> Plugin {
                 .fold(
                     directives
                         .iter()
-                        .fold(Hook::document("apply", Stage::Draft), |h, d| {
+                        .fold(Hook::document("apply", Stage::Edit), |h, d| {
                             h.reads_directive(d)
                         })
                         .reads_role(&domain_roles),

@@ -498,7 +498,7 @@ fn declares_hooks() {
             {
                 "id": "apply",
                 "scope": "document",
-                "stage": "draft",
+                "stage": "edit",
                 "reads": applying,
                 "writes": [{"node": "*"}]
             }
