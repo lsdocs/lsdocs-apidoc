@@ -26,13 +26,15 @@ documentation (https://lsdocs.github.io, "API documentation").
 - Hook declarations (`apidoc-plugin`): `apply` writes every node kind
   (`{"node": "*"}`), since `auto` inserts doc comments parsed by the project's parsers, which
   can hold any node kind; it is ordered against every hook of its stage.
+  It runs in `edit`, after every language plugin's `generate` (in
+  `draft`), so a role may name an item another language plugin documents.
   It writes the roles, directives, links, pending references and object
   targets that sphinx-addons, transform-links and ext-ref read, so it runs
   before them whatever their order in the config (the legacy plugin ran
   in config order).
-- `collect` and `generate` run in `structure`, before every `resolve`
+- `collect` and `generate` run in `draft`, before every `edit`
   hook: `collect` sees a page as parsed, so an object directive another
-  plugin would remove in `resolve` (inside a false sphinx `only`, say) is
+  plugin would remove in `edit` (inside a false sphinx `only`, say) is
   still indexed. `collect` does not read `documents`: object directives
   in pages other plugins generate are not indexed (the legacy plugin
   indexed those of generators listed before it).

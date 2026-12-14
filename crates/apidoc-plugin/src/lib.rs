@@ -39,17 +39,17 @@
 //!
 //! Its hooks, referenced as `apidoc-<domain>/<id>`:
 //!
-//! - `collect` (document, `structure`): the items each page describes by
+//! - `collect` (document, `draft`): the items each page describes by
 //!   hand (object and module directives), to the collection
 //!   `apidoc-<domain>-described`. Sent only pages with one of those
 //!   directives.
-//! - `generate` (project, `structure`): the index of every item and the
+//! - `generate` (project, `draft`): the index of every item and the
 //!   generated items, to the collection `apidoc-<domain>-index`; a
 //!   `link-targets` entry for every item, generated or described by hand
 //!   (domain, object type, qualified name, page and anchor), so the
 //!   site's resolver (transform-links) and inventories find them; and the
 //!   generated pages (`documents`).
-//! - `apply` (document, `resolve`): expands the directives and resolves
+//! - `apply` (document, `edit`): expands the directives and resolves
 //!   the roles. It writes every node kind (`{"node": "*"}`): `auto`
 //!   inserts doc comments parsed by the project's parsers. Sent only
 //!   pages with one of the domain's directives, a role or an `api-item`.
@@ -57,10 +57,12 @@
 //!   `pending_reference` (domain, role, target, scope), for the site's
 //!   resolver to look up in `link-targets` (inventories of other sites).
 //!
-//! Generating in `structure` puts the pages before every `resolve` and
-//! `decorate` hook related to them (links, toc, nav, highlight, ...), and
-//! `apply`, which writes the links, pending references and object targets
-//! those hooks read, comes before them by data flow.
+//! `collect` and `generate` run in `draft`: they bring in content, so
+//! every later hook sees the generated pages. `apply` runs in `edit`, so
+//! every language plugin's pages exist before any plugin's `apply` (a
+//! Python docstring may name a C function); it writes the links, pending
+//! references and object targets that transform-links and ext-ref read
+//! in that stage, so data flow runs it before them.
 
 mod domain;
 mod render;
@@ -395,13 +397,13 @@ pub fn plugin<L: Language>(language: L, version: &str) -> Plugin {
             defines(&*for_defines, primary)
         })
         .hook(
-            // In `structure`, with `generate`: generated documents belong
-            // there, and its pages then come before every `resolve` hook
+            // In `draft`, with `generate`: generated documents belong
+            // there, and its pages then come before every `edit` hook
             // related to them. Sent the pages with an object or module
             // directive: a page without one describes nothing.
             describing
                 .iter()
-                .fold(Hook::document("collect", Stage::Structure), |h, d| {
+                .fold(Hook::document("collect", Stage::Draft), |h, d| {
                     h.reads_directive(d)
                 })
                 .writes(&described),
@@ -411,7 +413,7 @@ pub fn plugin<L: Language>(language: L, version: &str) -> Plugin {
             },
         )
         .hook(
-            Hook::project("generate", Stage::Structure)
+            Hook::project("generate", Stage::Draft)
                 .reads(&described)
                 .writes(&index)
                 .writes(&LINK_TARGETS)
@@ -433,7 +435,7 @@ pub fn plugin<L: Language>(language: L, version: &str) -> Plugin {
                 .fold(
                     directives
                         .iter()
-                        .fold(Hook::document("apply", Stage::Resolve), |h, d| {
+                        .fold(Hook::document("apply", Stage::Edit), |h, d| {
                             h.reads_directive(d)
                         })
                         .reads_role(&domain_roles),
