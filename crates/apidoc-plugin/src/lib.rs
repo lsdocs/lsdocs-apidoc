@@ -39,17 +39,17 @@
 //!
 //! Its hooks, referenced as `apidoc-<domain>/<id>`:
 //!
-//! - `collect` (document, `draft`): the items each page describes by
+//! - `collect` (document, `generate`, priority 300): the items each page describes by
 //!   hand (object and module directives), to the collection
 //!   `apidoc-<domain>-described`. Sent only pages with one of those
 //!   directives.
-//! - `generate` (project, `draft`): the index of every item and the
+//! - `generate` (project, `generate`): the index of every item and the
 //!   generated items, to the collection `apidoc-<domain>-index`; a
 //!   `link-targets` entry for every item, generated or described by hand
 //!   (domain, object type, qualified name, page and anchor), so the
 //!   site's resolver (transform-links) and inventories find them; and the
 //!   generated pages (`documents`).
-//! - `apply` (document, `edit`): expands the directives and resolves
+//! - `apply` (document, `edit`, priority 300): expands the directives and resolves
 //!   the roles. It writes every node kind (`{"node": "*"}`): `auto`
 //!   inserts doc comments parsed by the project's parsers. Sent only
 //!   pages with one of the domain's directives, a role or an `api-item`.
@@ -57,12 +57,14 @@
 //!   `pending_reference` (domain, role, target, scope), for the site's
 //!   resolver to look up in `link-targets` (inventories of other sites).
 //!
-//! `collect` and `generate` run in `draft`: they bring in content, so
-//! every later hook sees the generated pages. `apply` runs in `edit`, so
-//! every language plugin's pages exist before any plugin's `apply` (a
-//! Python docstring may name a C function); it writes the links, pending
-//! references and object targets that transform-links and ext-ref read
-//! in that stage, so data flow runs it before them.
+//! `collect` and `generate` run in `generate`: they bring in content, so
+//! every later hook sees the generated pages. Every language plugin's
+//! `collect` (at 300) runs before any `generate` (at 500), so none indexes
+//! another's generated pages. `apply` runs in `edit`, so every language
+//! plugin's pages exist before any plugin's `apply` (a Python docstring
+//! may name a C function); it writes the links, pending references and
+//! object targets that transform-links and ext-ref read later in that
+//! stage, so it runs early (at 300).
 
 mod domain;
 mod render;
@@ -77,8 +79,8 @@ use lsdocs_apidoc::index::Entry;
 use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind, Param, ParamKind, Signature, Visibility};
 use lsdocs_plugin_sdk::doctree::{Document, LinkTarget};
 use lsdocs_plugin_sdk::hooks::{
-    Collection, DocumentOutput, Hook, InspectDocument, ProjectOutput, Rewrite, RewriteDocument,
-    RunProject,
+    Collection, DocumentOutput, Hook, InspectDocument, Priority, ProjectOutput, Rewrite,
+    RewriteDocument, RunProject,
 };
 use lsdocs_plugin_sdk::protocol::{
     ArgumentSyntax, ContentSyntax, Defines, Definition, Diagnostic, DirectiveSyntax,
@@ -397,15 +399,17 @@ pub fn plugin<L: Language>(language: L, version: &str) -> Plugin {
             defines(&*for_defines, primary)
         })
         .hook(
-            // In `draft`, with `generate`: generated documents belong
-            // there, and its pages then come before every `edit` hook
-            // related to them. Sent the pages with an object or module
-            // directive: a page without one describes nothing.
+            // In `generate`, with `generate`, so every later hook sees the
+            // generated pages. Early in the stage: every language
+            // plugin's `collect` runs before any `generate`, so none sees
+            // another's generated pages. Sent the pages with an object or
+            // module directive: a page without one describes nothing.
             describing
                 .iter()
-                .fold(Hook::document("collect", Stage::Draft), |h, d| {
-                    h.reads_directive(d)
-                })
+                .fold(
+                    Hook::document("collect", Stage::Generate).priority(Priority::EARLY),
+                    |h, d| h.reads_directive(d),
+                )
                 .writes(&described),
             Collect {
                 language: Arc::clone(&language),
@@ -413,7 +417,7 @@ pub fn plugin<L: Language>(language: L, version: &str) -> Plugin {
             },
         )
         .hook(
-            Hook::project("generate", Stage::Draft)
+            Hook::project("generate", Stage::Generate)
                 .reads(&described)
                 .writes(&index)
                 .writes(&LINK_TARGETS)
@@ -428,22 +432,23 @@ pub fn plugin<L: Language>(language: L, version: &str) -> Plugin {
             // Sent the pages with one of the domain's directives, a role
             // or a hand-placed item (whose scope its roles resolve in).
             // Writes every node kind: `auto` inserts doc comments parsed by
-            // the project's parsers, which may hold any. Reads the
-            // documents other hooks generate, the API pages among them.
+            // the project's parsers, which may hold any. Early in `edit`,
+            // before the hooks that read the links, pending references and
+            // object targets it writes.
             bare_roles
                 .iter()
                 .fold(
                     directives
                         .iter()
-                        .fold(Hook::document("apply", Stage::Edit), |h, d| {
-                            h.reads_directive(d)
-                        })
+                        .fold(
+                            Hook::document("apply", Stage::Edit).priority(Priority::EARLY),
+                            |h, d| h.reads_directive(d),
+                        )
                         .reads_role(&domain_roles),
                     |h, r| h.reads_role(r),
                 )
                 .reads_custom(&["api-item"])
                 .reads(&index)
-                .reads_documents()
                 .writes_all_nodes(),
             Apply { language, index },
         )

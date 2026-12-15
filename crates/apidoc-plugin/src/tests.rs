@@ -473,25 +473,22 @@ fn declares_hooks() {
         ]
         .map(|r| json!({"role": r})),
     );
-    applying.extend([
-        json!({"node": "custom:api-item"}),
-        index.clone(),
-        json!({"documents": {}}),
-    ]);
+    applying.extend([json!({"node": "custom:api-item"}), index.clone()]);
     assert_eq!(
         serde_json::to_value(&capabilities.hooks).unwrap(),
         json!([
             {
                 "id": "collect",
                 "scope": "document",
-                "stage": "draft",
+                "stage": "generate",
+                "priority": 300,
                 "reads": describing,
                 "writes": [described]
             },
             {
                 "id": "generate",
                 "scope": "project",
-                "stage": "draft",
+                "stage": "generate",
                 "reads": [described],
                 "writes": [index, link_targets, {"documents": {}}]
             },
@@ -499,6 +496,7 @@ fn declares_hooks() {
                 "id": "apply",
                 "scope": "document",
                 "stage": "edit",
+                "priority": 300,
                 "reads": applying,
                 "writes": [{"node": "*"}]
             }
