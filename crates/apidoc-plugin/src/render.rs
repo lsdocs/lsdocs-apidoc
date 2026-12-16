@@ -124,7 +124,10 @@ impl<'a, L: Language> Renderer<'a, L> {
             }
             let nodes = match self.ctx.parse(&self.format, page, &text).await {
                 Ok(result) => {
-                    for d in result.diagnostics {
+                    // Lint findings are about the doc comment's text as a
+                    // document of its own (no final newline, say): not
+                    // problems with the page, and their spans aren't in it.
+                    for d in result.diagnostics.into_iter().filter(|d| !d.lint) {
                         self.warn(format!("in a doc comment: {}", d.message));
                     }
                     result.document.children
