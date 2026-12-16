@@ -19,9 +19,10 @@ documentation (https://lsdocs.github.io, "API documentation").
 
 ## Known limitations
 
-- No extractor for the domains `rst` (`rst:directive`, `rst:role`) and
-  `std`'s `option` / `program`, `envvar` and `productionlist` / `token`
-  (`py`, `c`, `cpp`, `js`, `rs` come with their language packages).
+- The domains `std` and `rst` have no extractors: their directives and
+  roles (`option`, `envvar`, `productionlist`, `rst:directive`, ...) are
+  sphinx-addons', as Sphinx adds them to every build (`py`, `c`, `cpp`,
+  `js`, `rs` come with their language packages).
 - One page per module; no page per item.
 - Hook declarations (`apidoc-plugin`): `apply` writes every node kind
   (`{"node": "*"}`), since `auto` inserts doc comments parsed by the project's parsers, which
@@ -54,6 +55,4 @@ documentation (https://lsdocs.github.io, "API documentation").
 
 ## TODO
 
-- [ ] Extractors (or directives only) for the `rst` and remaining `std`
-      domains.
 - [ ] A page per item, for large APIs (the user's choice).
