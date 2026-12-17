@@ -129,13 +129,9 @@ impl<'a, L: Language> Renderer<'a, L> {
         if lines.is_empty() {
             return None;
         }
-        let file = Path::new(&location.file);
-        let source = match &self.ctx.project().root {
-            Some(root) if file.is_relative() => Path::new(root).join(file),
-            _ => file.to_path_buf(),
-        };
+        let source = origin_path(self.ctx.project().root.as_deref(), &location.file);
         Some(Origin {
-            source: source.to_string_lossy().into_owned(),
+            source,
             offset: lines[0],
             lines,
         })
@@ -517,6 +513,18 @@ impl<'a, L: Language> Renderer<'a, L> {
 
 /// `item` and the members shown with it: not submodules, which have
 /// pages of their own (their doc comments parsed there, once).
+/// The path of an item's file for an origin: `file` if absolute, or else
+/// joined to the project `root` with `/`, as both are written (a `\\` from
+/// `Path::join` on Windows would mix separators).
+pub(crate) fn origin_path(root: Option<&str>, file: &str) -> String {
+    match root {
+        Some(root) if !file.starts_with('/') && !Path::new(file).is_absolute() => {
+            format!("{}/{file}", root.trim_end_matches(['/', '\\']))
+        }
+        _ => file.to_owned(),
+    }
+}
+
 fn page_items(item: &Item) -> Vec<&Item> {
     let mut out = vec![item];
     for member in item.members.iter().filter(|m| !m.kind.is_module()) {

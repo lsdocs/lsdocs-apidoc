@@ -791,3 +791,19 @@ fn located_parser_errors_are_warnings() {
     };
     assert_eq!(crate::render::located(lint).severity, Severity::Error);
 }
+
+#[test]
+fn origin_paths_use_forward_slashes() {
+    use crate::render::origin_path;
+    assert_eq!(
+        origin_path(Some("C:/proj"), "src/pkg/__init__.py"),
+        "C:/proj/src/pkg/__init__.py"
+    );
+    assert_eq!(origin_path(Some("/proj/"), "src/a.rs"), "/proj/src/a.rs");
+    assert_eq!(
+        origin_path(Some("C:\\proj\\"), "src/a.rs"),
+        "C:\\proj/src/a.rs"
+    );
+    assert_eq!(origin_path(Some("/proj"), "/abs/a.rs"), "/abs/a.rs");
+    assert_eq!(origin_path(None, "src/a.rs"), "src/a.rs");
+}
