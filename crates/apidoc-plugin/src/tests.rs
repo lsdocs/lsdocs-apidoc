@@ -4,7 +4,7 @@ use std::path::Path;
 
 use lsdocs_apidoc::{Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{Document, Node, plain_text};
-use lsdocs_plugin_sdk::protocol::{Diagnostic, InitializeParams, SiteInfo};
+use lsdocs_plugin_sdk::protocol::{Diagnostic, InitializeParams, Severity, SiteInfo};
 use lsdocs_plugin_sdk::testing::{TestRun, context_with_parsers, run};
 use serde_json::{Value, json};
 
@@ -756,4 +756,38 @@ async fn same_text_two_places() {
     let mut starts: Vec<u32> = lint(&out).into_iter().map(|f| f.2).collect();
     starts.sort_unstable();
     assert_eq!(starts, [49, 97]);
+}
+
+#[tokio::test]
+async fn submodule_findings_are_reported_once() {
+    let docs = "Use see:fk:func:`helper` here.";
+    let items = json!([{
+        "kind": "module",
+        "path": ["pkg"],
+        "members": [{
+            "kind": "module",
+            "path": ["pkg", "sub"],
+            "docs": docs,
+            "docs_lines": [42],
+            "location": {"file": "src/pkg/sub.fk", "line": 1},
+        }],
+    }]);
+    let out = build_run(&[], json!({"items": items, "doc_format": "rst"})).await;
+    assert_eq!(lint(&out).len(), 1, "{:?}", lint(&out));
+}
+
+#[test]
+fn located_parser_errors_are_warnings() {
+    let error = Diagnostic {
+        severity: Severity::Error,
+        message: "SEVERE".into(),
+        ..Diagnostic::default()
+    };
+    assert_eq!(crate::render::located(error).severity, Severity::Warning);
+    let lint = Diagnostic {
+        severity: Severity::Error,
+        lint: true,
+        ..Diagnostic::default()
+    };
+    assert_eq!(crate::render::located(lint).severity, Severity::Error);
 }
