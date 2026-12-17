@@ -262,6 +262,12 @@ pub struct Item {
     /// markup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<String>,
+    /// Where each line of `docs` starts in `location`'s file: the byte
+    /// offset of the line's first kept character (after the comment
+    /// markers and indentation the extractor removed). Empty when unknown;
+    /// findings in the doc comment are then not reported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub docs_lines: Vec<u32>,
     /// Where it is defined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<Location>,
@@ -289,6 +295,7 @@ impl Item {
             bases: Vec::new(),
             visibility: Visibility::Public,
             docs: None,
+            docs_lines: Vec::new(),
             location: None,
             reexport_of: None,
             extra: BTreeMap::new(),
