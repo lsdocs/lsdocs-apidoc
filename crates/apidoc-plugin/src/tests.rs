@@ -5,7 +5,7 @@ use std::path::Path;
 use lsdocs_apidoc::{Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{Document, Node, plain_text};
 use lsdocs_plugin_sdk::protocol::{Diagnostic, InitializeParams, SiteInfo};
-use lsdocs_plugin_sdk::testing::{context_with_parsers, run_hooks_in};
+use lsdocs_plugin_sdk::testing::{TestRun, context_with_parsers, run};
 use serde_json::{Value, json};
 
 use super::{Extracted, Language, default_describe, default_signature, plugin, syntax};
@@ -82,6 +82,11 @@ fn items() -> Value {
 /// Parses `pages` with the plugin's syntax and runs the plugin over them,
 /// with the Markdown and reStructuredText parsers for `host/parse`.
 async fn build(pages: &[(&str, &str)], options: Value) -> Vec<(Document, Vec<Diagnostic>)> {
+    build_run(pages, options).await.documents
+}
+
+/// [`build`], with everything the hooks produced.
+async fn build_run(pages: &[(&str, &str)], options: Value) -> TestRun {
     let primary = options["primary"] == true;
     let syntax = syntax(&Fake, primary);
     let documents = pages
@@ -112,7 +117,7 @@ async fn build(pages: &[(&str, &str)], options: Value) -> Vec<(Document, Vec<Dia
             lsdocs_parser_rst::plugin(),
         ],
     );
-    run_hooks_in(&plugin, &ctx, documents).await.unwrap()
+    run(&plugin, &ctx, documents).await.unwrap()
 }
 
 fn find<'a>(doc: &'a Document, id: &str) -> &'a Node {
@@ -675,4 +680,80 @@ async fn items_are_link_targets() {
             expect("constant", "pkg.sub.LIMIT", "api/fk/pkg.sub.md"),
         ]
     );
+}
+
+/// A module whose one function has `docs` at `lines` of `src/pkg.fk`.
+fn located(docs: &str, lines: &[Vec<u32>]) -> Value {
+    let members: Vec<Value> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, at)| {
+            json!({
+                "kind": "function",
+                "path": ["pkg", format!("f{i}")],
+                "docs": docs,
+                "docs_lines": at,
+                "location": {"file": "src/pkg.fk", "line": 1},
+            })
+        })
+        .collect();
+    json!([{"kind": "module", "path": ["pkg"], "members": members}])
+}
+
+/// The lint diagnostics of `out`: code, source and span start.
+fn lint(out: &TestRun) -> Vec<(String, String, u32)> {
+    out.documents
+        .iter()
+        .flat_map(|(_, d)| d)
+        .chain(&out.project_diagnostics)
+        .filter(|d| d.lint)
+        .map(|d| {
+            (
+                d.code.clone().unwrap_or_default(),
+                d.source.clone().unwrap_or_default().replace('\\', "/"),
+                d.span.map_or(0, |s| s.start),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn doc_pieces_are_located_fragments() {
+    let docs = "Use see:fk:func:`helper` here.";
+    let out = build_run(
+        &[],
+        json!({"items": located(docs, &[vec![42]]), "doc_format": "rst"}),
+    )
+    .await;
+    let found = lint(&out);
+    assert_eq!(found.len(), 1, "{out:?}");
+    assert_eq!(found[0].0, "role-glued-to-text");
+    assert!(found[0].1.ends_with("src/pkg.fk"), "{found:?}");
+    assert_eq!(found[0].2, 42 + 7);
+    let fixes: usize = out.project_diagnostics.iter().map(|d| d.fixes.len()).sum();
+    assert_eq!(fixes, 0);
+}
+
+#[tokio::test]
+async fn unlocated_docs_are_not_linted() {
+    let docs = "Use see:fk:func:`helper` here.";
+    let out = build_run(
+        &[],
+        json!({"items": located(docs, &[vec![]]), "doc_format": "rst"}),
+    )
+    .await;
+    assert!(lint(&out).is_empty(), "{out:?}");
+}
+
+#[tokio::test]
+async fn same_text_two_places() {
+    let docs = "Use see:fk:func:`helper` here.";
+    let out = build_run(
+        &[],
+        json!({"items": located(docs, &[vec![42], vec![90]]), "doc_format": "rst"}),
+    )
+    .await;
+    let mut starts: Vec<u32> = lint(&out).into_iter().map(|f| f.2).collect();
+    starts.sort_unstable();
+    assert_eq!(starts, [49, 97]);
 }

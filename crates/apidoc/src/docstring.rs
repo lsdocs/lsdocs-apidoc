@@ -389,7 +389,8 @@ fn google_return(lines: &[&str]) -> Vec<Entry> {
 }
 
 /// A first line and continuation lines (any indentation) as one text,
-/// keeping paragraph breaks.
+/// keeping line and paragraph breaks (so each line can be found in the
+/// source: [`locate`]).
 fn join_continued(lines: &[&str]) -> String {
     let first = lines.first().copied().unwrap_or_default();
     let rest = block(&lines[1.min(lines.len())..]);
@@ -397,7 +398,7 @@ fn join_continued(lines: &[&str]) -> String {
         (_, true) => first.trim().to_owned(),
         (true, false) => rest,
         (false, false) if rest.starts_with('\n') => format!("{}\n{rest}", first.trim()),
-        (false, false) => format!("{} {rest}", first.trim()),
+        (false, false) => format!("{}\n{rest}", first.trim()),
     }
 }
 
@@ -823,7 +824,7 @@ fn list_entries(lines: &[&str]) -> Option<Vec<Entry>> {
             }
             None if line.starts_with(char::is_whitespace) => {
                 let last = entries.last_mut()?;
-                last.text.push(' ');
+                last.text.push('\n');
                 last.text.push_str(line.trim());
             }
             None => return None,
@@ -869,6 +870,45 @@ fn tag_entry(text: &str) -> Entry {
     }
 }
 
+/// Where each line of `piece`, a part of doc comment `docs` (its summary,
+/// a parameter's text...), starts in the source file, given where each
+/// line of `docs` starts there (`docs_lines`, as [`Item::docs_lines`]
+/// records them). Each line of `piece` must appear, in order, within a
+/// line of `docs`; a blank one takes the next blank line. Empty when that
+/// fails (the piece was rewrapped) or `docs_lines` doesn't cover `docs`:
+/// the piece's place is then unknown.
+///
+/// [`Item::docs_lines`]: crate::model::Item::docs_lines
+pub fn locate(docs: &str, docs_lines: &[u32], piece: &str) -> Vec<u32> {
+    let lines: Vec<&str> = docs.lines().collect();
+    if lines.len() != docs_lines.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut next = 0;
+    for wanted in piece.lines() {
+        let found = (next..lines.len()).find_map(|k| {
+            if wanted.trim().is_empty() {
+                lines[k].trim().is_empty().then_some((k, 0))
+            } else {
+                lines[k].find(wanted).map(|at| (k, at))
+            }
+        });
+        let Some((k, at)) = found else {
+            return Vec::new();
+        };
+        let Some(offset) = u32::try_from(at)
+            .ok()
+            .and_then(|at| docs_lines[k].checked_add(at))
+        else {
+            return Vec::new();
+        };
+        out.push(offset);
+        next = k + 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -891,7 +931,7 @@ mod tests {
         assert_eq!(
             docs.params,
             [
-                entry(Some("a"), None, "The first, really."),
+                entry(Some("a"), None, "The first,\nreally."),
                 entry(Some("b"), None, "The second.")
             ]
         );
@@ -922,7 +962,7 @@ mod tests {
         assert_eq!(
             docs.params,
             [
-                entry(Some("table"), Some("str"), "The table, by name."),
+                entry(Some("table"), Some("str"), "The table,\nby name."),
                 entry(Some("keys"), None, "Keys.")
             ]
         );
@@ -967,7 +1007,7 @@ mod tests {
             docs.params,
             [
                 entry(Some("path"), Some("str"), "Where."),
-                entry(Some("mode"), Some("int"), "How, in detail.")
+                entry(Some("mode"), Some("int"), "How,\nin detail.")
             ]
         );
         assert_eq!(docs.returns, Some(entry(None, Some("File"), "A handle.")));
@@ -985,7 +1025,7 @@ mod tests {
             docs.params,
             [
                 entry(Some("text"), Some("string"), "The input."),
-                entry(Some("opts"), None, "Options, more.")
+                entry(Some("opts"), None, "Options,\nmore.")
             ]
         );
         assert_eq!(docs.returns, Some(entry(None, Some("Tree"), "The tree.")));
@@ -1016,5 +1056,45 @@ mod tests {
             parse("Text.\n\nArgs:\n    x: y", DocStyle::Plain).body,
             "Text.\n\nArgs:\n    x: y"
         );
+    }
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use super::*;
+
+    const DOCS: &str = "Sum two numbers.\n\nArgs:\n    x (int): the first\n        and more.\n";
+    const LINES: [u32; 5] = [4, 25, 30, 40, 70];
+
+    #[test]
+    fn locate_body_and_param() {
+        let docs = parse(DOCS, DocStyle::Google);
+        assert_eq!(locate(DOCS, &LINES, &docs.body), [4]);
+        assert_eq!(docs.params[0].text, "the first\nand more.");
+        assert_eq!(
+            locate(DOCS, &LINES, &docs.params[0].text),
+            [40 + 13, 70 + 8]
+        );
+    }
+
+    #[test]
+    fn rewrapped_piece_is_not_located() {
+        assert_eq!(
+            locate(DOCS, &LINES, "the first and more."),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn mismatched_line_count_is_unknown() {
+        assert_eq!(
+            locate(DOCS, &LINES[..4], "Sum two numbers."),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn blank_piece_lines_take_the_next_blank_line() {
+        assert_eq!(locate("a\n\nb\n", &[0, 2, 3], "a\n\nb"), [0, 2, 3]);
     }
 }

@@ -52,6 +52,13 @@ documentation (https://lsdocs.github.io, "API documentation").
   matches whole names only. `generate` writes a `link-targets` entry for
   every item (kind: `ItemKind::objtype`), so other plugins' references
   find them.
+- Problems the parser finds in a doc comment (lint findings among them)
+  point into the source file only for the parts of it
+  `docstring::locate` finds there line by line: an extractor must record
+  `Item::docs_lines`, and a parameter description the docstring parser
+  reflowed is not found. Elsewhere they are reported without a place,
+  lint findings not at all. Findings in doc comments carry no fixes yet
+  (#29).
 
 ## TODO
 
