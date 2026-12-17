@@ -2,6 +2,7 @@
 //! hand-written pages.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use lsdocs_apidoc::docstring::{self, Docs, Entry};
@@ -11,7 +12,7 @@ use lsdocs_plugin_sdk::doctree::{
     Emphasis, Heading, InlineCode, Link, LinkTarget, List, ListItem, Node, Paragraph, Role,
     Section, Strong, text,
 };
-use lsdocs_plugin_sdk::protocol::Diagnostic;
+use lsdocs_plugin_sdk::protocol::{Diagnostic, Fragment, FragmentContext, HostParseParams, Origin};
 use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
 
@@ -64,8 +65,16 @@ pub(crate) struct Renderer<'a, L: Language> {
     pub diagnostics: Mutex<Vec<Diagnostic>>,
 }
 
-/// Parsed doc comment pieces, by text.
-type Parsed = BTreeMap<String, Vec<Node>>;
+/// Parsed doc comment pieces, by text and where it comes from (the same
+/// text in two places is parsed for each, so findings point at both).
+type Parsed = BTreeMap<(String, Option<(String, Vec<u32>)>), Vec<Node>>;
+
+fn key(text: &str, origin: Option<&Origin>) -> (String, Option<(String, Vec<u32>)>) {
+    (
+        text.to_owned(),
+        origin.map(|o| (o.source.clone(), o.lines.clone())),
+    )
+}
 
 impl<'a, L: Language> Renderer<'a, L> {
     pub fn new(language: &'a L, options: &Options, ctx: &'a Context) -> Self {
@@ -82,10 +91,14 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 
     fn warn(&self, message: String) {
+        self.push(warning(None, message));
+    }
+
+    fn push(&self, diagnostic: Diagnostic) {
         self.diagnostics
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(warning(None, message));
+            .push(diagnostic);
     }
 
     /// Takes the problems found so far.
@@ -105,30 +118,69 @@ impl<'a, L: Language> Renderer<'a, L> {
             .map(|d| docstring::parse(d, self.style))
     }
 
+    /// Where `piece`, a part of `item`'s doc comment, comes from: its file
+    /// and the line map [`docstring::locate`] finds. `None` if unknown.
+    fn origin(&self, item: &Item, piece: &str) -> Option<Origin> {
+        let docs = item.docs.as_deref()?;
+        let location = item.location.as_ref()?;
+        let lines = docstring::locate(docs, &item.docs_lines, piece);
+        if lines.is_empty() {
+            return None;
+        }
+        let file = Path::new(&location.file);
+        let source = match &self.ctx.project().root {
+            Some(root) if file.is_relative() => Path::new(root).join(file),
+            _ => file.to_path_buf(),
+        };
+        Some(Origin {
+            source: source.to_string_lossy().into_owned(),
+            offset: lines[0],
+            lines,
+        })
+    }
+
     /// Parses the doc comment pieces of `items` (and their members, if
     /// `members`), as part of `page`.
     async fn parse_docs(&self, items: &[&Item], members: bool, page: &str) -> Parsed {
-        let mut texts = Vec::new();
+        let mut pieces_of = Vec::new();
         for item in items {
             let all = if members { item.walk() } else { vec![*item] };
             for item in all {
                 if let Some(docs) = self.docs(item) {
-                    texts.extend(pieces(&docs));
+                    for text in pieces(&docs) {
+                        let origin = self.origin(item, &text);
+                        pieces_of.push((text, origin));
+                    }
                 }
             }
         }
         let mut parsed = Parsed::new();
-        for text in texts {
-            if text.trim().is_empty() || parsed.contains_key(&text) {
+        for (text, origin) in pieces_of {
+            let key = key(&text, origin.as_ref());
+            if text.trim().is_empty() || parsed.contains_key(&key) {
                 continue;
             }
-            let nodes = match self.ctx.parse(&self.format, page, &text).await {
+            let located = origin.is_some();
+            let params = HostParseParams {
+                extension: self.format.clone(),
+                source: page.to_owned(),
+                text: text.clone(),
+                fragment: Some(Fragment {
+                    context: FragmentContext::Block,
+                }),
+                origin,
+                ..HostParseParams::default()
+            };
+            let nodes = match self.ctx.host_parse(params).await {
                 Ok(result) => {
-                    // Lint findings are about the doc comment's text as a
-                    // document of its own (no final newline, say): not
-                    // problems with the page, and their spans aren't in it.
-                    for d in result.diagnostics.into_iter().filter(|d| !d.lint) {
-                        self.warn(format!("in a doc comment: {}", d.message));
+                    for d in result.diagnostics {
+                        if located {
+                            // Spans and source point into the doc comment.
+                            self.push(d);
+                        } else if !d.lint {
+                            // Spans are the piece's own: report without.
+                            self.warn(format!("in a doc comment: {}", d.message));
+                        }
                     }
                     result.document.children
                 }
@@ -140,7 +192,7 @@ impl<'a, L: Language> Renderer<'a, L> {
                     })]
                 }
             };
-            parsed.insert(text, nodes);
+            parsed.insert(key, nodes);
         }
         parsed
     }
@@ -343,7 +395,10 @@ impl<'a, L: Language> Renderer<'a, L> {
         let Some(docs) = self.docs(item) else {
             return Vec::new();
         };
-        let get = |text: &str| parsed.get(text).cloned().unwrap_or_default();
+        let get = |text: &str| {
+            let key = key(text, self.origin(item, text).as_ref());
+            parsed.get(&key).cloned().unwrap_or_default()
+        };
         let mut out = Vec::new();
         if let Some(reason) = &docs.deprecated {
             out.push(Node::Admonition(Admonition {
