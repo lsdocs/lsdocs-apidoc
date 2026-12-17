@@ -873,38 +873,50 @@ fn tag_entry(text: &str) -> Entry {
 /// Where each line of `piece`, a part of doc comment `docs` (its summary,
 /// a parameter's text...), starts in the source file, given where each
 /// line of `docs` starts there (`docs_lines`, as [`Item::docs_lines`]
-/// records them). Each line of `piece` must appear, in order, within a
-/// line of `docs`; a blank one takes the next blank line. Empty when that
-/// fails (the piece was rewrapped) or `docs_lines` doesn't cover `docs`:
-/// the piece's place is then unknown.
+/// records them). The piece's first line must end a line of `docs`, and
+/// its other lines must be the lines after it, in order. Empty when that
+/// fails (the piece was rewrapped), when more than one place fits (the
+/// same text twice), or when `docs_lines` doesn't cover `docs`: the
+/// piece's place is then unknown.
 ///
 /// [`Item::docs_lines`]: crate::model::Item::docs_lines
 pub fn locate(docs: &str, docs_lines: &[u32], piece: &str) -> Vec<u32> {
     let lines: Vec<&str> = docs.lines().collect();
-    if lines.len() != docs_lines.len() {
+    let wanted: Vec<&str> = piece.lines().collect();
+    let Some(first) = wanted.first().map(|w| w.trim_end()) else {
+        return Vec::new();
+    };
+    if lines.len() != docs_lines.len() || first.trim().is_empty() {
         return Vec::new();
     }
+    let fits = |k: usize| {
+        lines[k].trim_end().ends_with(first)
+            && wanted[1..]
+                .iter()
+                .enumerate()
+                .all(|(i, w)| lines.get(k + 1 + i).is_some_and(|l| l.trim() == w.trim()))
+    };
+    let mut places = (0..lines.len()).filter(|&k| fits(k));
+    let (Some(k), None) = (places.next(), places.next()) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    let mut next = 0;
-    for wanted in piece.lines() {
-        let found = (next..lines.len()).find_map(|k| {
-            if wanted.trim().is_empty() {
-                lines[k].trim().is_empty().then_some((k, 0))
-            } else {
-                lines[k].find(wanted).map(|at| (k, at))
-            }
-        });
-        let Some((k, at)) = found else {
-            return Vec::new();
+    for (i, want) in wanted.iter().enumerate() {
+        let line = lines[k + i];
+        let at = if i == 0 {
+            line.trim_end().len() - first.len()
+        } else if want.trim().is_empty() {
+            0
+        } else {
+            line.len() - line.trim_start().len()
         };
         let Some(offset) = u32::try_from(at)
             .ok()
-            .and_then(|at| docs_lines[k].checked_add(at))
+            .and_then(|at| docs_lines[k + i].checked_add(at))
         else {
             return Vec::new();
         };
         out.push(offset);
-        next = k + 1;
     }
     out
 }
@@ -1091,6 +1103,23 @@ mod locate_tests {
             locate(DOCS, &LINES[..4], "Sum two numbers."),
             Vec::<u32>::new()
         );
+    }
+
+    #[test]
+    fn ambiguous_piece_is_not_located() {
+        let docs = "Args:\n    a: The value, or None.\n    b: None.\n";
+        assert_eq!(locate(docs, &[0, 10, 40], "None."), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn piece_ends_its_line() {
+        assert_eq!(locate("x: x\n", &[5], "x"), [8]);
+    }
+
+    #[test]
+    fn continuation_lines_are_consecutive() {
+        let docs = "a: one\nx\nthe\n";
+        assert_eq!(locate(docs, &[0, 10, 20], "one\nthe"), Vec::<u32>::new());
     }
 
     #[test]
