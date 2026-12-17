@@ -12,7 +12,9 @@ use lsdocs_plugin_sdk::doctree::{
     Emphasis, Heading, InlineCode, Link, LinkTarget, List, ListItem, Node, Paragraph, Role,
     Section, Strong, text,
 };
-use lsdocs_plugin_sdk::protocol::{Diagnostic, Fragment, FragmentContext, HostParseParams, Origin};
+use lsdocs_plugin_sdk::protocol::{
+    Diagnostic, Fragment, FragmentContext, HostParseParams, Origin, Severity,
+};
 use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
 
@@ -144,7 +146,11 @@ impl<'a, L: Language> Renderer<'a, L> {
     async fn parse_docs(&self, items: &[&Item], members: bool, page: &str) -> Parsed {
         let mut pieces_of = Vec::new();
         for item in items {
-            let all = if members { item.walk() } else { vec![*item] };
+            let all = if members {
+                page_items(item)
+            } else {
+                vec![*item]
+            };
             for item in all {
                 if let Some(docs) = self.docs(item) {
                     for text in pieces(&docs) {
@@ -160,7 +166,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             if text.trim().is_empty() || parsed.contains_key(&key) {
                 continue;
             }
-            let located = origin.is_some();
+            let has_origin = origin.is_some();
             let params = HostParseParams {
                 extension: self.format.clone(),
                 source: page.to_owned(),
@@ -174,9 +180,9 @@ impl<'a, L: Language> Renderer<'a, L> {
             let nodes = match self.ctx.host_parse(params).await {
                 Ok(result) => {
                     for d in result.diagnostics {
-                        if located {
+                        if has_origin {
                             // Spans and source point into the doc comment.
-                            self.push(d);
+                            self.push(located(d));
                         } else if !d.lint {
                             // Spans are the piece's own: report without.
                             self.warn(format!("in a doc comment: {}", d.message));
@@ -507,6 +513,25 @@ impl<'a, L: Language> Renderer<'a, L> {
             .extend(problems);
         out
     }
+}
+
+/// `item` and the members shown with it: not submodules, which have
+/// pages of their own (their doc comments parsed there, once).
+fn page_items(item: &Item) -> Vec<&Item> {
+    let mut out = vec![item];
+    for member in item.members.iter().filter(|m| !m.kind.is_module()) {
+        out.extend(page_items(member));
+    }
+    out
+}
+
+/// A located doc comment diagnostic as reported: a parser error is a
+/// warning, as for unlocated doc comments (lint findings stay as found).
+pub(crate) fn located(mut d: Diagnostic) -> Diagnostic {
+    if !d.lint && d.severity == Severity::Error {
+        d.severity = Severity::Warning;
+    }
+    d
 }
 
 /// The pieces of a doc comment that are markup to parse.
