@@ -84,7 +84,7 @@ use lsdocs_plugin_sdk::hooks::{
 };
 use lsdocs_plugin_sdk::protocol::{
     ArgumentSyntax, ContentSyntax, Defines, Definition, Diagnostic, DirectiveSyntax,
-    NodeDefinition, OptionSyntax, RoleSyntax, Severity, Stage, Syntax,
+    NodeDefinition, OptionSpec, OptionSyntax, RoleSyntax, Severity, Stage, Syntax,
 };
 use lsdocs_plugin_sdk::shape::{Inline, NamedShape, Shape as ShapeOf, Shaped, Target};
 use lsdocs_plugin_sdk::{Context, Plugin, PluginError, PluginResult, Setup, Shape};
@@ -487,58 +487,126 @@ pub(crate) fn defines(language: &impl Language, primary: bool) -> Defines {
     }
 }
 
-/// The directives and roles of `language`'s domain.
+/// The directives and roles of `language`'s domain, with descriptions
+/// for editors' completion menus and hovers.
 pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
     let d = language.domain();
+    let lang = language.name();
+    let options = |items: &[(&str, OptionSyntax, &str)]| {
+        items
+            .iter()
+            .map(|(name, kind, description)| {
+                (
+                    (*name).to_owned(),
+                    OptionSpec {
+                        kind: *kind,
+                        description: Some((*description).to_owned()),
+                    },
+                )
+            })
+            .collect()
+    };
     let mut directives = Vec::new();
-    for (object, _) in language.objects() {
+    for (object, kind) in language.objects() {
         directives.push(DirectiveSyntax {
             name: format!("{d}:{object}"),
+            description: Some(format!(
+                "Describes {} {lang} {} by hand.\n\nArgument: its signature.",
+                article(lang),
+                kind.label()
+            )),
             required_arguments: 1,
             final_argument_whitespace: true,
-            options: [
-                ("noindex", OptionSyntax::Flag),
-                ("module", OptionSyntax::Required),
-            ]
-            .into_iter()
-            .map(|(n, k)| (n.to_owned(), k))
-            .collect(),
+            options: options(&[
+                (
+                    "noindex",
+                    OptionSyntax::Flag,
+                    "Makes no index entry or link target for it.",
+                ),
+                (
+                    "module",
+                    OptionSyntax::Required,
+                    "The module it is in, instead of the current one.",
+                ),
+            ]),
             content: ContentSyntax::Blocks,
             ..DirectiveSyntax::default()
         });
     }
-    for module in ["module", "currentmodule"] {
+    let ignored = "Accepted for Sphinx compatibility; not shown.";
+    for (module, description, noindex) in [
+        (
+            "module",
+            format!(
+                "Describes {} {lang} module and makes it the current one.\n\n\
+                 Argument: the module's name.",
+                article(lang)
+            ),
+            "Makes no index entry or link target for the module.",
+        ),
+        (
+            "currentmodule",
+            format!(
+                "Makes {} {lang} module the current one, without describing it.\n\n\
+                 Argument: the module's name.",
+                article(lang)
+            ),
+            "Accepted for Sphinx compatibility; has no effect.",
+        ),
+    ] {
         directives.push(DirectiveSyntax {
             name: format!("{d}:{module}"),
+            description: Some(description),
             required_arguments: 1,
-            options: [
-                ("noindex", OptionSyntax::Flag),
-                ("synopsis", OptionSyntax::Value),
-                ("platform", OptionSyntax::Value),
-                ("deprecated", OptionSyntax::Flag),
-            ]
-            .into_iter()
-            .map(|(n, k)| (n.to_owned(), k))
-            .collect(),
+            options: options(&[
+                ("noindex", OptionSyntax::Flag, noindex),
+                ("synopsis", OptionSyntax::Value, ignored),
+                ("platform", OptionSyntax::Value, ignored),
+                ("deprecated", OptionSyntax::Flag, ignored),
+            ]),
             content: ContentSyntax::Blocks,
             ..DirectiveSyntax::default()
         });
     }
     directives.push(DirectiveSyntax {
         name: format!("{d}:auto"),
+        description: Some(format!(
+            "Inserts the generated documentation of {} {lang} item.\n\n\
+             Argument: its name.",
+            article(lang)
+        )),
         required_arguments: 1,
-        options: [("no-members", OptionSyntax::Flag)]
-            .into_iter()
-            .map(|(n, k)| (n.to_owned(), k))
-            .collect(),
+        options: options(&[(
+            "no-members",
+            OptionSyntax::Flag,
+            "Leaves out the item's members.",
+        )]),
         argument: ArgumentSyntax::Text,
         ..DirectiveSyntax::default()
     });
+    let role_description = |kinds: &[ItemKind]| {
+        let mut labels: Vec<&str> = Vec::new();
+        for kind in kinds {
+            if !labels.contains(&kind.label()) {
+                labels.push(kind.label());
+            }
+        }
+        let what = match labels.split_last() {
+            None => format!("any documented {lang} object"),
+            Some((last, [])) => format!("{} {lang} {last}", article(lang)),
+            Some((last, rest)) => format!("{} {lang} {} or {last}", article(lang), rest.join(", ")),
+        };
+        format!("Links to {what}.")
+    };
     let mut roles: Vec<RoleSyntax> = language
         .roles()
         .into_iter()
-        .map(|(name, _)| RoleSyntax {
+        .map(|(name, kinds)| RoleSyntax {
             name: format!("{d}:{name}"),
+            description: Some(format!(
+                "{}\n\nContent: its name.",
+                role_description(&kinds)
+            )),
         })
         .collect();
     if primary {
@@ -546,10 +614,24 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
             language
                 .roles()
                 .into_iter()
-                .map(|(name, _)| RoleSyntax { name }),
+                .map(|(name, kinds)| RoleSyntax {
+                    description: Some(format!(
+                        "{} Short for `{d}:{name}`.\n\nContent: its name.",
+                        role_description(&kinds)
+                    )),
+                    name,
+                }),
         );
     }
     Syntax { directives, roles }
+}
+
+/// The indefinite article before `word`: `an` before a vowel, else `a`.
+fn article(word: &str) -> &'static str {
+    match word.chars().next().map(|c| c.to_ascii_lowercase()) {
+        Some('a' | 'e' | 'i' | 'o' | 'u') => "an",
+        _ => "a",
+    }
 }
 
 /// A warning about API documentation.

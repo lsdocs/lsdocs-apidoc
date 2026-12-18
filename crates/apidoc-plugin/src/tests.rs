@@ -807,3 +807,31 @@ fn origin_paths_use_forward_slashes() {
     assert_eq!(origin_path(Some("/proj"), "/abs/a.rs"), "/abs/a.rs");
     assert_eq!(origin_path(None, "src/a.rs"), "src/a.rs");
 }
+
+/// Every declared directive, role and directive option has a description,
+/// for editors' completion menus and hovers.
+#[test]
+fn declarations_have_descriptions() {
+    fn missing(description: Option<&String>) -> bool {
+        description.is_none_or(|d| d.trim().is_empty())
+    }
+    let defines = crate::defines(&Fake, true);
+    let mut absent = Vec::new();
+    for directive in &defines.directives {
+        let syntax = &directive.syntax;
+        if missing(syntax.description.as_ref()) {
+            absent.push(syntax.name.clone());
+        }
+        for (name, option) in &syntax.options {
+            if missing(option.description.as_ref()) {
+                absent.push(format!("{}:{name}", syntax.name));
+            }
+        }
+    }
+    for role in &defines.roles {
+        if missing(role.syntax.description.as_ref()) {
+            absent.push(format!("role {}", role.syntax.name));
+        }
+    }
+    assert!(absent.is_empty(), "no description: {}", absent.join(", "));
+}
