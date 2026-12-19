@@ -500,9 +500,13 @@ impl<'a, L: Language> Renderer<'a, L> {
             }));
         }
         let mut problems = Vec::new();
+        // Generated pages resolve against this domain only: a miss stays
+        // a pending reference, which the site's resolver tries in the
+        // fallback domains (`link-roles`).
         domain::resolve_roles(
             self.language,
             index,
+            &[],
             &mut out,
             page,
             &item.path,

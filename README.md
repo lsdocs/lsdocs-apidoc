@@ -22,10 +22,10 @@ documentation (https://lsdocs.github.io, "API documentation").
 - The domains `std` and `rst` have no extractors: their directives and
   roles (`option`, `envvar`, `productionlist`, `rst:directive`, ...) are
   sphinx-addons', as Sphinx adds them to every build (`py`, `c`, `cpp`,
-  `js`, `rs` come with their language packages).
+  `ts`, `rs` come with their language packages).
 - One page per module; no page per item.
 - Hook declarations (`apidoc-plugin`): `apply` writes every node kind
-  (`{"node": "*"}`), since `auto` inserts doc comments parsed by the project's parsers, which
+  (`{"node": "*"}`), since the auto directives insert doc comments parsed by the project's parsers, which
   can hold any node kind.
   It runs in `edit`, after every language plugin's `generate` (in the
   `generate` stage), so a role may name an item another language plugin

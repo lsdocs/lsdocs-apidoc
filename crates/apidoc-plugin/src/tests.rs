@@ -531,6 +531,15 @@ fn declares_hooks() {
             "priority": {"optional": "integer"}
         }}
     }});
+    let link_roles = json!({"collection": {
+        "name": "link-roles",
+        "shape": {"record": {
+            "domain": "string",
+            "role": "string",
+            "kinds": {"list": "string"},
+            "domains": {"list": "string"}
+        }}
+    }});
     let mut applying: Vec<Value> = all_directives
         .iter()
         .map(|d| json!({"directive": d}))
@@ -559,7 +568,7 @@ fn declares_hooks() {
                 "scope": "project",
                 "stage": "generate",
                 "reads": [described],
-                "writes": [index, link_targets, {"documents": {}}]
+                "writes": [index, link_targets, link_roles, {"documents": {}}]
             },
             {
                 "id": "apply",
@@ -1097,5 +1106,124 @@ async fn undeclared_names_are_not_directives() {
     assert!(
         !doc.descendants()
             .any(|n| matches!(n, Node::Custom(c) if c.kind == "api-auto"))
+    );
+}
+
+#[tokio::test]
+async fn link_roles_entries() {
+    let out = build_with(Tl, &[], json!({"items": []})).await;
+    let entries: Vec<Value> = out
+        .entries("link-roles")
+        .into_iter()
+        .map(|e| e.value)
+        .collect();
+    let takes = json!(["function", "classmethod"]);
+    for (domain, role, domains) in [
+        ("tl", "func", json!(["tl", "c"])),
+        ("tl", "meth", json!(["tl", "c"])),
+        ("tla", "func", json!(["tl", "tla", "c"])),
+        ("tla", "meth", json!(["tl", "tla", "c"])),
+    ] {
+        let entry = json!({"domain": domain, "role": role, "kinds": takes, "domains": domains});
+        assert!(entries.contains(&entry), "no {entry} in {entries:#?}");
+    }
+    assert_eq!(entries.len(), 4);
+}
+
+#[tokio::test]
+async fn link_target_kind_is_object_type() {
+    let items = json!([{
+        "kind": "class",
+        "path": ["C"],
+        "members": [{"kind": "method", "path": ["C", "m"], "construct": "class-method"}]
+    }]);
+    let out = build_with(Tl, &[], json!({"items": items})).await;
+    let kinds: Vec<(String, String)> = out
+        .entries("link-targets")
+        .into_iter()
+        .map(|e| {
+            (
+                e.value["name"].as_str().unwrap().to_owned(),
+                e.value["kind"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        kinds.contains(&("C.m".into(), "classmethod".into())),
+        "{kinds:?}"
+    );
+}
+
+/// The links `md`'s roles become, resolved by [`Tl`] against its own
+/// `index` and a `c` index holding `c_items` (name, page).
+fn tl_links(md: &str, own: &[(&str, &str)], c_items: &[(&str, &str)]) -> Vec<String> {
+    let entry = |domain: &str, name: &str, page: &str| lsdocs_apidoc::index::Entry {
+        domain: domain.into(),
+        path: vec![name.into()],
+        kind: ItemKind::Function,
+        object_type: "function".into(),
+        page: page.into(),
+        anchor: lsdocs_apidoc::anchor(domain, &[name.into()]),
+    };
+    let mut index = lsdocs_apidoc::Index::new();
+    for (name, page) in own {
+        index.add(entry("tl", name, page));
+    }
+    let mut c = lsdocs_apidoc::Index::new();
+    for (name, page) in c_items {
+        c.add(entry("c", name, page));
+    }
+    let (mut doc, _) =
+        lsdocs_parser_markdown::myst::parse_with_syntax("a.md", md, &syntax(&Tl, false));
+    let mut diagnostics = Vec::new();
+    crate::domain::resolve_roles(
+        &Tl,
+        &index,
+        &[("c".to_owned(), &c)],
+        &mut doc.children,
+        "a.md",
+        &[],
+        &mut diagnostics,
+    );
+    links(&doc.children)
+}
+
+#[test]
+fn role_falls_back_to_c_index() {
+    assert_eq!(
+        tl_links("{tl:func}`add`\n", &[], &[("add", "api/c/foo.md")]),
+        ["add -> api/c/foo.md#c.add"]
+    );
+}
+
+#[test]
+fn own_domain_wins_over_fallback() {
+    assert_eq!(
+        tl_links(
+            "{tl:func}`add`\n",
+            &[("add", "api/tl/add.md")],
+            &[("add", "api/c/foo.md")]
+        ),
+        ["add -> api/tl/add.md#tl.add"]
+    );
+}
+
+#[test]
+fn apply_reads_fallback_indexes() {
+    let setup = lsdocs_plugin_sdk::Setup::with_settings(InitializeParams::default(), json!({}));
+    let hooks = serde_json::to_value(plugin(Tl, "0.0.0").capabilities_for(&setup).hooks).unwrap();
+    let apply = hooks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "apply")
+        .unwrap();
+    assert!(
+        apply["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["collection"]["name"] == "apidoc-c-index"),
+        "{apply:#}"
     );
 }

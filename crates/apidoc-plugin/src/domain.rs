@@ -136,6 +136,7 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
 pub(crate) async fn apply<L: Language>(
     language: &L,
     state: &State,
+    fallbacks: Fallbacks<'_>,
     renderer: &Renderer<'_, L>,
     document: &mut Document,
     diagnostics: &mut Vec<Diagnostic>,
@@ -208,6 +209,7 @@ pub(crate) async fn apply<L: Language>(
     resolve_scoped(
         language,
         &state.index.0,
+        fallbacks,
         &mut children,
         &page,
         &mut Vec::new(),
@@ -336,6 +338,10 @@ fn expand(
 /// shown, the span, the scope it is written in, and the construct.
 type Auto = (String, bool, Option<Span>, Vec<String>, String);
 
+/// The indexes of the domains references fall back to, in order, each
+/// with its domain.
+pub(crate) type Fallbacks<'a> = &'a [(String, &'a Index)];
+
 /// A described item: its path, kind and construct.
 pub(crate) type Described = (Vec<String>, ItemKind, Option<String>);
 
@@ -416,6 +422,7 @@ fn replace_autos(nodes: Vec<Node>, rendered: &mut impl Iterator<Item = Vec<Node>
 fn resolve_scoped(
     language: &impl Language,
     index: &Index,
+    fallbacks: Fallbacks<'_>,
     nodes: &mut Vec<Node>,
     page: &str,
     scope: &mut Vec<String>,
@@ -441,7 +448,15 @@ fn resolve_scoped(
                 .and_then(|s| serde_json::from_value::<Vec<String>>(s.clone()).ok()),
             _ => None,
         };
-        if let Some(replacement) = role(language, index, &nodes[i], page, scope, diagnostics) {
+        if let Some(replacement) = role(
+            language,
+            index,
+            fallbacks,
+            &nodes[i],
+            page,
+            scope,
+            diagnostics,
+        ) {
             let len = replacement.len();
             nodes.splice(i..=i, replacement);
             i += len;
@@ -449,10 +464,24 @@ fn resolve_scoped(
         }
         if let Some(children) = nodes[i].children_mut() {
             match item_scope {
-                Some(mut inner) => {
-                    resolve_scoped(language, index, children, page, &mut inner, diagnostics)
-                }
-                None => resolve_scoped(language, index, children, page, scope, diagnostics),
+                Some(mut inner) => resolve_scoped(
+                    language,
+                    index,
+                    fallbacks,
+                    children,
+                    page,
+                    &mut inner,
+                    diagnostics,
+                ),
+                None => resolve_scoped(
+                    language,
+                    index,
+                    fallbacks,
+                    children,
+                    page,
+                    scope,
+                    diagnostics,
+                ),
             }
         }
         i += 1;
@@ -463,19 +492,29 @@ fn resolve_scoped(
 pub(crate) fn resolve_roles(
     language: &impl Language,
     index: &Index,
+    fallbacks: Fallbacks<'_>,
     nodes: &mut Vec<Node>,
     page: &str,
     scope: &[String],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut scope = scope.to_vec();
-    resolve_scoped(language, index, nodes, page, &mut scope, diagnostics);
+    resolve_scoped(
+        language,
+        index,
+        fallbacks,
+        nodes,
+        page,
+        &mut scope,
+        diagnostics,
+    );
 }
 
 /// A domain reference's replacement, if `node` is one.
 fn role(
     language: &impl Language,
     index: &Index,
+    fallbacks: Fallbacks<'_>,
     node: &Node,
     page: &str,
     scope: &[String],
@@ -528,7 +567,13 @@ fn role(
             ));
             entries.first().copied()
         }
-        Resolved::Missing => None,
+        // Not this domain's: the first fallback domain that has it.
+        Resolved::Missing => fallbacks.iter().find_map(|(domain, index)| {
+            match index.resolve(domain, &target, &[], &accept) {
+                Resolved::Found(entry) => Some(entry),
+                _ => None,
+            }
+        }),
     };
     let shown_node = match title_is_code(&shown) {
         true => code(&shown),

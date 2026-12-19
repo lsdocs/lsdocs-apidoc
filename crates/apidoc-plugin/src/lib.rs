@@ -13,18 +13,28 @@
 //!   [`lsdocs_apidoc::docstring`] and their text parsed by the project's
 //!   parser for the language's doc markup (`host/parse`), so Markdown or
 //!   reStructuredText in a docstring becomes real document nodes;
-//! - **declares the domain's directives and roles** (syntax extensions):
-//!   `.. <domain>:<object>:: signature` describes an item by hand
-//!   (`py:function`, `cpp:class`), `.. <domain>:module::` sets the module
-//!   the page is about, `.. <domain>:auto:: name` places a generated item
-//!   in a hand-written page, and `` :<domain>:<role>:`name` `` links to an
-//!   item, generated or described by hand (`~name` shows only the last
-//!   part; `text <name>` gives the text);
+//! - **declares the domain's directives and roles** (syntax extensions),
+//!   all from the language's [`Vocabulary`] and nothing else: for each
+//!   construct, `.. <domain>:<construct>:: signature` describes one by
+//!   hand (`py:class-method`, `cpp:namespace`; its content may hold the
+//!   constructs inside it) and `.. <domain>:auto-<construct>:: name`
+//!   places a generated item of that construct in a hand-written page; the
+//!   scope directive (`current-module`) sets the current scope without
+//!   describing anything; `` :<domain>:<role>:`name` `` links to an item,
+//!   generated or described by hand (`~name` shows only the last part;
+//!   `text <name>` gives the text). Aliases behave as the names they stand
+//!   for, and a domain alias (`js` for `ts`) writes the same directives
+//!   and roles. A scope construct (a module, a namespace) described with
+//!   content is the scope of that content only; without content, the
+//!   current scope until the next. A page construct (a header) is
+//!   documented but qualifies no name;
 //! - **resolves references** with an index of every item: names resolve
 //!   in the scope they are written in, then as the end of one qualified
-//!   name. Item anchors are `<domain>.<qualified name>`, so `ref` and
-//!   links by anchor work too.
-//!
+//!   name; a role takes the object types its vocabulary says. A reference
+//!   this domain lacks tries the fallback domains' indexes in order
+//!   (`cpp` falls back to `c`). Item anchors are
+//!   `<domain>.<qualified name>`, so `ref` and links by anchor work too.
+
 //! Settings every language package takes (besides its own, e.g. paths):
 //!
 //! | Option | Default | Meaning |
@@ -47,10 +57,13 @@
 //!   generated items, to the collection `apidoc-<domain>-index`; a
 //!   `link-targets` entry for every item, generated or described by hand
 //!   (domain, object type, qualified name, page and anchor), so the
-//!   site's resolver (transform-links) and inventories find them; and the
-//!   generated pages (`documents`).
+//!   site's resolver (transform-links) and inventories find them; a
+//!   `link-roles` entry for every role (the object types it takes and the
+//!   domains it searches, in order), so the resolver knows what the
+//!   domain's references mean; and the generated pages (`documents`).
 //! - `apply` (document, `edit`, priority 300): expands the directives and resolves
-//!   the roles. It writes every node kind (`{"node": "*"}`): `auto`
+//!   the roles, reading the fallback domains' `apidoc-<domain>-index`
+//!   too. It writes every node kind (`{"node": "*"}`): the auto directives
 //!   inserts doc comments parsed by the project's parsers. Sent only
 //!   pages with one of the domain's directives, a role or an `api-item`.
 //!   A role whose target is not in the index becomes a
@@ -281,6 +294,48 @@ pub struct LinkTargetEntry {
     pub priority: Option<i64>,
 }
 
+/// The `link-roles` collection, which the site's resolver
+/// (transform-links) reads: what each role takes and where it searches.
+pub const LINK_ROLES: Collection<LinkRoleEntry> = Collection::new("link-roles");
+
+/// An entry of [`LINK_ROLES`]: one role of one domain. The shape is the
+/// one the resolver defines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Shape)]
+pub struct LinkRoleEntry {
+    /// The domain the role is written with: `py`, `js`, ...
+    pub domain: String,
+    /// The role without its domain: `func`.
+    pub role: String,
+    /// The object types it takes; empty takes any.
+    pub kinds: Vec<String>,
+    /// The domains it searches, in order.
+    pub domains: Vec<String>,
+}
+
+/// The `link-roles` entries of `language`'s vocabulary: every role and
+/// role alias, under the domain and under its alias.
+pub(crate) fn link_roles(language: &impl Language) -> Vec<LinkRoleEntry> {
+    let vocabulary = language.vocabulary();
+    let domain = language.domain().to_owned();
+    let mut out = Vec::new();
+    for prefix in vocabulary.prefixes(&domain) {
+        let mut domains = vec![domain.clone()];
+        if prefix != domain {
+            domains.push(prefix.clone());
+        }
+        domains.extend(vocabulary.fallback.iter().cloned());
+        for (name, role) in vocabulary.role_names() {
+            out.push(LinkRoleEntry {
+                domain: prefix.clone(),
+                role: name,
+                kinds: role.takes.clone(),
+                domains: domains.clone(),
+            });
+        }
+    }
+    out
+}
+
 /// The `link-targets` entry of an indexed item.
 pub(crate) fn link_target(language: &impl Language, entry: &Entry) -> LinkTargetEntry {
     let name = entry.path.join(language.separator());
@@ -322,6 +377,8 @@ struct Generate<L> {
 struct Apply<L> {
     language: Arc<L>,
     index: Collection<State>,
+    /// The fallback domains' indexes, in order, each with its domain.
+    fallbacks: Vec<(String, Collection<State>)>,
 }
 
 /// `name` as a `&'static str`, for a collection handle: their names carry
@@ -365,6 +422,16 @@ pub fn plugin<L: Language>(language: L, version: &str) -> Plugin {
         .iter()
         .map(|p| format!("{p}:*"))
         .collect();
+    let fallbacks: Vec<(String, Collection<State>)> = vocabulary
+        .fallback
+        .iter()
+        .map(|f| {
+            (
+                f.clone(),
+                Collection::new(leak(format!("apidoc-{f}-index"))),
+            )
+        })
+        .collect();
     let for_defines = Arc::clone(&language);
     Plugin::new(name, version)
         .settings({
@@ -406,6 +473,7 @@ pub fn plugin<L: Language>(language: L, version: &str) -> Plugin {
                 .reads(&described)
                 .writes(&index)
                 .writes(&LINK_TARGETS)
+                .writes(&LINK_ROLES)
                 .writes_documents(),
             Generate {
                 language: Arc::clone(&language),
@@ -420,20 +488,29 @@ pub fn plugin<L: Language>(language: L, version: &str) -> Plugin {
             // the project's parsers, which may hold any. Early in `edit`,
             // before the hooks that read the links, pending references and
             // object targets it writes.
-            domain_roles
+            fallbacks
                 .iter()
-                .chain(&bare_roles)
                 .fold(
-                    directives.iter().fold(
-                        Hook::document("apply", Stage::Edit).priority(Priority::EARLY),
-                        |h, d| h.reads_directive(d),
-                    ),
-                    |h, r| h.reads_role(r),
+                    domain_roles
+                        .iter()
+                        .chain(&bare_roles)
+                        .fold(
+                            directives.iter().fold(
+                                Hook::document("apply", Stage::Edit).priority(Priority::EARLY),
+                                |h, d| h.reads_directive(d),
+                            ),
+                            |h, r| h.reads_role(r),
+                        )
+                        .reads_custom(&["api-item"])
+                        .reads(&index),
+                    |h, (_, c)| h.reads(c),
                 )
-                .reads_custom(&["api-item"])
-                .reads(&index)
                 .writes_all_nodes(),
-            Apply { language, index },
+            Apply {
+                language,
+                index,
+                fallbacks,
+            },
         )
         .cacheable()
 }
@@ -735,6 +812,9 @@ impl<L: Language> RunProject for Generate<L> {
         for entry in state.index.0.entries() {
             out.add(&LINK_TARGETS, link_target(language, entry))?;
         }
+        for entry in link_roles(language) {
+            out.add(&LINK_ROLES, entry)?;
+        }
         out.add(&self.index, state)
     }
 }
@@ -750,11 +830,20 @@ impl<L: Language> RewriteDocument for Apply<L> {
         let entries = ctx.entries(&self.index)?;
         let empty = State::default();
         let state = entries.first().map_or(&empty, |e| &e.value);
+        let mut fallback_states = Vec::new();
+        for (domain, collection) in &self.fallbacks {
+            fallback_states.push((domain.clone(), ctx.entries(collection)?));
+        }
+        let fallbacks: Vec<(String, &Index)> = fallback_states
+            .iter()
+            .filter_map(|(d, entries)| Some((d.clone(), &entries.first()?.value.index.0)))
+            .collect();
         let mut diagnostics = Vec::new();
         let renderer = render::Renderer::new(&*self.language, &options, ctx);
         domain::apply(
             &*self.language,
             state,
+            &fallbacks,
             &renderer,
             document,
             &mut diagnostics,
