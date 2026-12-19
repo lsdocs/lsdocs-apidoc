@@ -752,7 +752,12 @@ fn role(
     };
     let shown = title.unwrap_or_else(|| {
         let mut shown = if short {
-            split_name(&target).last().cloned().unwrap_or_default()
+            // The found item's own last part, which may hold a separator
+            // (`point.h`).
+            found
+                .and_then(|entry| entry.path.last().cloned())
+                .or_else(|| split_name(&target).last().cloned())
+                .unwrap_or_default()
         } else {
             target.clone()
         };

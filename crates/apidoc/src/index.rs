@@ -1,6 +1,8 @@
 //! Finding items by name: every documented item of a site (generated or
 //! written by hand), where it is, and how a reference resolves.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::ItemKind;
@@ -76,8 +78,11 @@ impl Index {
     /// Resolves `name` (`Class.method`, `pkg::f`) in `domain`, seen from
     /// `scope` (the qualified name of the module or type the reference is
     /// in): first relative to the scope and each scope around it, then as
-    /// the end of exactly one qualified name. Only entries `accept` takes
-    /// match (`:py:func:` takes functions and methods).
+    /// the end of exactly one qualified name. A name not found as
+    /// written is looked up again with each part holding `.` or `::`
+    /// split, as the reference is, so a header (`point.h`) is found by its
+    /// whole name without shadowing a member (`h` of `struct rect`). Only
+    /// entries `accept` takes match (`:py:func:` takes functions and methods).
     pub fn resolve(
         &self,
         domain: &str,
@@ -89,26 +94,59 @@ impl Index {
         if parts.is_empty() {
             return Resolved::Missing;
         }
-        let candidates = || {
-            self.entries
-                .iter()
-                .filter(move |e| e.domain == domain && accept(e))
-        };
-        for depth in (0..=scope.len()).rev() {
-            let mut full = scope[..depth].to_vec();
-            full.extend(parts.iter().cloned());
-            if let Some(entry) = candidates().find(|e| e.path == full) {
-                return Resolved::Found(entry);
-            }
-        }
-        let matching: Vec<&Entry> = candidates()
-            .filter(|e| e.path.len() >= parts.len() && e.path.ends_with(&parts))
+        let candidates: Vec<&Entry> = self
+            .entries
+            .iter()
+            .filter(|e| e.domain == domain && accept(e))
             .collect();
-        match matching.as_slice() {
-            [] => Resolved::Missing,
-            [one] => Resolved::Found(one),
-            many => Resolved::Ambiguous(many.to_vec()),
+        let found = lookup(
+            &parts,
+            scope,
+            candidates
+                .iter()
+                .map(|e| (*e, Cow::Borrowed(e.path.as_slice()))),
+        );
+        if !matches!(found, Resolved::Missing) {
+            return found;
         }
+        // Then with each part holding a separator split, as the reference is.
+        let split = candidates
+            .iter()
+            .filter(|e| e.path.iter().any(|p| p.contains('.') || p.contains("::")))
+            .map(|e| {
+                (
+                    *e,
+                    Cow::Owned(e.path.iter().flat_map(|p| split_name(p)).collect()),
+                )
+            });
+        lookup(&parts, scope, split)
+    }
+}
+
+/// Looks `parts` up among `candidates` (each with the path it compares
+/// by): in `scope` and each scope around it, then by suffix.
+fn lookup<'a>(
+    parts: &[String],
+    scope: &[String],
+    candidates: impl Iterator<Item = (&'a Entry, Cow<'a, [String]>)>,
+) -> Resolved<'a> {
+    let candidates: Vec<(&Entry, Cow<'a, [String]>)> = candidates.collect();
+    for depth in (0..=scope.len()).rev() {
+        let mut full = scope[..depth].to_vec();
+        full.extend(parts.iter().cloned());
+        if let Some((entry, _)) = candidates.iter().find(|(_, path)| **path == *full) {
+            return Resolved::Found(entry);
+        }
+    }
+    let matching: Vec<&Entry> = candidates
+        .iter()
+        .filter(|(_, path)| path.len() >= parts.len() && path.ends_with(parts))
+        .map(|(e, _)| *e)
+        .collect();
+    match matching.as_slice() {
+        [] => Resolved::Missing,
+        [one] => Resolved::Found(one),
+        many => Resolved::Ambiguous(many.to_vec()),
     }
 }
 
@@ -187,5 +225,69 @@ mod tests {
             Resolved::Missing
         );
         assert_eq!(index.resolve("py", "", &[], &|_| true), Resolved::Missing);
+    }
+
+    /// A name part may hold a separator (a header, `point.h`): it is found
+    /// by its whole name, in scope or by suffix.
+    #[test]
+    fn names_with_separators_in_a_part_resolve() {
+        let mut index = Index::new();
+        let at = |path: &[&str], kind| {
+            let path: Vec<String> = path.iter().map(|p| (*p).to_owned()).collect();
+            Entry {
+                domain: "c".into(),
+                anchor: anchor("c", &path),
+                object_type: "header".into(),
+                path,
+                kind,
+                page: "api/c/point.h.md".into(),
+            }
+        };
+        // Headers are named by their path from the include directory.
+        index.add(at(&["point.h"], ItemKind::Module));
+        index.add(at(&["point"], ItemKind::Struct));
+        index.add(at(&["geo/shapes.hpp"], ItemKind::Module));
+        assert_eq!(
+            found(index.resolve("c", "point.h", &[], &|_| true)),
+            "c.point.h"
+        );
+        assert_eq!(
+            found(index.resolve("c", "point", &[], &|_| true)),
+            "c.point"
+        );
+        assert_eq!(
+            found(index.resolve("c", "geo/shapes.hpp", &[], &|_| true)),
+            "c.geo/shapes.hpp"
+        );
+    }
+
+    /// A name found as written wins over one that matches only once split:
+    /// the member `rect.h` is not the header `rect.h`'s, nor is `h`.
+    #[test]
+    fn exact_names_win_over_split_names() {
+        let mut index = Index::new();
+        let at = |path: &[&str], kind: ItemKind| {
+            let path: Vec<String> = path.iter().map(|p| (*p).to_owned()).collect();
+            Entry {
+                domain: "c".into(),
+                anchor: anchor("c", &path),
+                object_type: kind.objtype("c").to_owned(),
+                path,
+                kind,
+                page: "api/c/rect.h.md".into(),
+            }
+        };
+        index.add(at(&["rect.h"], ItemKind::Module));
+        index.add(at(&["other.h"], ItemKind::Module));
+        index.add(at(&["rect"], ItemKind::Struct));
+        index.add(at(&["rect", "h"], ItemKind::Field));
+        let rect = split_name("rect");
+        let kind = |r: Resolved<'_>| match r {
+            Resolved::Found(e) => format!("{:?}", e.kind),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(kind(index.resolve("c", "rect.h", &[], &|_| true)), "Field");
+        assert_eq!(kind(index.resolve("c", "h", &rect, &|_| true)), "Field");
+        assert_eq!(kind(index.resolve("c", "h", &[], &|_| true)), "Field");
     }
 }
