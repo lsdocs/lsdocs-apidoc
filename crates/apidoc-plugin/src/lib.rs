@@ -15,7 +15,8 @@
 //! - **generates pages** (the hook `generate`): one per module,
 //!   under `output` (default `api/<domain>`), each item a section with its
 //!   signature and its doc comment, plus an index page listing the
-//!   modules. Doc comments are split into sections by
+//!   modules. In a plugin of several languages, a domain without items
+//!   has no pages, not even an index page. Doc comments are split into sections by
 //!   [`lsdocs_apidoc::docstring`] and their text parsed by the project's
 //!   parser for the language's doc markup (`host/parse`), so Markdown or
 //!   reStructuredText in a docstring becomes real document nodes;
@@ -28,7 +29,10 @@
 //!   scope directive (`current-module`) sets the current scope without
 //!   describing anything; `` :<domain>:<role>:`name` `` links to an item,
 //!   generated or described by hand (`~name` shows only the last part;
-//!   `text <name>` gives the text). Aliases behave as the names they stand
+//!   `text <name>` gives the text; an untitled reference to a callable
+//!   shows `()` after its name, whatever else its role takes, and one
+//!   left unresolved shows it if every object type its role takes is
+//!   callable). Aliases behave as the names they stand
 //!   for, and a domain alias (`js` for `ts`) writes the same directives
 //!   and roles. A scope construct (a module, a namespace) described with
 //!   content is the scope of that content only; without content, the
@@ -864,6 +868,11 @@ impl<F: Family> RunProject for Generate<F> {
                     .collect();
                 let output = output(language, &options);
                 let pages = render::pages(&mine, &output);
+                // In a family of several, a domain without items has no
+                // pages (no empty index page); one language keeps its own.
+                if languages.len() > 1 && pages.placed.is_empty() {
+                    continue;
+                }
                 for (page, item) in &pages.placed {
                     let anchor = lsdocs_apidoc::anchor(domain, &item.path);
                     // Also another domain's, by its name there (C linkage),

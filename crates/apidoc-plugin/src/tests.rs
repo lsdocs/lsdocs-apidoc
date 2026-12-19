@@ -1208,7 +1208,7 @@ fn own_domain_wins_over_fallback() {
             &[("add", "api/tl/add.md")],
             &[("add", "api/c/foo.md")]
         ),
-        ["add -> api/tl/add.md#tl.add"]
+        ["add() -> api/tl/add.md#tl.add"]
     );
 }
 
@@ -1216,7 +1216,7 @@ fn own_domain_wins_over_fallback() {
 fn alias_prefix_roles_resolve() {
     assert_eq!(
         tl_links("{tla:func}`add`\n", &[("add", "api/tl/add.md")], &[]),
-        ["add -> api/tl/add.md#tl.add"]
+        ["add() -> api/tl/add.md#tl.add"]
     );
     // A miss stays a reference in the domain as written, so the site's
     // resolver uses that domain's roles (`js` searches `ts`, then `js`).
@@ -1413,7 +1413,7 @@ async fn role_falls_back_within_family() {
         .iter()
         .find(|(d, _)| d.source == "a.md")
         .unwrap();
-    assert_eq!(links(&a.children), ["lib.add -> api/c/lib.md#c.lib.add"]);
+    assert_eq!(links(&a.children), ["lib.add() -> api/c/lib.md#c.lib.add"]);
 }
 
 #[tokio::test]
@@ -1428,7 +1428,7 @@ async fn generated_page_falls_back_within_family() {
     assert!(
         found
             .iter()
-            .any(|l| l.starts_with("lib.add -> ") && l.ends_with("c/lib.md#c.lib.add")),
+            .any(|l| l.starts_with("lib.add() -> ") && l.ends_with("c/lib.md#c.lib.add")),
         "{found:?}"
     );
 }
@@ -1716,4 +1716,101 @@ fn family_settings_are_checked_at_setup() {
     assert!(bad_key.unwrap_err().contains("`ouput`"));
     assert!(same_output.unwrap_err().contains("`api`"));
     assert!(fine.is_ok(), "{fine:?}");
+}
+
+/// A language whose `func` role takes functions and classes, as
+/// TypeScript's (and Sphinx's `js:func`) does.
+#[derive(Clone, Copy)]
+struct Ts;
+
+impl Language for Ts {
+    fn domain(&self) -> &str {
+        "ts"
+    }
+    fn name(&self) -> &str {
+        "TypeScript"
+    }
+    fn code_language(&self) -> &str {
+        "text"
+    }
+    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
+        Fake.extract(options, root)
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        Vocabulary {
+            constructs: vec![
+                Construct::new("module", ItemKind::Module, "module").scope(ScopeKind::Names),
+                Construct::new("function", ItemKind::Function, "function"),
+                Construct::new("class", ItemKind::Class, "class"),
+            ],
+            roles: vec![RoleDecl::new("func", &["function", "class"])],
+            ..Vocabulary::default()
+        }
+    }
+}
+
+/// A role taking callables and classes shows `()` after a function and
+/// nothing after a class: the target's kind decides, on written and
+/// generated pages alike.
+#[tokio::test]
+async fn parentheses_follow_the_targets_kind() {
+    let md = "{ts:func}`m.f` and {ts:func}`m.C`\n";
+    let items = json!([{
+        "kind": "module",
+        "path": ["m"],
+        "docs": md,
+        "members": [
+            {"kind": "function", "path": ["m", "f"]},
+            {"kind": "class", "path": ["m", "C"]}
+        ]
+    }]);
+    let out = build_with(Ts, &[("a.md", md)], json!({"items": items})).await;
+    let page = |source: &str| {
+        let (doc, _) = out
+            .documents
+            .iter()
+            .find(|(d, _)| d.source == source)
+            .unwrap();
+        links(&doc.children)
+    };
+    assert_eq!(
+        page("a.md"),
+        ["m.f() -> api/ts/m.md#ts.m.f", "m.C -> api/ts/m.md#ts.m.C"]
+    );
+    let generated = page("api/ts/m.md");
+    assert!(
+        generated.contains(&"m.f() -> #ts.m.f".to_owned())
+            && generated.contains(&"m.C -> #ts.m.C".to_owned()),
+        "{generated:?}"
+    );
+}
+
+/// In a family of several, a domain without items gets no pages; its
+/// index page is left out too.
+#[tokio::test]
+async fn empty_domains_get_no_pages() {
+    let out = build_family(
+        &[],
+        json!({"items": json!([{"kind": "module", "path": ["app"], "domain": "tl"}])}),
+    )
+    .await;
+    let mut sources: Vec<String> = out
+        .documents
+        .iter()
+        .map(|(d, _)| d.source.clone())
+        .collect();
+    sources.sort();
+    assert_eq!(sources, ["api/tl/app.md", "api/tl/index.md"]);
+}
+
+/// A family of one keeps its index page, even with no items.
+#[tokio::test]
+async fn single_language_keeps_an_empty_index() {
+    let out = build_with(Tl, &[], json!({"items": []})).await;
+    let sources: Vec<String> = out
+        .documents
+        .iter()
+        .map(|(d, _)| d.source.clone())
+        .collect();
+    assert_eq!(sources, ["api/tl/index.md"]);
 }

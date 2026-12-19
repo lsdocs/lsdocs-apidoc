@@ -507,7 +507,7 @@ fn scope_marker(span: Option<Span>, domain: &str, scope: &[String]) -> Node {
 }
 
 /// Whether every object type in `takes` is one of a callable construct,
-/// so references show `()`.
+/// so an unresolved reference shows `()`.
 fn callable(vocabulary: &Vocabulary, takes: &[String]) -> bool {
     !takes.is_empty()
         && takes.iter().all(|t| {
@@ -708,18 +708,6 @@ fn role(
         None => (false, target),
     };
     let target = target.trim_start_matches('.').to_owned();
-    let callable = callable(vocabulary, &takes);
-    let shown = title.unwrap_or_else(|| {
-        let mut shown = if short {
-            split_name(&target).last().cloned().unwrap_or_default()
-        } else {
-            target.clone()
-        };
-        if callable && !shown.ends_with(')') {
-            shown.push_str("()");
-        }
-        shown
-    });
     let accept =
         |e: &lsdocs_apidoc::index::Entry| takes.is_empty() || takes.contains(&e.object_type);
     let found = match lookup
@@ -746,6 +734,23 @@ fn role(
             }
         }),
     };
+    // `()` after a callable: the target's own kind decides; a reference
+    // left unresolved, the role's (every object type it takes callable).
+    let callable = match found {
+        Some(entry) => entry.kind.is_callable(),
+        None => callable(vocabulary, &takes),
+    };
+    let shown = title.unwrap_or_else(|| {
+        let mut shown = if short {
+            split_name(&target).last().cloned().unwrap_or_default()
+        } else {
+            target.clone()
+        };
+        if callable && !shown.ends_with(')') {
+            shown.push_str("()");
+        }
+        shown
+    });
     let shown_node = match title_is_code(&shown) {
         true => code(&shown),
         false => Node::Text(Text {
