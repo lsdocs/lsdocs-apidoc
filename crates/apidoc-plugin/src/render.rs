@@ -63,6 +63,8 @@ pub(crate) struct Renderer<'a, L: Language> {
     pub language: &'a L,
     /// The language's vocabulary, built once.
     vocabulary: crate::Vocabulary,
+    /// Whether unprefixed roles are this domain's (`primary`).
+    bare: bool,
     format: String,
     style: docstring::DocStyle,
     ctx: &'a Context,
@@ -81,6 +83,13 @@ fn key(text: &str, origin: Option<&Origin>) -> (String, Option<(String, Vec<u32>
 }
 
 impl<'a, L: Language> Renderer<'a, L> {
+    /// Whether unprefixed roles are this domain's (`primary`); they are
+    /// unless set otherwise.
+    pub fn bare(mut self, bare: bool) -> Self {
+        self.bare = bare;
+        self
+    }
+
     pub fn new(language: &'a L, options: &Options, ctx: &'a Context) -> Self {
         Self {
             format: options
@@ -89,6 +98,7 @@ impl<'a, L: Language> Renderer<'a, L> {
                 .unwrap_or_else(|| language.doc_format().to_owned()),
             style: options.doc_style.unwrap_or_else(|| language.doc_style()),
             vocabulary: language.vocabulary(),
+            bare: true,
             language,
             ctx,
             diagnostics: Mutex::default(),
@@ -511,13 +521,11 @@ impl<'a, L: Language> Renderer<'a, L> {
             }));
         }
         let mut problems = Vec::new();
-        // Generated pages resolve against this domain only: a miss stays
-        // a pending reference, which the site's resolver tries in the
-        // fallback domains (`link-roles`).
+        // Against the plugin's index: this domain, then its fallbacks
+        // (every domain of the family is indexed before pages render).
         domain::resolve_roles(
             self.language,
-            index,
-            &[],
+            &domain::Lookup::new(index, &self.vocabulary.fallback).bare(self.bare),
             &mut out,
             page,
             &item.path,

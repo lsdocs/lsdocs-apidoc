@@ -9,7 +9,7 @@ The API documentation framework:
 | Path | What |
 |---|---|
 | `crates/apidoc` | `lsdocs-apidoc`: a standalone model of API documentation (items, signatures, docstring sections and styles, name resolution). Depends on nothing of lsdocs; keep it that way. |
-| `crates/apidoc-plugin` | `lsdocs-apidoc-plugin`: the lsdocs side. A language package implements its `Language` trait; it generates pages, declares the domain's directives and roles, and resolves references. |
+| `crates/apidoc-plugin` | `lsdocs-apidoc-plugin`: the lsdocs side. A language package implements its `Language` trait (or `Family`, for languages that live together in source, such as C and C++, in one plugin); it generates pages, declares the domains' directives and roles, and resolves references. |
 
 The language packages are lsdocs-apidoc-python, -typescript, -rust and
 -clang.

@@ -243,6 +243,11 @@ pub struct Item {
     /// finer than its kind (`class-method` for a `Method`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construct: Option<String>,
+    /// The domain it belongs to, on a top-level item of a plugin hosting
+    /// several languages (`c`, `cpp`); none means the plugin's first.
+    /// Members are their parent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
     /// Its qualified name, outermost first: `["pkg", "mod", "Class",
     /// "method"]`. The last part is its own name.
     pub path: Vec<String>,
@@ -293,6 +298,7 @@ impl Item {
         Self {
             kind,
             construct: None,
+            domain: None,
             path,
             signature: None,
             ty: None,

@@ -172,7 +172,7 @@ fn nested_name(enclosing: &[String], argument: &str) -> Vec<String> {
 pub(crate) async fn apply<L: Language>(
     language: &L,
     state: &State,
-    fallbacks: Fallbacks<'_>,
+    lookup: &Lookup<'_>,
     renderer: &Renderer<'_, L>,
     document: &mut Document,
     diagnostics: &mut Vec<Diagnostic>,
@@ -195,13 +195,13 @@ pub(crate) async fn apply<L: Language>(
     let mut rendered = Vec::new();
     for (name, members, span, scope, construct) in autos {
         let path = split_name(&name);
-        let found = state.item(&path).or_else(|| {
+        let found = state.item(language.domain(), &path).or_else(|| {
             match state
                 .index
                 .0
                 .resolve(language.domain(), &name, &scope, &|_| true)
             {
-                Resolved::Found(entry) => state.item(&entry.path),
+                Resolved::Found(entry) => state.item(language.domain(), &entry.path),
                 _ => None,
             }
         });
@@ -264,8 +264,7 @@ pub(crate) async fn apply<L: Language>(
     resolve_scoped(
         language,
         &vocabulary,
-        &state.index.0,
-        fallbacks,
+        lookup,
         &mut children,
         &page,
         &mut Vec::new(),
@@ -276,7 +275,6 @@ pub(crate) async fn apply<L: Language>(
 
 /// Object and module directives to their nodes; `auto` to placeholders
 /// holding their name and scope.
-#[allow(clippy::too_many_arguments)]
 fn expand(
     language: &impl Language,
     vocabulary: &Vocabulary,
@@ -431,9 +429,32 @@ fn expand(
 /// shown, the span, the scope it is written in, and the construct.
 type Auto = (String, bool, Option<Span>, Vec<String>, String);
 
-/// The indexes of the domains references fall back to, in order, each
-/// with its domain.
-pub(crate) type Fallbacks<'a> = &'a [(String, &'a Index)];
+/// Where a domain's references are looked up: the plugin's index (every
+/// domain of its family), the domains a miss falls back to, in order, and
+/// whether unprefixed roles are this domain's (`primary`).
+pub(crate) struct Lookup<'a> {
+    pub index: &'a Index,
+    pub fallbacks: &'a [String],
+    pub bare: bool,
+}
+
+impl<'a> Lookup<'a> {
+    /// A lookup in `index`, falling back to `fallbacks`, taking
+    /// unprefixed roles.
+    pub fn new(index: &'a Index, fallbacks: &'a [String]) -> Self {
+        Self {
+            index,
+            fallbacks,
+            bare: true,
+        }
+    }
+
+    /// Whether unprefixed roles are this domain's.
+    pub fn bare(mut self, bare: bool) -> Self {
+        self.bare = bare;
+        self
+    }
+}
 
 /// A described item: its path, kind and construct.
 pub(crate) type Described = (Vec<String>, ItemKind, Option<String>);
@@ -512,12 +533,10 @@ fn replace_autos(nodes: Vec<Node>, rendered: &mut impl Iterator<Item = Vec<Node>
 
 /// Resolves references, tracking scope: an `api-scope` marker sets it for
 /// what follows (and is removed), an `api-item` for its children.
-#[allow(clippy::too_many_arguments)]
 fn resolve_scoped(
     language: &impl Language,
     vocabulary: &Vocabulary,
-    index: &Index,
-    fallbacks: Fallbacks<'_>,
+    lookup: &Lookup<'_>,
     nodes: &mut Vec<Node>,
     page: &str,
     scope: &mut Vec<String>,
@@ -546,8 +565,7 @@ fn resolve_scoped(
         if let Some(replacement) = role(
             language,
             vocabulary,
-            index,
-            fallbacks,
+            lookup,
             &nodes[i],
             page,
             scope,
@@ -563,8 +581,7 @@ fn resolve_scoped(
                 Some(mut inner) => resolve_scoped(
                     language,
                     vocabulary,
-                    index,
-                    fallbacks,
+                    lookup,
                     children,
                     page,
                     &mut inner,
@@ -573,8 +590,7 @@ fn resolve_scoped(
                 None => resolve_scoped(
                     language,
                     vocabulary,
-                    index,
-                    fallbacks,
+                    lookup,
                     children,
                     page,
                     scope,
@@ -589,8 +605,7 @@ fn resolve_scoped(
 /// Resolves the domain's references in `nodes`, all in `scope`.
 pub(crate) fn resolve_roles(
     language: &impl Language,
-    index: &Index,
-    fallbacks: Fallbacks<'_>,
+    lookup: &Lookup<'_>,
     nodes: &mut Vec<Node>,
     page: &str,
     scope: &[String],
@@ -601,8 +616,7 @@ pub(crate) fn resolve_roles(
     resolve_scoped(
         language,
         vocabulary,
-        index,
-        fallbacks,
+        lookup,
         nodes,
         page,
         &mut scope,
@@ -611,12 +625,10 @@ pub(crate) fn resolve_roles(
 }
 
 /// A domain reference's replacement, if `node` is one.
-#[allow(clippy::too_many_arguments)]
 fn role(
     language: &impl Language,
     vocabulary: &Vocabulary,
-    index: &Index,
-    fallbacks: Fallbacks<'_>,
+    lookup: &Lookup<'_>,
     node: &Node,
     page: &str,
     scope: &[String],
@@ -638,7 +650,8 @@ fn role(
             (prefix, role)
         }
         Some(_) => return None,
-        None => (language.domain(), name),
+        None if lookup.bare => (language.domain(), name),
+        None => return None,
     };
     let takes = vocabulary.role(role)?.takes.clone();
     let raw = c.text.as_str();
@@ -663,7 +676,10 @@ fn role(
     });
     let accept =
         |e: &lsdocs_apidoc::index::Entry| takes.is_empty() || takes.contains(&e.object_type);
-    let found = match index.resolve(language.domain(), &target, scope, &accept) {
+    let found = match lookup
+        .index
+        .resolve(language.domain(), &target, scope, &accept)
+    {
         Resolved::Found(entry) => Some(entry),
         Resolved::Ambiguous(entries) => {
             let names: Vec<String> = entries
@@ -677,8 +693,8 @@ fn role(
             entries.first().copied()
         }
         // Not this domain's: the first fallback domain that has it.
-        Resolved::Missing => fallbacks.iter().find_map(|(domain, index)| {
-            match index.resolve(domain, &target, &[], &accept) {
+        Resolved::Missing => lookup.fallbacks.iter().find_map(|domain| {
+            match lookup.index.resolve(domain, &target, &[], &accept) {
                 Resolved::Found(entry) => Some(entry),
                 _ => None,
             }
