@@ -144,6 +144,16 @@ impl ItemKind {
             ItemKind::Function | ItemKind::Method | ItemKind::Constructor | ItemKind::Macro
         )
     }
+
+    /// Whether a link to one shows `()` after its name: functions, methods
+    /// and constructors, not macros (an object-like macro takes no
+    /// arguments, and Sphinx's `c:macro` links show none).
+    pub fn links_with_parentheses(&self) -> bool {
+        matches!(
+            self,
+            ItemKind::Function | ItemKind::Method | ItemKind::Constructor
+        )
+    }
 }
 
 /// Who can use an item.

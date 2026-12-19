@@ -29,12 +29,13 @@
 //!   scope directive (`current-module`) sets the current scope without
 //!   describing anything; `` :<domain>:<role>:`name` `` links to an item,
 //!   generated or described by hand (`~name` shows only the last part;
-//!   `text <name>` gives the text; an untitled reference to a callable
-//!   shows `()` after its name if its role takes some callable, whatever
-//!   else it takes, so `obj` never does; one left unresolved shows it if
-//!   every object type its role takes is callable). Aliases behave as the names they stand
-//!   for, and a domain alias (`js` for `ts`) writes the same directives
-//!   and roles. A scope construct (a module, a namespace) described with
+//!   `text <name>` gives the text; an untitled reference to a function,
+//!   method or constructor shows `()` after its name if its role takes
+//!   one of those, whatever else it takes, so `obj` never does and a
+//!   macro never does; one left unresolved shows it if every object type
+//!   its role takes is one of those). Aliases behave as the names they
+//!   stand for, and a domain alias (`js` for `ts`) writes the same
+//!   directives and roles. A scope construct (a module, a namespace) described with
 //!   content is the scope of that content only; without content, the
 //!   current scope until the next. A page construct (a header) is
 //!   documented but qualifies no name;

@@ -1776,10 +1776,12 @@ impl Language for Ts {
                 Construct::new("module", ItemKind::Module, "module").scope(ScopeKind::Names),
                 Construct::new("function", ItemKind::Function, "function"),
                 Construct::new("class", ItemKind::Class, "class"),
+                Construct::new("macro", ItemKind::Macro, "macro"),
             ],
             roles: vec![
                 RoleDecl::new("func", &["function", "class"]),
                 RoleDecl::new("obj", &[]),
+                RoleDecl::new("macro", &["macro"]),
             ],
             ..Vocabulary::default()
         }
@@ -1844,6 +1846,28 @@ async fn any_kind_roles_show_no_parentheses() {
             doc.source
         );
     }
+}
+
+/// Macros show no `()`, resolved or not, as Sphinx's `c:macro` does not:
+/// an object-like macro takes no arguments, and a function-like one is
+/// named without them.
+#[tokio::test]
+async fn macros_show_no_parentheses() {
+    let md = "{ts:macro}`m.MAX` and {ts:macro}`m.NONE`\n";
+    let items = json!([{
+        "kind": "module",
+        "path": ["m"],
+        "members": [{"kind": "macro", "path": ["m", "MAX"]}]
+    }]);
+    let out = build_with(Ts, &[("a.md", md)], json!({"items": items})).await;
+    let (doc, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert_eq!(links(&doc.children), ["m.MAX -> api/ts/m.md#ts.m.MAX"]);
+    let text = plain_text(&doc.children);
+    assert!(!text.contains("()"), "{text}");
 }
 
 #[tokio::test]
