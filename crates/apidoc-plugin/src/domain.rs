@@ -506,10 +506,12 @@ fn scope_marker(span: Option<Span>, domain: &str, scope: &[String]) -> Node {
     })
 }
 
-/// Whether the object type `t` is only ever a callable construct's.
+/// Whether the object type `t` is only ever the object type of a construct
+/// whose links show `()` (a function, method or constructor).
 fn callable_type(vocabulary: &Vocabulary, t: &str) -> bool {
     let mut of = vocabulary.constructs.iter().filter(|c| c.object_type == t);
-    of.next().is_some_and(|c| c.kind.is_callable()) && of.all(|c| c.kind.is_callable())
+    of.next().is_some_and(|c| c.kind.links_with_parentheses())
+        && of.all(|c| c.kind.links_with_parentheses())
 }
 
 /// Whether every object type in `takes` is a callable one, so an
@@ -747,7 +749,7 @@ fn role(
     // own kind decides; a reference left unresolved, the role's (every
     // object type it takes callable).
     let callable = match found {
-        Some(entry) => entry.kind.is_callable() && names_callables(vocabulary, &takes),
+        Some(entry) => entry.kind.links_with_parentheses() && names_callables(vocabulary, &takes),
         None => callable(vocabulary, &takes),
     };
     let shown = title.unwrap_or_else(|| {
