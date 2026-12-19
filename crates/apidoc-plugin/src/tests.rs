@@ -1743,7 +1743,10 @@ impl Language for Ts {
                 Construct::new("function", ItemKind::Function, "function"),
                 Construct::new("class", ItemKind::Class, "class"),
             ],
-            roles: vec![RoleDecl::new("func", &["function", "class"])],
+            roles: vec![
+                RoleDecl::new("func", &["function", "class"]),
+                RoleDecl::new("obj", &[]),
+            ],
             ..Vocabulary::default()
         }
     }
@@ -1787,6 +1790,28 @@ async fn parentheses_follow_the_targets_kind() {
 
 /// In a family of several, a domain without items gets no pages; its
 /// index page is left out too.
+/// A role that names no callable shows no `()`, even after a function:
+/// `obj` takes any kind, as Sphinx's `:obj:` does.
+#[tokio::test]
+async fn any_kind_roles_show_no_parentheses() {
+    let md = "{ts:obj}`m.f`\n";
+    let items = json!([{
+        "kind": "module",
+        "path": ["m"],
+        "docs": md,
+        "members": [{"kind": "function", "path": ["m", "f"]}]
+    }]);
+    let out = build_with(Ts, &[("a.md", md)], json!({"items": items})).await;
+    for (doc, _) in &out.documents {
+        let shown = links(&doc.children);
+        assert!(
+            shown.iter().all(|l| !l.contains("()")),
+            "{}: {shown:?}",
+            doc.source
+        );
+    }
+}
+
 #[tokio::test]
 async fn empty_domains_get_no_pages() {
     let out = build_family(
