@@ -9,7 +9,7 @@ The API documentation framework:
 | Path | What |
 |---|---|
 | `crates/apidoc` | `lsdocs-apidoc`: a standalone model of API documentation (items, signatures, docstring sections and styles, name resolution). Depends on nothing of lsdocs; keep it that way. |
-| `crates/apidoc-plugin` | `lsdocs-apidoc-plugin`: the lsdocs side. A language package implements its `Language` trait; it generates pages, declares the domain's directives and roles, and resolves references. |
+| `crates/apidoc-plugin` | `lsdocs-apidoc-plugin`: the lsdocs side. A language package implements its `Language` trait (or `Family`, for languages that live together in source, such as C and C++, in one plugin); it generates pages, declares the domains' directives and roles, and resolves references. |
 
 The language packages are lsdocs-apidoc-python, -typescript, -rust and
 -clang.
@@ -22,10 +22,10 @@ documentation (https://lsdocs.github.io, "API documentation").
 - The domains `std` and `rst` have no extractors: their directives and
   roles (`option`, `envvar`, `productionlist`, `rst:directive`, ...) are
   sphinx-addons', as Sphinx adds them to every build (`py`, `c`, `cpp`,
-  `js`, `rs` come with their language packages).
+  `ts`, `rs` come with their language packages).
 - One page per module; no page per item.
 - Hook declarations (`apidoc-plugin`): `apply` writes every node kind
-  (`{"node": "*"}`), since `auto` inserts doc comments parsed by the project's parsers, which
+  (`{"node": "*"}`), since the auto directives insert doc comments parsed by the project's parsers, which
   can hold any node kind.
   It runs in `edit`, after every language plugin's `generate` (in the
   `generate` stage), so a role may name an item another language plugin

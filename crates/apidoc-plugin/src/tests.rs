@@ -8,10 +8,15 @@ use lsdocs_plugin_sdk::protocol::{Diagnostic, InitializeParams, Severity, SiteIn
 use lsdocs_plugin_sdk::testing::{TestRun, context_with_parsers, run};
 use serde_json::{Value, json};
 
-use super::{Extracted, Language, default_describe, default_signature, plugin, syntax};
+use super::{
+    Alias, Construct, Extracted, Family, Language, RoleDecl, ScopeKind, Single, Vocabulary,
+    default_describe, default_signature, family, family_problems, family_syntax, object_type,
+    plugin, syntax,
+};
 
 /// A language whose items are the plugin's `items` option: the framework
 /// tested without an extractor.
+#[derive(Clone, Copy)]
 struct Fake;
 
 impl Language for Fake {
@@ -23,6 +28,33 @@ impl Language for Fake {
     }
     fn code_language(&self) -> &str {
         "text"
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        Vocabulary {
+            constructs: vec![
+                Construct::new("function", ItemKind::Function, "function"),
+                Construct::new("class", ItemKind::Class, "class"),
+                Construct::new("method", ItemKind::Method, "method"),
+                Construct::new("attribute", ItemKind::Field, "attribute"),
+                Construct::new("property", ItemKind::Property, "property"),
+                Construct::new("data", ItemKind::Constant, "data"),
+                Construct::new("exception", ItemKind::Class, "exception"),
+                Construct::new("type", ItemKind::TypeAlias, "type"),
+                Construct::new("module", ItemKind::Module, "module").scope(ScopeKind::Names),
+            ],
+            scope_directive: Some("current-module".into()),
+            roles: vec![
+                RoleDecl::new("func", &["function", "method"]),
+                RoleDecl::new("meth", &["method", "function"]),
+                RoleDecl::new("class", &["class", "exception"]),
+                RoleDecl::new("attr", &["attribute", "property", "data"]),
+                RoleDecl::new("data", &["data"]),
+                RoleDecl::new("mod", &["module"]),
+                RoleDecl::new("type", &["type", "class", "exception"]),
+                RoleDecl::new("obj", &[]),
+            ],
+            ..Vocabulary::default()
+        }
     }
     fn extract(&self, options: &Value, _root: &Path) -> Result<Extracted, String> {
         let items: Vec<Item> =
@@ -87,15 +119,35 @@ async fn build(pages: &[(&str, &str)], options: Value) -> Vec<(Document, Vec<Dia
 
 /// [`build`], with everything the hooks produced.
 async fn build_run(pages: &[(&str, &str)], options: Value) -> TestRun {
+    build_with(Fake, pages, options).await
+}
+
+/// [`build_run`] for `language`.
+async fn build_with<L: Language + Copy>(
+    language: L,
+    pages: &[(&str, &str)],
+    options: Value,
+) -> TestRun {
     let primary = options["primary"] == true;
-    let syntax = syntax(&Fake, primary);
+    let syntax = syntax(&language, primary);
+    build_plugin(plugin(language, "0.0.0"), &syntax, pages, options).await
+}
+
+/// Parses `pages` with `syntax` and runs `plugin` over them, with the
+/// Markdown and reStructuredText parsers for `host/parse`.
+async fn build_plugin(
+    plugin: lsdocs_plugin_sdk::Plugin,
+    syntax: &lsdocs_plugin_sdk::protocol::Syntax,
+    pages: &[(&str, &str)],
+    options: Value,
+) -> TestRun {
     let documents = pages
         .iter()
         .map(|(source, text)| {
             let (doc, diagnostics) = if source.ends_with(".rst") {
-                lsdocs_parser_rst::parse(source, text, None, &syntax)
+                lsdocs_parser_rst::parse(source, text, None, syntax)
             } else {
-                lsdocs_parser_markdown::myst::parse_with_syntax(source, text, &syntax)
+                lsdocs_parser_markdown::myst::parse_with_syntax(source, text, syntax)
             };
             assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
             doc
@@ -108,7 +160,6 @@ async fn build_run(pages: &[(&str, &str)], options: Value) -> TestRun {
         },
         options,
     );
-    let plugin = plugin(Fake, "0.0.0");
     let ctx = context_with_parsers(
         &plugin,
         &init,
@@ -209,9 +260,9 @@ async fn hand_written_descriptions_auto_and_references() {
     let rst = ".. fk:module:: pkg\n\n\
                .. fk:function:: local(x: int) -> int\n\n   \
                Does *things*. See :fk:func:`helper` and :fk:class:`~pkg.Greeter`.\n\n\
-               .. fk:auto:: helper\n\n\
+               .. fk:auto-function:: helper\n\n\
                Also :fk:func:`local`, :fk:obj:`the greeter <Greeter>` and :fk:func:`missing`.\n";
-    let md = "```{fk:currentmodule} pkg\n```\n\n\
+    let md = "```{fk:current-module} pkg\n```\n\n\
               ```{fk:class} Other(Greeter)\nSee {fk:meth}`greet`.\n```\n";
     let out = build(
         &[("guide/a.rst", rst), ("b.md", md)],
@@ -270,7 +321,7 @@ async fn problems_are_warnings() {
     let out = build(
         &[(
             "a.md",
-            "```{fk:auto} nothing\n```\n\n```{fk:function} (x)\n```\n",
+            "```{fk:auto-function} nothing\n```\n\n```{fk:function} (x)\n```\n",
         )],
         json!({"items": items(), "generate": true}),
     )
@@ -281,7 +332,7 @@ async fn problems_are_warnings() {
         messages,
         [
             "fk:function: cannot read the signature \"(x)\"",
-            "fk:auto: no item named \"nothing\""
+            "fk:auto-function: no item named \"nothing\""
         ]
     );
     // Without generated pages, only hand-written items.
@@ -445,14 +496,36 @@ fn declares_hooks() {
         "exception",
         "type",
         "module",
-        "currentmodule",
+        "current-module",
     ]
     .iter()
     .map(|d| json!({"directive": format!("fk:{d}")}))
     .collect();
+    let all_directives = [
+        "function",
+        "auto-function",
+        "class",
+        "auto-class",
+        "method",
+        "auto-method",
+        "attribute",
+        "auto-attribute",
+        "property",
+        "auto-property",
+        "data",
+        "auto-data",
+        "exception",
+        "auto-exception",
+        "type",
+        "auto-type",
+        "module",
+        "auto-module",
+        "current-module",
+    ]
+    .map(|d| format!("fk:{d}"));
     let described = json!({"collection": {
         "name": "apidoc-fk-described",
-        "shape": {"record": {"path": {"list": "string"}, "kind": "any"}}
+        "shape": {"record": {"domain": "string", "path": {"list": "string"}, "kind": "any", "construct": {"optional": "string"}}}
     }});
     let index = json!({"collection": {
         "name": "apidoc-fk-index",
@@ -469,8 +542,19 @@ fn declares_hooks() {
             "priority": {"optional": "integer"}
         }}
     }});
-    let mut applying = describing.clone();
-    applying.push(json!({"directive": "fk:auto"}));
+    let link_roles = json!({"collection": {
+        "name": "link-roles",
+        "shape": {"record": {
+            "domain": "string",
+            "role": "string",
+            "kinds": {"list": "string"},
+            "domains": {"list": "string"}
+        }}
+    }});
+    let mut applying: Vec<Value> = all_directives
+        .iter()
+        .map(|d| json!({"directive": d}))
+        .collect();
     applying.push(json!({"role": "fk:*"}));
     applying.extend(
         [
@@ -495,7 +579,7 @@ fn declares_hooks() {
                 "scope": "project",
                 "stage": "generate",
                 "reads": [described],
-                "writes": [index, link_targets, {"documents": {}}]
+                "writes": [index, link_targets, link_roles, {"documents": {}}]
             },
             {
                 "id": "apply",
@@ -526,22 +610,7 @@ fn declares_hooks() {
             .map(|d| d["name"].as_str().unwrap().to_owned())
             .collect()
     };
-    assert_eq!(
-        names(&defines["directives"]),
-        [
-            "fk:function",
-            "fk:class",
-            "fk:method",
-            "fk:attribute",
-            "fk:property",
-            "fk:data",
-            "fk:exception",
-            "fk:type",
-            "fk:module",
-            "fk:currentmodule",
-            "fk:auto"
-        ]
-    );
+    assert_eq!(names(&defines["directives"]), all_directives);
     let roles = [
         "fk:func", "fk:meth", "fk:class", "fk:attr", "fk:data", "fk:mod", "fk:type", "fk:obj",
     ];
@@ -584,7 +653,7 @@ fn declares_hooks() {
 async fn pages_collect_is_not_sent_still_resolve() {
     let described = ".. fk:module:: pkg\n\n.. fk:function:: local(x: int) -> int\n";
     let roles = "See {fk:func}`pkg.local` and {fk:func}`pkg.helper`.\n";
-    let auto = "```{fk:auto} pkg.helper\n```\n";
+    let auto = "```{fk:auto-function} pkg.helper\n```\n";
     let out = build(
         &[("a.rst", described), ("b.md", roles), ("c.md", auto)],
         json!({"items": items()}),
@@ -677,7 +746,7 @@ async fn items_are_link_targets() {
             expect("method", "pkg.Greeter.greet", "api/fk/pkg.md"),
             expect("function", "pkg.helper", "api/fk/pkg.md"),
             expect("module", "pkg.sub", "api/fk/pkg.sub.md"),
-            expect("constant", "pkg.sub.LIMIT", "api/fk/pkg.sub.md"),
+            expect("data", "pkg.sub.LIMIT", "api/fk/pkg.sub.md"),
         ]
     );
 }
@@ -815,7 +884,7 @@ fn declarations_have_descriptions() {
     fn missing(description: Option<&String>) -> bool {
         description.is_none_or(|d| d.trim().is_empty())
     }
-    let defines = crate::defines(&Fake, true);
+    let defines = crate::defines(syntax(&Fake, true));
     let mut absent = Vec::new();
     for directive in &defines.directives {
         let syntax = &directive.syntax;
@@ -834,4 +903,817 @@ fn declarations_have_descriptions() {
         }
     }
     assert!(absent.is_empty(), "no description: {}", absent.join(", "));
+}
+
+/// A language with a small vocabulary of its own: a scope construct, a
+/// page construct, a construct sharing its kind with none, aliases, a
+/// domain alias and a fallback domain. Its items are the `items` option.
+#[derive(Clone, Copy)]
+struct Tl;
+
+impl Language for Tl {
+    fn domain(&self) -> &str {
+        "tl"
+    }
+    fn name(&self) -> &str {
+        "Test"
+    }
+    fn code_language(&self) -> &str {
+        "text"
+    }
+    fn extract(&self, options: &Value, _root: &Path) -> Result<Extracted, String> {
+        Fake.extract(options, _root)
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        Vocabulary {
+            constructs: vec![
+                Construct::new("module", ItemKind::Module, "module").scope(ScopeKind::Names),
+                Construct::new("class", ItemKind::Class, "class"),
+                Construct::new("class-method", ItemKind::Method, "classmethod"),
+                Construct::new("header", ItemKind::Module, "header")
+                    .scope(ScopeKind::Page)
+                    .no_auto(),
+            ],
+            scope_directive: Some("current-module".into()),
+            roles: vec![RoleDecl::new("func", &["function", "classmethod"])],
+            aliases: vec![
+                Alias::directive("classmethod", "class-method"),
+                Alias::role("meth", "func"),
+            ],
+            domain_alias: Some("tla".into()),
+            fallback: vec!["c".into()],
+        }
+    }
+}
+
+#[test]
+fn declares_exactly_the_vocabulary() {
+    let syntax = syntax(&Tl, false);
+    let mut directives: Vec<String> = syntax.directives.iter().map(|d| d.name.clone()).collect();
+    directives.sort();
+    let mut expected: Vec<String> = [
+        "module",
+        "auto-module",
+        "class",
+        "auto-class",
+        "class-method",
+        "auto-class-method",
+        "header",
+        "current-module",
+        "classmethod",
+    ]
+    .iter()
+    .flat_map(|n| [format!("tl:{n}"), format!("tla:{n}")])
+    .collect();
+    expected.sort();
+    assert_eq!(directives, expected);
+    let mut roles: Vec<String> = syntax.roles.iter().map(|r| r.name.clone()).collect();
+    roles.sort();
+    assert_eq!(roles, ["tl:func", "tl:meth", "tla:func", "tla:meth"]);
+}
+
+#[test]
+fn aliases_name_their_canonical() {
+    let syntax = syntax(&Tl, false);
+    let alias = syntax
+        .directives
+        .iter()
+        .find(|d| d.name == "tl:classmethod")
+        .unwrap();
+    assert!(
+        alias
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("`tl:class-method`"),
+        "{alias:?}"
+    );
+    let role = syntax.roles.iter().find(|r| r.name == "tl:meth").unwrap();
+    assert!(role.description.as_deref().unwrap().contains("`tl:func`"));
+}
+
+#[test]
+fn object_type_prefers_construct() {
+    assert_eq!(
+        object_type(&Tl, &ItemKind::Method, Some("class-method")),
+        "classmethod"
+    );
+    assert_eq!(object_type(&Tl, &ItemKind::Method, None), "classmethod");
+    assert_eq!(object_type(&Tl, &ItemKind::Package, None), "module");
+}
+
+/// The object targets of `doc`: id and kind.
+fn targets(doc: &Document) -> Vec<(String, String)> {
+    doc.descendants()
+        .filter_map(|n| match n {
+            Node::ObjectTarget(t) => Some((t.id.clone(), t.kind.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The pages `rst` and `md` built with [`Tl`], without generated items.
+async fn tl_page(rst: &str) -> (Document, Vec<Diagnostic>) {
+    build_with(Tl, &[("a.rst", rst)], json!({"items": []}))
+        .await
+        .documents
+        .into_iter()
+        .find(|(d, _)| d.source == "a.rst")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn alias_directive_behaves_as_canonical() {
+    let (alias, _) = tl_page(".. tl:class:: C\n\n   .. tl:classmethod:: m()\n").await;
+    let (canonical, _) = tl_page(".. tl:class:: C\n\n   .. tl:class-method:: m()\n").await;
+    assert_eq!(targets(&alias), targets(&canonical));
+    assert!(targets(&alias).contains(&("tl.C.m".into(), "classmethod".into())));
+}
+
+#[tokio::test]
+async fn domain_alias_prefix_works() {
+    let (doc, diagnostics) = tl_page(".. tla:class:: C\n").await;
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(targets(&doc), [("tl.C".to_owned(), "class".to_owned())]);
+}
+
+#[tokio::test]
+async fn scope_with_content_ends_with_the_block() {
+    let (doc, _) =
+        tl_page(".. tl:module:: a\n\n   .. tl:class:: X\n\n.. tl:class:: Y\n\nSee :tl:func:`f`.\n")
+            .await;
+    let ids: Vec<String> = targets(&doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["tl.a", "tl.a.X", "tl.Y"]);
+    // A reference after the block is not in `a`.
+    let pending = doc
+        .descendants()
+        .find_map(|n| match n {
+            Node::PendingReference(p) => Some(p.scope.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(pending.is_empty(), "{pending:?}");
+}
+
+#[tokio::test]
+async fn scope_without_content_lasts() {
+    let (doc, _) = tl_page(
+        ".. tl:module:: a\n\n.. tl:class:: Y\n\n.. tl:current-module:: b\n\n.. tl:class:: Z\n",
+    )
+    .await;
+    let ids: Vec<String> = targets(&doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["tl.a", "tl.a.Y", "tl.b.Z"]);
+}
+
+#[tokio::test]
+async fn page_scope_sets_no_scope() {
+    let (doc, _) = tl_page(".. tl:header:: foo.h\n\n   .. tl:class:: X\n").await;
+    assert_eq!(
+        targets(&doc),
+        [
+            ("tl.foo.h".to_owned(), "header".to_owned()),
+            ("tl.X".to_owned(), "class".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn auto_checks_construct_then_kind() {
+    let items = json!([{
+        "kind": "module",
+        "path": ["pkg"],
+        "members": [{
+            "kind": "class",
+            "path": ["pkg", "C"],
+            "members": [
+                {"kind": "method", "path": ["pkg", "C", "made"], "construct": "class-method"},
+                {"kind": "method", "path": ["pkg", "C", "plain"]}
+            ]
+        }]
+    }]);
+    let rst = ".. tl:auto-class-method:: pkg.C.made\n\n\
+               .. tl:auto-class-method:: pkg.C.plain\n\n\
+               .. tl:auto-class-method:: pkg.C\n";
+    let out = build_with(Tl, &[("a.rst", rst)], json!({"items": items})).await;
+    let (doc, diagnostics) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.rst")
+        .unwrap();
+    let ids: Vec<String> = targets(doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["tl.pkg.C.made", "tl.pkg.C.plain"]);
+    let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["tl:auto-class-method: \"pkg.C\" is a class, not a class-method"]
+    );
+}
+
+/// Names a vocabulary does not declare are left as they are: the host
+/// warns of them (`unhandled-directive`).
+#[tokio::test]
+async fn undeclared_names_are_not_directives() {
+    let (doc, _) = tl_page(".. tl:auto:: C\n\n.. tl:currentmodule:: a\n\n.. tl:class:: Y\n").await;
+    let ids: Vec<String> = targets(&doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["tl.Y"]);
+    assert!(
+        !doc.descendants()
+            .any(|n| matches!(n, Node::Custom(c) if c.kind == "api-auto"))
+    );
+}
+
+#[tokio::test]
+async fn link_roles_entries() {
+    let out = build_with(Tl, &[], json!({"items": []})).await;
+    let entries: Vec<Value> = out
+        .entries("link-roles")
+        .into_iter()
+        .map(|e| e.value)
+        .collect();
+    let takes = json!(["function", "classmethod"]);
+    for (domain, role, domains) in [
+        ("tl", "func", json!(["tl", "c"])),
+        ("tl", "meth", json!(["tl", "c"])),
+        ("tla", "func", json!(["tl", "tla", "c"])),
+        ("tla", "meth", json!(["tl", "tla", "c"])),
+    ] {
+        let entry = json!({"domain": domain, "role": role, "kinds": takes, "domains": domains});
+        assert!(entries.contains(&entry), "no {entry} in {entries:#?}");
+    }
+    assert_eq!(entries.len(), 4);
+}
+
+#[tokio::test]
+async fn link_target_kind_is_object_type() {
+    let items = json!([{
+        "kind": "class",
+        "path": ["C"],
+        "members": [{"kind": "method", "path": ["C", "m"], "construct": "class-method"}]
+    }]);
+    let out = build_with(Tl, &[], json!({"items": items})).await;
+    let kinds: Vec<(String, String)> = out
+        .entries("link-targets")
+        .into_iter()
+        .map(|e| {
+            (
+                e.value["name"].as_str().unwrap().to_owned(),
+                e.value["kind"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        kinds.contains(&("C.m".into(), "classmethod".into())),
+        "{kinds:?}"
+    );
+}
+
+/// The links `md`'s roles become, resolved by [`Tl`] against one index
+/// holding its own items and the `c` items `c_items` (name, page), with
+/// `c` as its fallback domain, as a family's index holds both.
+fn tl_links(md: &str, own: &[(&str, &str)], c_items: &[(&str, &str)]) -> Vec<String> {
+    let entry = |domain: &str, name: &str, page: &str| lsdocs_apidoc::index::Entry {
+        domain: domain.into(),
+        path: vec![name.into()],
+        kind: ItemKind::Function,
+        object_type: "function".into(),
+        page: page.into(),
+        anchor: lsdocs_apidoc::anchor(domain, &[name.into()]),
+    };
+    let mut index = lsdocs_apidoc::Index::new();
+    for (name, page) in own {
+        index.add(entry("tl", name, page));
+    }
+    for (name, page) in c_items {
+        index.add(entry("c", name, page));
+    }
+    let (mut doc, _) =
+        lsdocs_parser_markdown::myst::parse_with_syntax("a.md", md, &syntax(&Tl, false));
+    let mut diagnostics = Vec::new();
+    crate::domain::resolve_roles(
+        &Tl,
+        &crate::domain::Lookup::new(&index, &["c".to_owned()]),
+        &mut doc.children,
+        "a.md",
+        &[],
+        &mut diagnostics,
+    );
+    links(&doc.children)
+}
+
+#[test]
+fn own_domain_wins_over_fallback() {
+    assert_eq!(
+        tl_links(
+            "{tl:func}`add`\n",
+            &[("add", "api/tl/add.md")],
+            &[("add", "api/c/foo.md")]
+        ),
+        ["add -> api/tl/add.md#tl.add"]
+    );
+}
+
+#[test]
+fn alias_prefix_roles_resolve() {
+    assert_eq!(
+        tl_links("{tla:func}`add`\n", &[("add", "api/tl/add.md")], &[]),
+        ["add -> api/tl/add.md#tl.add"]
+    );
+    // A miss stays a reference in the domain as written, so the site's
+    // resolver uses that domain's roles (`js` searches `ts`, then `js`).
+    let (mut doc, _) = lsdocs_parser_markdown::myst::parse_with_syntax(
+        "a.md",
+        "{tla:func}`nowhere`\n",
+        &syntax(&Tl, false),
+    );
+    crate::domain::resolve_roles(
+        &Tl,
+        &crate::domain::Lookup::new(&lsdocs_apidoc::Index::new(), &[]),
+        &mut doc.children,
+        "a.md",
+        &[],
+        &mut Vec::new(),
+    );
+    assert_eq!(pending(&doc).domain, "tla");
+}
+
+#[tokio::test]
+async fn nested_scope_constructs_are_qualified() {
+    let (doc, _) = tl_page(
+        ".. tl:module:: outer\n\n   .. tl:module:: inner\n\n      .. tl:class:: X\n\n\
+         .. tl:current-module:: x\n\n.. tl:module:: b\n",
+    )
+    .await;
+    let ids: Vec<String> = targets(&doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(
+        ids,
+        ["tl.outer", "tl.outer.inner", "tl.outer.inner.X", "tl.b"]
+    );
+}
+
+#[tokio::test]
+async fn generic_auto_takes_finer_constructs() {
+    let mut items = items();
+    items[0]["members"][0]["members"][0]["construct"] = json!("class-method");
+    let out = build_run(
+        &[("a.rst", ".. fk:auto-method:: pkg.Greeter.greet\n")],
+        json!({"items": items}),
+    )
+    .await;
+    let (doc, diagnostics) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.rst")
+        .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    find(doc, "fk.pkg.Greeter.greet");
+}
+
+#[test]
+fn vocabulary_problems() {
+    assert_eq!(Tl.vocabulary().problems(), Vec::<String>::new());
+    assert_eq!(Fake.vocabulary().problems(), Vec::<String>::new());
+    let mut broken = Tl.vocabulary();
+    broken
+        .aliases
+        .push(Alias::directive("autoclass", "auto-klass"));
+    broken.aliases.push(Alias::role("fn", "fun"));
+    broken
+        .constructs
+        .push(Construct::new("class", ItemKind::Class, "class"));
+    assert_eq!(
+        broken.problems(),
+        [
+            "the construct `class` is declared twice",
+            "the directive alias `autoclass` stands for `auto-klass`, which is not declared",
+            "the role alias `fn` stands for `fun`, which is not declared",
+        ]
+    );
+}
+
+/// A language of the test family: [`Tl`], or a minimal C.
+#[derive(Clone, Copy, PartialEq)]
+enum Tf {
+    Tl,
+    C,
+}
+
+impl Language for Tf {
+    fn domain(&self) -> &str {
+        match self {
+            Tf::Tl => "tl",
+            Tf::C => "c",
+        }
+    }
+    fn name(&self) -> &str {
+        match self {
+            Tf::Tl => "Test",
+            Tf::C => "C",
+        }
+    }
+    fn code_language(&self) -> &str {
+        "text"
+    }
+    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
+        Fake.extract(options, root)
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        match self {
+            Tf::Tl => Tl.vocabulary(),
+            Tf::C => Vocabulary {
+                constructs: vec![
+                    Construct::new("function", ItemKind::Function, "function"),
+                    Construct::new("header", ItemKind::Module, "header")
+                        .scope(ScopeKind::Page)
+                        .no_auto(),
+                ],
+                roles: vec![RoleDecl::new("func", &["function"])],
+                ..Vocabulary::default()
+            },
+        }
+    }
+}
+
+/// The test family: `tl` (falling back to `c`) and `c`, its items the
+/// `items` option, each top-level item naming its domain.
+struct TestFamily;
+
+impl Family for TestFamily {
+    type Language = Tf;
+    fn name(&self) -> &str {
+        "tf"
+    }
+    fn languages(&self) -> &[Tf] {
+        &[Tf::Tl, Tf::C]
+    }
+    /// A `tl` item with C linkage is also a `c` target, by its own name.
+    fn also_in(&self, item: &Item) -> Vec<(String, Vec<String>)> {
+        match item.extra.get("linkage").map(String::as_str) {
+            Some("C") => vec![("c".into(), vec![item.name().to_owned()])],
+            _ => Vec::new(),
+        }
+    }
+    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
+        Fake.extract(options, root)
+    }
+}
+
+/// A `c` header `lib` with a function `add`, and a `tl` module `app`
+/// whose docs refer to it.
+fn family_items() -> Value {
+    json!([
+        {"kind": "module", "path": ["lib"], "domain": "c", "members": [
+            {"kind": "function", "path": ["lib", "add"]}
+        ]},
+        {"kind": "module", "path": ["app"], "domain": "tl",
+         "docs": "Uses {tl:func}`lib.add`.\n"}
+    ])
+}
+
+async fn build_family(pages: &[(&str, &str)], options: Value) -> TestRun {
+    let primary = options["primary"].as_str().map(str::to_owned);
+    let syntax = family_syntax(&TestFamily, primary.as_deref());
+    build_plugin(family(TestFamily, "0.0.0"), &syntax, pages, options).await
+}
+
+#[test]
+fn family_declares_every_language() {
+    let plugin = family(TestFamily, "0.0.0");
+    let setup = lsdocs_plugin_sdk::Setup::with_settings(InitializeParams::default(), json!({}));
+    let caps = serde_json::to_value(plugin.capabilities_for(&setup)).unwrap();
+    let text = caps.to_string();
+    assert!(text.contains("apidoc-tf-index"), "{caps:#}");
+    assert!(!text.contains("apidoc-c-index"), "{caps:#}");
+    let syntax = family_syntax(&TestFamily, None);
+    let directives: Vec<&str> = syntax.directives.iter().map(|d| d.name.as_str()).collect();
+    for name in [
+        "c:function",
+        "c:auto-function",
+        "c:header",
+        "tl:class",
+        "tla:class",
+    ] {
+        assert!(directives.contains(&name), "{name}: {directives:?}");
+    }
+    let roles: Vec<&str> = syntax.roles.iter().map(|r| r.name.as_str()).collect();
+    assert!(
+        roles.contains(&"c:func") && roles.contains(&"tl:func"),
+        "{roles:?}"
+    );
+}
+
+#[tokio::test]
+async fn role_falls_back_within_family() {
+    let out = build_family(
+        &[("a.md", "{tl:func}`lib.add`\n")],
+        json!({"items": family_items()}),
+    )
+    .await;
+    let (a, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert_eq!(links(&a.children), ["lib.add -> api/c/lib.md#c.lib.add"]);
+}
+
+#[tokio::test]
+async fn generated_page_falls_back_within_family() {
+    let out = build_family(&[], json!({"items": family_items()})).await;
+    let (app, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "api/tl/app.md")
+        .unwrap();
+    let found = links(&app.children);
+    assert!(
+        found
+            .iter()
+            .any(|l| l.starts_with("lib.add -> ") && l.ends_with("c/lib.md#c.lib.add")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn fallback_outside_family_is_a_problem() {
+    let problems = family_problems(&Single::new(Tl));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("`c`"), "{problems:?}");
+    assert!(family_problems(&TestFamily).is_empty());
+}
+
+#[tokio::test]
+async fn primary_names_a_domain() {
+    let syntax = family_syntax(&TestFamily, Some("c"));
+    let bare: Vec<&str> = syntax
+        .roles
+        .iter()
+        .map(|r| r.name.as_str())
+        .filter(|n| !n.contains(':'))
+        .collect();
+    assert_eq!(bare, ["func"]);
+    let out = build_family(
+        &[("a.md", "{func}`lib.add`\n")],
+        json!({"items": family_items(), "primary": "c"}),
+    )
+    .await;
+    let (a, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert_eq!(links(&a.children), ["lib.add() -> api/c/lib.md#c.lib.add"]);
+    let err = crate::family::primary(&TestFamily, &json!({"primary": true})).unwrap_err();
+    assert!(err.contains("`tl`") && err.contains("`c`"), "{err}");
+    assert_eq!(
+        crate::family::primary(&Single::new(Tl), &json!({"primary": true})).unwrap(),
+        Some("tl".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn output_per_domain() {
+    let sources = |out: &TestRun| -> Vec<String> {
+        let mut s: Vec<String> = out
+            .documents
+            .iter()
+            .map(|(d, _)| d.source.clone())
+            .collect();
+        s.sort();
+        s
+    };
+    let out = build_family(&[], json!({"items": family_items()})).await;
+    assert_eq!(
+        sources(&out),
+        [
+            "api/c/index.md",
+            "api/c/lib.md",
+            "api/tl/app.md",
+            "api/tl/index.md"
+        ]
+    );
+    let out = build_family(
+        &[],
+        json!({"items": family_items(), "c": {"output": "api/cee"}}),
+    )
+    .await;
+    assert_eq!(
+        sources(&out),
+        [
+            "api/cee/index.md",
+            "api/cee/lib.md",
+            "api/tl/app.md",
+            "api/tl/index.md"
+        ]
+    );
+}
+
+/// [`family_items`], with a `tl` function `app.run` that is also a `c`
+/// target (C linkage), and C's `add` documented as calling it.
+fn linked_items() -> Value {
+    json!([
+        {"kind": "module", "path": ["lib"], "domain": "c", "members": [
+            {"kind": "function", "path": ["lib", "add"],
+             "docs": "Calls {tl:func}`app.run`.\n"}
+        ]},
+        {"kind": "module", "path": ["app"], "domain": "tl", "members": [
+            {"kind": "function", "path": ["app", "run"], "extra": {"linkage": "C"}}
+        ]}
+    ])
+}
+
+/// The last domain's auto-placed item names the first domain's role: it
+/// resolves, whatever order the family declares its languages in.
+#[tokio::test]
+async fn auto_docs_resolve_every_domains_roles() {
+    let out = build_family(
+        &[("a.md", "```{c:auto-function} lib.add\n```\n")],
+        json!({"items": linked_items()}),
+    )
+    .await;
+    let (a, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    let found = links(&a.children);
+    assert!(
+        found
+            .iter()
+            .any(|l| l.ends_with("api/tl/app.md#tl.app.run")),
+        "{found:?}"
+    );
+}
+
+/// A scope written for one domain does not qualify another's roles: a
+/// `c` role inside a `tl` module named `app` is not looked up as
+/// `app.run`, so with `c` items `app.run` and `lib.run` it is ambiguous.
+#[tokio::test]
+async fn scopes_are_their_domains() {
+    let out = build_family(
+        &[(
+            "a.md",
+            "```{tl:module} app
+
+{c:func}`run`
+```
+",
+        )],
+        json!({"items": json!([
+            {"kind": "module", "path": ["app"], "domain": "c", "members": [
+                {"kind": "function", "path": ["app", "run"]}
+            ]},
+            {"kind": "module", "path": ["lib"], "domain": "c", "members": [
+                {"kind": "function", "path": ["lib", "run"]}
+            ]}
+        ])}),
+    )
+    .await;
+    let (_, diagnostics) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("more than one target")),
+        "{diagnostics:?}"
+    );
+}
+
+/// An item described in one domain scopes only that domain's roles: a
+/// `tl` role in a `c:function add` description is not looked up as
+/// `add.run`, so with `tl` items `add.run` and `other.run` it is ambiguous.
+#[tokio::test]
+async fn item_scopes_are_their_domains() {
+    let out = build_family(
+        &[(
+            "a.md",
+            "```{c:function} add()
+
+{tl:func}`run`
+```
+",
+        )],
+        json!({"items": json!([
+            {"kind": "module", "path": ["add"], "domain": "tl", "members": [
+                {"kind": "function", "path": ["add", "run"]}
+            ]},
+            {"kind": "module", "path": ["other"], "domain": "tl", "members": [
+                {"kind": "function", "path": ["other", "run"]}
+            ]}
+        ])}),
+    )
+    .await;
+    let (_, diagnostics) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("more than one target")),
+        "{diagnostics:?}"
+    );
+}
+
+/// A family indexes an item under the extra domains it names (C linkage).
+#[tokio::test]
+async fn extra_domains_index_an_item() {
+    let out = build_family(
+        &[("a.md", "{c:func}`run`\n")],
+        json!({"items": linked_items()}),
+    )
+    .await;
+    let (a, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert_eq!(links(&a.children), ["run() -> api/tl/app.md#tl.app.run"]);
+    let targets: Vec<(String, String)> = out
+        .entries("link-targets")
+        .into_iter()
+        .map(|e| {
+            (
+                e.value["domain"].as_str().unwrap().to_owned(),
+                e.value["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(targets.contains(&("c".into(), "run".into())), "{targets:?}");
+}
+
+/// Without `primary`, unprefixed roles are not the domain's, even where
+/// another plugin declares them.
+#[tokio::test]
+async fn bare_roles_need_primary() {
+    let syntax = syntax(&Fake, true);
+    let out = build_plugin(
+        plugin(Fake, "0.0.0"),
+        &syntax,
+        &[("a.md", "{func}`pkg.helper`\n")],
+        json!({"items": items()}),
+    )
+    .await;
+    let (a, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert!(links(&a.children).is_empty());
+}
+
+/// Items of a domain the family lacks are reported, not dropped silently.
+#[tokio::test]
+async fn unknown_item_domains_warn() {
+    let out = build_family(
+        &[],
+        json!({"items": json!([{"kind": "module", "path": ["x"], "domain": "c++"}])}),
+    )
+    .await;
+    let messages: Vec<String> = out
+        .project_diagnostics
+        .iter()
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("`c++`") && m.contains("`tl`")),
+        "{messages:?}"
+    );
+}
+
+/// A family's `primary` and domain tables are checked when the settings
+/// are read: one error, naming what is allowed.
+#[test]
+fn family_settings_are_checked_at_setup() {
+    let dir = std::env::temp_dir().join(format!("lsdocs-apidoc-tf-{}", std::process::id()));
+    let settings = dir.join("lsdocs/tf/settings.toml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let params = InitializeParams {
+        config: lsdocs_plugin_sdk::protocol::ConfigInfo {
+            dir: dir.to_string_lossy().into_owned(),
+            name: "tf".into(),
+        },
+        ..InitializeParams::default()
+    };
+    let setup = |text: &str| {
+        std::fs::write(&settings, text).unwrap();
+        family(TestFamily, "0.0.0").setup(&params)
+    };
+    let primary_true = setup("primary = true\n");
+    let primary_unknown = setup("primary = \"cxx\"\n");
+    let bad_key = setup("[c]\nouput = \"x\"\n");
+    let same_output = setup("[c]\noutput = \"api\"\n[tl]\noutput = \"api\"\n");
+    let fine = setup("primary = \"c\"\n[c]\noutput = \"api/cee\"\n");
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = primary_true.unwrap_err();
+    assert!(err.contains("`tl`") && err.contains("`c`"), "{err}");
+    assert!(primary_unknown.unwrap_err().contains("`cxx`"));
+    assert!(bad_key.unwrap_err().contains("`ouput`"));
+    assert!(same_output.unwrap_err().contains("`api`"));
+    assert!(fine.is_ok(), "{fine:?}");
 }

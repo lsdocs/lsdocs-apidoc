@@ -2,7 +2,7 @@
 //! `module`, `auto`, and references.
 
 use lsdocs_apidoc::index::{Resolved, split_name};
-use lsdocs_apidoc::{Index, ItemKind};
+use lsdocs_apidoc::{Index, Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{
     Custom, Directive as DirectiveNode, Document, Node, PendingReference, Span, Text,
 };
@@ -11,30 +11,37 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::render::{Renderer, api_item, code, link};
-use crate::{Language, State, warning};
+use crate::{Construct, Language, ScopeKind, State, Vocabulary, warning};
 
 /// What a directive node of the domain is.
 enum Directive {
-    /// An object description: its kind.
-    Object(ItemKind),
-    /// `module` (anchored) or `currentmodule` (not).
-    Module { anchored: bool },
-    /// `auto`.
-    Auto,
+    /// Describes a construct by hand.
+    Describe(Construct),
+    /// Places a construct's generated documentation.
+    Auto(Construct),
+    /// Sets the current scope.
+    SetScope,
 }
 
-fn directive(language: &impl Language, kind: &str) -> Option<Directive> {
-    let rest = kind.strip_prefix(language.domain())?.strip_prefix(':')?;
-    match rest {
-        "module" => Some(Directive::Module { anchored: true }),
-        "currentmodule" => Some(Directive::Module { anchored: false }),
-        "auto" => Some(Directive::Auto),
-        object => language
-            .objects()
-            .into_iter()
-            .find(|(name, _)| name == object)
-            .map(|(_, kind)| Directive::Object(kind)),
+fn directive(language: &impl Language, vocabulary: &Vocabulary, kind: &str) -> Option<Directive> {
+    let (prefix, rest) = kind.split_once(':')?;
+    if !vocabulary
+        .prefixes(language.domain())
+        .iter()
+        .any(|p| p == prefix)
+    {
+        return None;
     }
+    let rest = vocabulary.canonical_directive(rest);
+    if vocabulary.scope_directive.as_deref() == Some(rest) {
+        return Some(Directive::SetScope);
+    }
+    if let Some(name) = rest.strip_prefix("auto-")
+        && let Some(construct) = vocabulary.construct(name).filter(|c| c.auto)
+    {
+        return Some(Directive::Auto(construct.clone()));
+    }
+    vocabulary.construct(rest).cloned().map(Directive::Describe)
 }
 
 fn argument(c: &DirectiveNode) -> &str {
@@ -60,54 +67,109 @@ fn object_scope(c: &DirectiveNode, scope: &[String]) -> Vec<String> {
 
 /// The items `document` describes by hand (object directives without
 /// `:noindex:`), with their kinds.
-pub(crate) fn described(
-    language: &impl Language,
-    document: &Document,
-) -> Vec<(Vec<String>, ItemKind)> {
+pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<Described> {
+    /// `enclosing` is the item whose content `nodes` are (empty on the
+    /// page itself): a scope construct in it is named inside it.
     fn walk(
         language: &impl Language,
+        vocabulary: &Vocabulary,
         nodes: &[Node],
         scope: &mut Vec<String>,
-        out: &mut Vec<(Vec<String>, ItemKind)>,
+        enclosing: &[String],
+        out: &mut Vec<Described>,
     ) {
         for node in nodes {
             let Node::Directive(c) = node else {
-                walk(language, node.children(), scope, out);
+                walk(language, vocabulary, node.children(), scope, enclosing, out);
                 continue;
             };
-            match directive(language, &c.name) {
-                Some(Directive::Module { anchored }) => {
+            match directive(language, vocabulary, &c.name) {
+                Some(Directive::SetScope) => {
                     *scope = split_name(argument(c));
-                    if anchored && !flag(c, "noindex") {
-                        out.push((scope.clone(), ItemKind::Module));
-                    }
-                    walk(language, &c.children, scope, out);
                 }
-                Some(Directive::Object(kind)) => {
+                Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
+                    let named = nested_name(enclosing, argument(c));
+                    if !flag(c, "noindex") {
+                        out.push((named.clone(), construct.kind, Some(construct.name)));
+                    }
+                    if c.children.is_empty() {
+                        *scope = named;
+                    } else {
+                        walk(
+                            language,
+                            vocabulary,
+                            &c.children,
+                            &mut named.clone(),
+                            &named,
+                            out,
+                        );
+                    }
+                }
+                Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Page => {
+                    if !flag(c, "noindex") {
+                        out.push((
+                            vec![argument(c).to_owned()],
+                            construct.kind,
+                            Some(construct.name),
+                        ));
+                    }
+                    walk(language, vocabulary, &c.children, scope, enclosing, out);
+                }
+                Some(Directive::Describe(construct)) => {
                     let outer = object_scope(c, scope);
-                    match language.describe(kind.clone(), argument(c), &outer) {
+                    match language.describe(&construct, argument(c), &outer) {
                         Some(item) => {
                             if !flag(c, "noindex") {
-                                out.push((item.path.clone(), kind));
+                                out.push((
+                                    item.path.clone(),
+                                    item.kind.clone(),
+                                    item.construct.clone(),
+                                ));
                             }
                             let mut inner = item.path.clone();
-                            walk(language, &c.children, &mut inner, out);
+                            walk(
+                                language,
+                                vocabulary,
+                                &c.children,
+                                &mut inner,
+                                &item.path,
+                                out,
+                            );
                         }
-                        None => walk(language, &c.children, scope, out),
+                        None => walk(language, vocabulary, &c.children, scope, enclosing, out),
                     }
                 }
-                Some(Directive::Auto) => {}
-                None => walk(language, &c.children, scope, out),
+                Some(Directive::Auto(_)) => {}
+                None => walk(language, vocabulary, &c.children, scope, enclosing, out),
             }
         }
     }
+    let vocabulary = language.vocabulary();
     let mut out = Vec::new();
-    walk(language, &document.children, &mut Vec::new(), &mut out);
+    walk(
+        language,
+        &vocabulary,
+        &document.children,
+        &mut Vec::new(),
+        &[],
+        &mut out,
+    );
     out
 }
 
+/// The name of a scope construct written `argument` in the content of
+/// `enclosing`: inside it (a namespace in a namespace); on the page
+/// itself, as written (modules are named in full).
+fn nested_name(enclosing: &[String], argument: &str) -> Vec<String> {
+    enclosing
+        .iter()
+        .cloned()
+        .chain(split_name(argument))
+        .collect()
+}
+
 /// Expands the domain's directives in `document` and resolves its roles.
-pub(crate) async fn apply<L: Language>(
+pub(crate) async fn expand_page<L: Language>(
     language: &L,
     state: &State,
     renderer: &Renderer<'_, L>,
@@ -117,31 +179,76 @@ pub(crate) async fn apply<L: Language>(
     let page = document.source.clone();
     // Object and module directives, with `auto` left as placeholders.
     let children = std::mem::take(&mut document.children);
-    document.children = expand(language, children, &mut Vec::new(), diagnostics);
+    let vocabulary = language.vocabulary();
+    document.children = expand(
+        language,
+        &vocabulary,
+        children,
+        &mut Vec::new(),
+        &[],
+        diagnostics,
+    );
     // Each `auto`, rendered from the generated items.
     let mut autos = Vec::new();
-    collect_autos(&document.children, &mut autos);
+    collect_autos(language.domain(), &document.children, &mut autos);
     let mut rendered = Vec::new();
-    for (name, members, span, scope) in autos {
+    for (name, members, span, scope, construct) in autos {
         let path = split_name(&name);
-        let found = state.item(&path).or_else(|| {
+        let found = state.item(language.domain(), &path).or_else(|| {
             match state
                 .index
                 .0
-                .resolve(language.domain(), &name, &scope, None)
+                .resolve(language.domain(), &name, &scope, &|_| true)
             {
-                Resolved::Found(entry) => state.item(&entry.path),
+                Resolved::Found(entry) => state.item(language.domain(), &entry.path),
                 _ => None,
             }
         });
+        let wanted = vocabulary.construct(&construct);
+        // The first construct of a kind is its generic one: it takes any
+        // item of that kind (`auto-method` a class method); a finer one
+        // takes only its own construct, or an item no finer than its kind.
+        let generic = |wanted: &Construct| {
+            vocabulary
+                .constructs
+                .iter()
+                .find(|c| c.kind == wanted.kind)
+                .is_some_and(|c| c.name == wanted.name)
+        };
+        let fits = |item: &Item| match (&item.construct, wanted) {
+            (_, None) => true,
+            (Some(made), Some(wanted)) => {
+                *made == wanted.name || (item.kind == wanted.kind && generic(wanted))
+            }
+            (None, Some(wanted)) => item.kind == wanted.kind,
+        };
         match found {
+            Some(item) if !fits(item) => {
+                let is = item
+                    .construct
+                    .clone()
+                    .unwrap_or_else(|| item.kind.label().to_owned());
+                diagnostics.push(warning(
+                    span,
+                    format!(
+                        "{}:auto-{construct}: {name:?} is {} {is}, not {} {construct}",
+                        language.domain(),
+                        crate::article(&is),
+                        crate::article(&construct),
+                    ),
+                ));
+                rendered.push(Vec::new());
+            }
             Some(item) => {
                 rendered.push(renderer.auto(item, members, &page, &state.index.0).await);
             }
             None => {
                 diagnostics.push(warning(
                     span,
-                    format!("{}:auto: no item named {name:?}", language.domain()),
+                    format!(
+                        "{}:auto-{construct}: no item named {name:?}",
+                        language.domain()
+                    ),
                 ));
                 rendered.push(Vec::new());
             }
@@ -150,12 +257,27 @@ pub(crate) async fn apply<L: Language>(
     diagnostics.extend(renderer.take_diagnostics());
     let mut rendered = rendered.into_iter();
     let children = std::mem::take(&mut document.children);
-    document.children = replace_autos(children, &mut rendered);
-    // References, in the scope they are written in.
+    document.children = replace_autos(language.domain(), children, &mut rendered);
+}
+
+/// Resolves `language`'s references in `document`, each in the scope it
+/// is written in (its domain's `api-scope` markers and `api-item`s). Run
+/// after every domain's [`expand_page`], so the doc comments an auto
+/// directive of any domain placed are there; the markers stay for the
+/// other domains' passes ([`strip_scope_markers`] removes them).
+pub(crate) fn resolve_page(
+    language: &impl Language,
+    lookup: &Lookup<'_>,
+    document: &mut Document,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let page = document.source.clone();
+    let vocabulary = language.vocabulary();
     let mut children = std::mem::take(&mut document.children);
     resolve_scoped(
         language,
-        &state.index.0,
+        &vocabulary,
+        lookup,
         &mut children,
         &page,
         &mut Vec::new(),
@@ -164,48 +286,108 @@ pub(crate) async fn apply<L: Language>(
     document.children = children;
 }
 
+/// Removes every `api-scope` marker, once every domain has resolved.
+pub(crate) fn strip_scope_markers(nodes: &mut Vec<Node>) {
+    nodes.retain(|n| !matches!(n, Node::Custom(c) if c.kind == "api-scope"));
+    for node in nodes.iter_mut() {
+        if let Some(children) = node.children_mut() {
+            strip_scope_markers(children);
+        }
+    }
+}
+
+/// Whether a marker or item node belongs to `domain` (one without a
+/// domain belongs to every domain).
+fn of_domain(c: &Custom, domain: &str) -> bool {
+    c.attrs
+        .get("domain")
+        .and_then(Value::as_str)
+        .is_none_or(|d| d == domain)
+}
+
 /// Object and module directives to their nodes; `auto` to placeholders
 /// holding their name and scope.
 fn expand(
     language: &impl Language,
+    vocabulary: &Vocabulary,
     nodes: Vec<Node>,
     scope: &mut Vec<String>,
+    enclosing: &[String],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Node> {
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
         let Node::Directive(c) = &mut node else {
             if let Some(children) = node.children_mut() {
-                let expanded = expand(language, std::mem::take(children), scope, diagnostics);
+                let expanded = expand(
+                    language,
+                    vocabulary,
+                    std::mem::take(children),
+                    scope,
+                    enclosing,
+                    diagnostics,
+                );
                 *children = expanded;
             }
             out.push(node);
             continue;
         };
-        match directive(language, &c.name) {
-            Some(Directive::Module { anchored }) => {
+        match directive(language, vocabulary, &c.name) {
+            Some(Directive::SetScope) => {
                 *scope = split_name(argument(c));
-                if anchored && !flag(c, "noindex") {
+                out.push(scope_marker(c.span, language.domain(), scope));
+            }
+            Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
+                let named = nested_name(enclosing, argument(c));
+                if !flag(c, "noindex") {
                     out.push(crate::object_target(
                         language,
-                        &ItemKind::Module,
-                        scope,
+                        &construct.object_type,
+                        &named,
                         c.span,
                     ));
                 }
-                // A marker: references after it are in the module.
-                out.push(Node::Custom(Custom {
-                    span: c.span,
-                    kind: "api-scope".into(),
-                    attrs: [("scope".to_owned(), json!(scope))].into(),
-                    children: Vec::new(),
-                }));
+                out.push(scope_marker(c.span, language.domain(), &named));
                 let children = std::mem::take(&mut c.children);
-                out.extend(expand(language, children, scope, diagnostics));
+                if children.is_empty() {
+                    // Without content, the current scope until the next.
+                    *scope = named;
+                } else {
+                    // With content, the scope of that content only.
+                    out.extend(expand(
+                        language,
+                        vocabulary,
+                        children,
+                        &mut named.clone(),
+                        &named,
+                        diagnostics,
+                    ));
+                    out.push(scope_marker(c.span, language.domain(), scope));
+                }
             }
-            Some(Directive::Object(kind)) => {
+            Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Page => {
+                // A page's subject (a header): documented, qualifying no name.
+                if !flag(c, "noindex") {
+                    out.push(crate::object_target(
+                        language,
+                        &construct.object_type,
+                        &[argument(c).to_owned()],
+                        c.span,
+                    ));
+                }
+                let children = std::mem::take(&mut c.children);
+                out.extend(expand(
+                    language,
+                    vocabulary,
+                    children,
+                    scope,
+                    enclosing,
+                    diagnostics,
+                ));
+            }
+            Some(Directive::Describe(construct)) => {
                 let outer = object_scope(c, scope);
-                let Some(item) = language.describe(kind, argument(c), &outer) else {
+                let Some(item) = language.describe(&construct, argument(c), &outer) else {
                     diagnostics.push(warning(
                         c.span,
                         format!("{}: cannot read the signature {:?}", c.name, argument(c)),
@@ -215,7 +397,14 @@ fn expand(
                 let mut children = Vec::new();
                 if !flag(c, "noindex") {
                     children.push(crate::object_target(
-                        language, &item.kind, &item.path, c.span,
+                        language,
+                        &vocabulary.object_type(
+                            language.domain(),
+                            &item.kind,
+                            item.construct.as_deref(),
+                        ),
+                        &item.path,
+                        c.span,
                     ));
                 }
                 children.push(Node::CodeBlock(lsdocs_plugin_sdk::doctree::CodeBlock {
@@ -227,15 +416,17 @@ fn expand(
                 let mut inner = item.path.clone();
                 children.extend(expand(
                     language,
+                    vocabulary,
                     std::mem::take(&mut c.children),
                     &mut inner,
+                    &item.path,
                     diagnostics,
                 ));
-                let mut node = api_item(&item, children);
+                let mut node = api_item(language.domain(), &item, children);
                 *node.span_mut() = c.span;
                 out.push(node);
             }
-            Some(Directive::Auto) => {
+            Some(Directive::Auto(construct)) => {
                 out.push(Node::Custom(Custom {
                     span: c.span,
                     kind: "api-auto".into(),
@@ -243,6 +434,8 @@ fn expand(
                         ("name".to_owned(), json!(argument(c))),
                         ("members".to_owned(), json!(!flag(c, "no-members"))),
                         ("scope".to_owned(), json!(scope)),
+                        ("construct".to_owned(), json!(construct.name)),
+                        ("domain".to_owned(), json!(language.domain())),
                     ]
                     .into(),
                     children: Vec::new(),
@@ -250,7 +443,14 @@ fn expand(
             }
             None => {
                 let children = std::mem::take(&mut c.children);
-                c.children = expand(language, children, scope, diagnostics);
+                c.children = expand(
+                    language,
+                    vocabulary,
+                    children,
+                    scope,
+                    enclosing,
+                    diagnostics,
+                );
                 out.push(node);
             }
         }
@@ -258,12 +458,69 @@ fn expand(
     out
 }
 
-type Auto = (String, bool, Option<Span>, Vec<String>);
+/// An auto directive's placeholder: the item's name, whether members are
+/// shown, the span, the scope it is written in, and the construct.
+type Auto = (String, bool, Option<Span>, Vec<String>, String);
 
-fn collect_autos(nodes: &[Node], out: &mut Vec<Auto>) {
+/// Where a domain's references are looked up: the plugin's index (every
+/// domain of its family), the domains a miss falls back to, in order, and
+/// whether unprefixed roles are this domain's (`primary`).
+pub(crate) struct Lookup<'a> {
+    pub index: &'a Index,
+    pub fallbacks: &'a [String],
+    pub bare: bool,
+}
+
+impl<'a> Lookup<'a> {
+    /// A lookup in `index`, falling back to `fallbacks`, taking
+    /// unprefixed roles.
+    pub fn new(index: &'a Index, fallbacks: &'a [String]) -> Self {
+        Self {
+            index,
+            fallbacks,
+            bare: true,
+        }
+    }
+
+    /// Whether unprefixed roles are this domain's.
+    pub fn bare(mut self, bare: bool) -> Self {
+        self.bare = bare;
+        self
+    }
+}
+
+/// A described item: its path, kind and construct.
+pub(crate) type Described = (Vec<String>, ItemKind, Option<String>);
+
+/// A marker: references after it are in `scope`.
+fn scope_marker(span: Option<Span>, domain: &str, scope: &[String]) -> Node {
+    Node::Custom(Custom {
+        span,
+        kind: "api-scope".into(),
+        attrs: [
+            ("scope".to_owned(), json!(scope)),
+            ("domain".to_owned(), json!(domain)),
+        ]
+        .into(),
+        children: Vec::new(),
+    })
+}
+
+/// Whether every object type in `takes` is one of a callable construct,
+/// so references show `()`.
+fn callable(vocabulary: &Vocabulary, takes: &[String]) -> bool {
+    !takes.is_empty()
+        && takes.iter().all(|t| {
+            let mut of = vocabulary.constructs.iter().filter(|c| &c.object_type == t);
+            of.next().is_some_and(|c| c.kind.is_callable()) && of.all(|c| c.kind.is_callable())
+        })
+}
+
+fn collect_autos(domain: &str, nodes: &[Node], out: &mut Vec<Auto>) {
     for node in nodes {
         if let Node::Custom(c) = node
             && c.kind == "api-auto"
+            && of_domain(c, domain)
         {
             let scope: Vec<String> = c
                 .attrs
@@ -282,24 +539,34 @@ fn collect_autos(nodes: &[Node], out: &mut Vec<Auto>) {
                     .unwrap_or(true),
                 c.span,
                 scope,
+                c.attrs
+                    .get("construct")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
             ));
             continue;
         }
-        collect_autos(node.children(), out);
+        collect_autos(domain, node.children(), out);
     }
 }
 
-fn replace_autos(nodes: Vec<Node>, rendered: &mut impl Iterator<Item = Vec<Node>>) -> Vec<Node> {
+fn replace_autos(
+    domain: &str,
+    nodes: Vec<Node>,
+    rendered: &mut impl Iterator<Item = Vec<Node>>,
+) -> Vec<Node> {
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
         if let Node::Custom(c) = &node
             && c.kind == "api-auto"
+            && of_domain(c, domain)
         {
             out.extend(rendered.next().unwrap_or_default());
             continue;
         }
         if let Some(children) = node.children_mut() {
-            let replaced = replace_autos(std::mem::take(children), rendered);
+            let replaced = replace_autos(domain, std::mem::take(children), rendered);
             *children = replaced;
         }
         out.push(node);
@@ -311,7 +578,8 @@ fn replace_autos(nodes: Vec<Node>, rendered: &mut impl Iterator<Item = Vec<Node>
 /// what follows (and is removed), an `api-item` for its children.
 fn resolve_scoped(
     language: &impl Language,
-    index: &Index,
+    vocabulary: &Vocabulary,
+    lookup: &Lookup<'_>,
     nodes: &mut Vec<Node>,
     page: &str,
     scope: &mut Vec<String>,
@@ -322,22 +590,32 @@ fn resolve_scoped(
         if let Node::Custom(c) = &nodes[i]
             && c.kind == "api-scope"
         {
-            *scope = c
-                .attrs
-                .get("scope")
-                .and_then(|s| serde_json::from_value(s.clone()).ok())
-                .unwrap_or_default();
-            nodes.remove(i);
+            if of_domain(c, language.domain()) {
+                *scope = c
+                    .attrs
+                    .get("scope")
+                    .and_then(|s| serde_json::from_value(s.clone()).ok())
+                    .unwrap_or_default();
+            }
+            i += 1;
             continue;
         }
         let item_scope = match &nodes[i] {
-            Node::Custom(c) if c.kind == "api-item" => c
+            Node::Custom(c) if c.kind == "api-item" && of_domain(c, language.domain()) => c
                 .attrs
                 .get("scope")
                 .and_then(|s| serde_json::from_value::<Vec<String>>(s.clone()).ok()),
             _ => None,
         };
-        if let Some(replacement) = role(language, index, &nodes[i], page, scope, diagnostics) {
+        if let Some(replacement) = role(
+            language,
+            vocabulary,
+            lookup,
+            &nodes[i],
+            page,
+            scope,
+            diagnostics,
+        ) {
             let len = replacement.len();
             nodes.splice(i..=i, replacement);
             i += len;
@@ -345,10 +623,24 @@ fn resolve_scoped(
         }
         if let Some(children) = nodes[i].children_mut() {
             match item_scope {
-                Some(mut inner) => {
-                    resolve_scoped(language, index, children, page, &mut inner, diagnostics)
-                }
-                None => resolve_scoped(language, index, children, page, scope, diagnostics),
+                Some(mut inner) => resolve_scoped(
+                    language,
+                    vocabulary,
+                    lookup,
+                    children,
+                    page,
+                    &mut inner,
+                    diagnostics,
+                ),
+                None => resolve_scoped(
+                    language,
+                    vocabulary,
+                    lookup,
+                    children,
+                    page,
+                    scope,
+                    diagnostics,
+                ),
             }
         }
         i += 1;
@@ -358,20 +650,31 @@ fn resolve_scoped(
 /// Resolves the domain's references in `nodes`, all in `scope`.
 pub(crate) fn resolve_roles(
     language: &impl Language,
-    index: &Index,
+    lookup: &Lookup<'_>,
     nodes: &mut Vec<Node>,
     page: &str,
     scope: &[String],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut scope = scope.to_vec();
-    resolve_scoped(language, index, nodes, page, &mut scope, diagnostics);
+    let vocabulary = &language.vocabulary();
+    resolve_scoped(
+        language,
+        vocabulary,
+        lookup,
+        nodes,
+        page,
+        &mut scope,
+        diagnostics,
+    );
+    strip_scope_markers(nodes);
 }
 
 /// A domain reference's replacement, if `node` is one.
 fn role(
     language: &impl Language,
-    index: &Index,
+    vocabulary: &Vocabulary,
+    lookup: &Lookup<'_>,
     node: &Node,
     page: &str,
     scope: &[String],
@@ -381,13 +684,22 @@ fn role(
         return None;
     };
     let name = c.name.as_str();
-    // `py:func`, or `func` where the domain is the primary one (such role
-    // nodes exist only if declared).
-    let role = name
-        .strip_prefix(language.domain())
-        .and_then(|r| r.strip_prefix(':'))
-        .unwrap_or(name);
-    let kinds = language.roles().into_iter().find(|(r, _)| r == role)?.1;
+    // `py:func`, `js:func` (the domain's alias), or `func` where the domain
+    // is the primary one (such role nodes exist only if declared).
+    let (written, role) = match name.split_once(':') {
+        Some((prefix, role))
+            if vocabulary
+                .prefixes(language.domain())
+                .iter()
+                .any(|p| p == prefix) =>
+        {
+            (prefix, role)
+        }
+        Some(_) => return None,
+        None if lookup.bare => (language.domain(), name),
+        None => return None,
+    };
+    let takes = vocabulary.role(role)?.takes.clone();
     let raw = c.text.as_str();
     let (title, target) = split_title(raw);
     let explicit = title.is_some();
@@ -396,7 +708,7 @@ fn role(
         None => (false, target),
     };
     let target = target.trim_start_matches('.').to_owned();
-    let callable = !kinds.is_empty() && kinds.iter().all(ItemKind::is_callable);
+    let callable = callable(vocabulary, &takes);
     let shown = title.unwrap_or_else(|| {
         let mut shown = if short {
             split_name(&target).last().cloned().unwrap_or_default()
@@ -408,8 +720,12 @@ fn role(
         }
         shown
     });
-    let kinds = (!kinds.is_empty()).then_some(kinds);
-    let found = match index.resolve(language.domain(), &target, scope, kinds.as_deref()) {
+    let accept =
+        |e: &lsdocs_apidoc::index::Entry| takes.is_empty() || takes.contains(&e.object_type);
+    let found = match lookup
+        .index
+        .resolve(language.domain(), &target, scope, &accept)
+    {
         Resolved::Found(entry) => Some(entry),
         Resolved::Ambiguous(entries) => {
             let names: Vec<String> = entries
@@ -422,7 +738,13 @@ fn role(
             ));
             entries.first().copied()
         }
-        Resolved::Missing => None,
+        // Not this domain's: the first fallback domain that has it.
+        Resolved::Missing => lookup.fallbacks.iter().find_map(|domain| {
+            match lookup.index.resolve(domain, &target, &[], &accept) {
+                Resolved::Found(entry) => Some(entry),
+                _ => None,
+            }
+        }),
     };
     let shown_node = match title_is_code(&shown) {
         true => code(&shown),
@@ -440,7 +762,7 @@ fn role(
         // Left for other resolvers (inventories); shown as is if none.
         None => vec![Node::PendingReference(PendingReference {
             span: c.span,
-            domain: language.domain().into(),
+            domain: written.into(),
             role: role.into(),
             target,
             scope: scope.to_vec(),

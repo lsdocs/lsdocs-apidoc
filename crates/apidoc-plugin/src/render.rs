@@ -61,6 +61,10 @@ pub(crate) fn pages(items: &[Item], output: &str) -> Pages {
 /// Renders items, parsing doc comments through the host.
 pub(crate) struct Renderer<'a, L: Language> {
     pub language: &'a L,
+    /// The language's vocabulary, built once.
+    vocabulary: crate::Vocabulary,
+    /// Whether unprefixed roles are this domain's (`primary`).
+    bare: bool,
     format: String,
     style: docstring::DocStyle,
     ctx: &'a Context,
@@ -79,6 +83,13 @@ fn key(text: &str, origin: Option<&Origin>) -> (String, Option<(String, Vec<u32>
 }
 
 impl<'a, L: Language> Renderer<'a, L> {
+    /// Whether unprefixed roles are this domain's (`primary`); they are
+    /// unless set otherwise.
+    pub fn bare(mut self, bare: bool) -> Self {
+        self.bare = bare;
+        self
+    }
+
     pub fn new(language: &'a L, options: &Options, ctx: &'a Context) -> Self {
         Self {
             format: options
@@ -86,6 +97,8 @@ impl<'a, L: Language> Renderer<'a, L> {
                 .clone()
                 .unwrap_or_else(|| language.doc_format().to_owned()),
             style: options.doc_style.unwrap_or_else(|| language.doc_style()),
+            vocabulary: language.vocabulary(),
+            bare: true,
             language,
             ctx,
             diagnostics: Mutex::default(),
@@ -281,7 +294,16 @@ impl<'a, L: Language> Renderer<'a, L> {
         index: &Index,
     ) -> Node {
         let mut children = vec![
-            crate::object_target(self.language, &item.kind, &item.path, None),
+            crate::object_target(
+                self.language,
+                &self.vocabulary.object_type(
+                    self.language.domain(),
+                    &item.kind,
+                    item.construct.as_deref(),
+                ),
+                &item.path,
+                None,
+            ),
             self.signature(item),
         ];
         children.extend(self.documentation(item, page, parsed, index));
@@ -293,7 +315,7 @@ impl<'a, L: Language> Renderer<'a, L> {
                 children.push(self.block(member, page, parsed, true, index));
             }
         }
-        api_item(item, children)
+        api_item(self.language.domain(), item, children)
     }
 
     /// A section for `item` at heading `level`, with its members' sections
@@ -335,7 +357,11 @@ impl<'a, L: Language> Renderer<'a, L> {
         // The section's id, as an object (for inventories).
         children.push(crate::object_target(
             self.language,
-            &item.kind,
+            &self.vocabulary.object_type(
+                self.language.domain(),
+                &item.kind,
+                item.construct.as_deref(),
+            ),
             &item.path,
             None,
         ));
@@ -495,9 +521,11 @@ impl<'a, L: Language> Renderer<'a, L> {
             }));
         }
         let mut problems = Vec::new();
+        // Against the plugin's index: this domain, then its fallbacks
+        // (every domain of the family is indexed before pages render).
         domain::resolve_roles(
             self.language,
-            index,
+            &domain::Lookup::new(index, &self.vocabulary.fallback).bare(self.bare),
             &mut out,
             page,
             &item.path,
@@ -612,13 +640,14 @@ fn entry_list(title: &str, entries: &[Entry], get: &impl Fn(&str) -> Vec<Node>) 
 }
 
 /// A custom block holding a hand-placed item.
-pub(crate) fn api_item(item: &Item, children: Vec<Node>) -> Node {
+pub(crate) fn api_item(domain: &str, item: &Item, children: Vec<Node>) -> Node {
     Node::Custom(Custom {
         span: None,
         kind: "api-item".into(),
         attrs: [
             ("item_kind".to_owned(), json!(item.kind.label())),
             ("scope".to_owned(), json!(item.path)),
+            ("domain".to_owned(), json!(domain)),
         ]
         .into(),
         children,

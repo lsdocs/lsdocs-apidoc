@@ -106,7 +106,7 @@ impl ItemKind {
     /// `c`, `cpp`, `js`, ...), as inventories (`objects.inv`) name it.
     pub fn objtype(&self, domain: &str) -> &str {
         let c_like = matches!(domain, "c" | "cpp");
-        let py_like = matches!(domain, "py" | "js");
+        let py_like = matches!(domain, "py" | "js" | "ts");
         match self {
             ItemKind::Module | ItemKind::Package => "module",
             ItemKind::Namespace => "namespace",
@@ -126,7 +126,7 @@ impl ItemKind {
             ItemKind::Field | ItemKind::Constant | ItemKind::Variable if c_like => "member",
             ItemKind::Field if py_like => "attribute",
             ItemKind::Field => "field",
-            ItemKind::Property if domain == "js" => "attribute",
+            ItemKind::Property if matches!(domain, "js" | "ts") => "attribute",
             ItemKind::Property => "property",
             ItemKind::Constant | ItemKind::Variable if py_like => "data",
             ItemKind::Constant => "constant",
@@ -239,6 +239,15 @@ pub struct Signature {
 pub struct Item {
     /// What it is.
     pub kind: ItemKind,
+    /// The language's construct it is, where the extractor knows one
+    /// finer than its kind (`class-method` for a `Method`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construct: Option<String>,
+    /// The domain it belongs to, on a top-level item of a plugin hosting
+    /// several languages (`c`, `cpp`); none means the plugin's first.
+    /// Members are their parent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
     /// Its qualified name, outermost first: `["pkg", "mod", "Class",
     /// "method"]`. The last part is its own name.
     pub path: Vec<String>,
@@ -288,6 +297,8 @@ impl Item {
     pub fn new(kind: ItemKind, path: Vec<String>) -> Self {
         Self {
             kind,
+            construct: None,
+            domain: None,
             path,
             signature: None,
             ty: None,
