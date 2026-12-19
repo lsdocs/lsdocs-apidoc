@@ -76,7 +76,9 @@ impl Index {
     /// Resolves `name` (`Class.method`, `pkg::f`) in `domain`, seen from
     /// `scope` (the qualified name of the module or type the reference is
     /// in): first relative to the scope and each scope around it, then as
-    /// the end of exactly one qualified name. Only entries `accept` takes
+    /// the end of exactly one qualified name. Names compare split at `.`
+    /// and `::` on both sides, so a part holding one (a header,
+    /// `point.h`) is found by its whole name. Only entries `accept` takes
     /// match (`:py:func:` takes functions and methods).
     pub fn resolve(
         &self,
@@ -89,20 +91,24 @@ impl Index {
         if parts.is_empty() {
             return Resolved::Missing;
         }
-        let candidates = || {
-            self.entries
-                .iter()
-                .filter(move |e| e.domain == domain && accept(e))
-        };
+        // Each candidate with its path split as a reference is.
+        let candidates: Vec<(&Entry, Vec<String>)> = self
+            .entries
+            .iter()
+            .filter(|e| e.domain == domain && accept(e))
+            .map(|e| (e, e.path.iter().flat_map(|p| split_name(p)).collect()))
+            .collect();
         for depth in (0..=scope.len()).rev() {
             let mut full = scope[..depth].to_vec();
             full.extend(parts.iter().cloned());
-            if let Some(entry) = candidates().find(|e| e.path == full) {
+            if let Some((entry, _)) = candidates.iter().find(|(_, path)| *path == full) {
                 return Resolved::Found(entry);
             }
         }
-        let matching: Vec<&Entry> = candidates()
-            .filter(|e| e.path.len() >= parts.len() && e.path.ends_with(&parts))
+        let matching: Vec<&Entry> = candidates
+            .iter()
+            .filter(|(_, path)| path.len() >= parts.len() && path.ends_with(&parts))
+            .map(|(e, _)| *e)
             .collect();
         match matching.as_slice() {
             [] => Resolved::Missing,
@@ -187,5 +193,42 @@ mod tests {
             Resolved::Missing
         );
         assert_eq!(index.resolve("py", "", &[], &|_| true), Resolved::Missing);
+    }
+
+    /// A name part may hold a separator (a header, `point.h`): it is found
+    /// by its whole name, in scope or by suffix.
+    #[test]
+    fn names_with_separators_in_a_part_resolve() {
+        let mut index = Index::new();
+        let at = |path: &[&str], kind| {
+            let path: Vec<String> = path.iter().map(|p| (*p).to_owned()).collect();
+            Entry {
+                domain: "c".into(),
+                anchor: anchor("c", &path),
+                object_type: "header".into(),
+                path,
+                kind,
+                page: "api/c/point.h.md".into(),
+            }
+        };
+        index.add(at(&["point.h"], ItemKind::Module));
+        index.add(at(&["point"], ItemKind::Struct));
+        index.add(at(&["geo", "shapes.hpp"], ItemKind::Module));
+        assert_eq!(
+            found(index.resolve("c", "point.h", &[], &|_| true)),
+            "c.point.h"
+        );
+        assert_eq!(
+            found(index.resolve("c", "point", &[], &|_| true)),
+            "c.point"
+        );
+        assert_eq!(
+            found(index.resolve("c", "shapes.hpp", &[], &|_| true)),
+            "c.geo.shapes.hpp"
+        );
+        assert_eq!(
+            found(index.resolve("c", "shapes.hpp", &split_name("geo"), &|_| true)),
+            "c.geo.shapes.hpp"
+        );
     }
 }
