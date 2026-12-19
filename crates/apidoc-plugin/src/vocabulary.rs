@@ -144,6 +144,44 @@ impl Alias {
 }
 
 impl Vocabulary {
+    /// What is wrong with the vocabulary, for a language package's tests:
+    /// names declared twice, and aliases standing for nothing declared
+    /// (the framework skips those). Empty when it is sound.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (i, c) in self.constructs.iter().enumerate() {
+            if self.constructs[..i].iter().any(|o| o.name == c.name) {
+                problems.push(format!("the construct `{}` is declared twice", c.name));
+            }
+        }
+        for (i, r) in self.roles.iter().enumerate() {
+            if self.roles[..i].iter().any(|o| o.name == r.name) {
+                problems.push(format!("the role `{}` is declared twice", r.name));
+            }
+        }
+        let directive = |name: &str| {
+            self.scope_directive.as_deref() == Some(name)
+                || self.construct(name).is_some()
+                || name
+                    .strip_prefix("auto-")
+                    .and_then(|n| self.construct(n))
+                    .is_some_and(|c| c.auto)
+        };
+        for alias in &self.aliases {
+            let (what, declared) = match alias.of {
+                AliasOf::Directive => ("directive", directive(&alias.canonical)),
+                AliasOf::Role => ("role", self.roles.iter().any(|r| r.name == alias.canonical)),
+            };
+            if !declared {
+                problems.push(format!(
+                    "the {what} alias `{}` stands for `{}`, which is not declared",
+                    alias.name, alias.canonical
+                ));
+            }
+        }
+        problems
+    }
+
     /// The construct named `name`.
     pub fn construct(&self, name: &str) -> Option<&Construct> {
         self.constructs.iter().find(|c| c.name == name)
@@ -193,12 +231,20 @@ impl Vocabulary {
 /// that construct's; else the first construct of `kind`'s; else Sphinx's
 /// object type for `kind` in the language's domain.
 pub fn object_type(language: &impl Language, kind: &ItemKind, construct: Option<&str>) -> String {
-    let vocabulary = language.vocabulary();
-    construct
-        .and_then(|name| vocabulary.construct(name))
-        .or_else(|| vocabulary.constructs.iter().find(|c| &c.kind == kind))
-        .map_or_else(
-            || kind.objtype(language.domain()).to_owned(),
-            |c| c.object_type.clone(),
-        )
+    language
+        .vocabulary()
+        .object_type(language.domain(), kind, construct)
+}
+
+impl Vocabulary {
+    /// [`object_type`] in `domain`, with this vocabulary.
+    pub fn object_type(&self, domain: &str, kind: &ItemKind, construct: Option<&str>) -> String {
+        construct
+            .and_then(|name| self.construct(name))
+            .or_else(|| self.constructs.iter().find(|c| &c.kind == kind))
+            .map_or_else(
+                || kind.objtype(domain).to_owned(),
+                |c| c.object_type.clone(),
+            )
+    }
 }

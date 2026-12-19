@@ -1098,6 +1098,8 @@ async fn auto_checks_construct_then_kind() {
     );
 }
 
+/// Names a vocabulary does not declare are left as they are: the host
+/// warns of them (`unhandled-directive`).
 #[tokio::test]
 async fn undeclared_names_are_not_directives() {
     let (doc, _) = tl_page(".. tl:auto:: C\n\n.. tl:currentmodule:: a\n\n.. tl:class:: Y\n").await;
@@ -1225,5 +1227,84 @@ fn apply_reads_fallback_indexes() {
             .iter()
             .any(|r| r["collection"]["name"] == "apidoc-c-index"),
         "{apply:#}"
+    );
+}
+
+#[test]
+fn alias_prefix_roles_resolve() {
+    assert_eq!(
+        tl_links("{tla:func}`add`\n", &[("add", "api/tl/add.md")], &[]),
+        ["add -> api/tl/add.md#tl.add"]
+    );
+    // A miss stays a reference in the domain as written, so the site's
+    // resolver uses that domain's roles (`js` searches `ts`, then `js`).
+    let (mut doc, _) = lsdocs_parser_markdown::myst::parse_with_syntax(
+        "a.md",
+        "{tla:func}`nowhere`\n",
+        &syntax(&Tl, false),
+    );
+    crate::domain::resolve_roles(
+        &Tl,
+        &lsdocs_apidoc::Index::new(),
+        &[],
+        &mut doc.children,
+        "a.md",
+        &[],
+        &mut Vec::new(),
+    );
+    assert_eq!(pending(&doc).domain, "tla");
+}
+
+#[tokio::test]
+async fn nested_scope_constructs_are_qualified() {
+    let (doc, _) = tl_page(
+        ".. tl:module:: outer\n\n   .. tl:module:: inner\n\n      .. tl:class:: X\n\n\
+         .. tl:current-module:: x\n\n.. tl:module:: b\n",
+    )
+    .await;
+    let ids: Vec<String> = targets(&doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(
+        ids,
+        ["tl.outer", "tl.outer.inner", "tl.outer.inner.X", "tl.b"]
+    );
+}
+
+#[tokio::test]
+async fn generic_auto_takes_finer_constructs() {
+    let mut items = items();
+    items[0]["members"][0]["members"][0]["construct"] = json!("class-method");
+    let out = build_run(
+        &[("a.rst", ".. fk:auto-method:: pkg.Greeter.greet\n")],
+        json!({"items": items}),
+    )
+    .await;
+    let (doc, diagnostics) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.rst")
+        .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    find(doc, "fk.pkg.Greeter.greet");
+}
+
+#[test]
+fn vocabulary_problems() {
+    assert_eq!(Tl.vocabulary().problems(), Vec::<String>::new());
+    assert_eq!(Fake.vocabulary().problems(), Vec::<String>::new());
+    let mut broken = Tl.vocabulary();
+    broken
+        .aliases
+        .push(Alias::directive("autoclass", "auto-klass"));
+    broken.aliases.push(Alias::role("fn", "fun"));
+    broken
+        .constructs
+        .push(Construct::new("class", ItemKind::Class, "class"));
+    assert_eq!(
+        broken.problems(),
+        [
+            "the construct `class` is declared twice",
+            "the directive alias `autoclass` stands for `auto-klass`, which is not declared",
+            "the role alias `fn` stands for `fun`, which is not declared",
+        ]
     );
 }

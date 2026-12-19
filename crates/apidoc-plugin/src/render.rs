@@ -61,6 +61,8 @@ pub(crate) fn pages(items: &[Item], output: &str) -> Pages {
 /// Renders items, parsing doc comments through the host.
 pub(crate) struct Renderer<'a, L: Language> {
     pub language: &'a L,
+    /// The language's vocabulary, built once.
+    vocabulary: crate::Vocabulary,
     format: String,
     style: docstring::DocStyle,
     ctx: &'a Context,
@@ -86,6 +88,7 @@ impl<'a, L: Language> Renderer<'a, L> {
                 .clone()
                 .unwrap_or_else(|| language.doc_format().to_owned()),
             style: options.doc_style.unwrap_or_else(|| language.doc_style()),
+            vocabulary: language.vocabulary(),
             language,
             ctx,
             diagnostics: Mutex::default(),
@@ -283,7 +286,11 @@ impl<'a, L: Language> Renderer<'a, L> {
         let mut children = vec![
             crate::object_target(
                 self.language,
-                &crate::object_type(self.language, &item.kind, item.construct.as_deref()),
+                &self.vocabulary.object_type(
+                    self.language.domain(),
+                    &item.kind,
+                    item.construct.as_deref(),
+                ),
                 &item.path,
                 None,
             ),
@@ -340,7 +347,11 @@ impl<'a, L: Language> Renderer<'a, L> {
         // The section's id, as an object (for inventories).
         children.push(crate::object_target(
             self.language,
-            &crate::object_type(self.language, &item.kind, item.construct.as_deref()),
+            &self.vocabulary.object_type(
+                self.language.domain(),
+                &item.kind,
+                item.construct.as_deref(),
+            ),
             &item.path,
             None,
         ));

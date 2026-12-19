@@ -23,8 +23,7 @@ enum Directive {
     SetScope,
 }
 
-fn directive(language: &impl Language, kind: &str) -> Option<Directive> {
-    let vocabulary = language.vocabulary();
+fn directive(language: &impl Language, vocabulary: &Vocabulary, kind: &str) -> Option<Directive> {
     let (prefix, rest) = kind.split_once(':')?;
     if !vocabulary
         .prefixes(language.domain())
@@ -69,30 +68,41 @@ fn object_scope(c: &DirectiveNode, scope: &[String]) -> Vec<String> {
 /// The items `document` describes by hand (object directives without
 /// `:noindex:`), with their kinds.
 pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<Described> {
+    /// `enclosing` is the item whose content `nodes` are (empty on the
+    /// page itself): a scope construct in it is named inside it.
     fn walk(
         language: &impl Language,
+        vocabulary: &Vocabulary,
         nodes: &[Node],
         scope: &mut Vec<String>,
+        enclosing: &[String],
         out: &mut Vec<Described>,
     ) {
         for node in nodes {
             let Node::Directive(c) = node else {
-                walk(language, node.children(), scope, out);
+                walk(language, vocabulary, node.children(), scope, enclosing, out);
                 continue;
             };
-            match directive(language, &c.name) {
+            match directive(language, vocabulary, &c.name) {
                 Some(Directive::SetScope) => {
                     *scope = split_name(argument(c));
                 }
                 Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
-                    let named = split_name(argument(c));
+                    let named = nested_name(enclosing, argument(c));
                     if !flag(c, "noindex") {
                         out.push((named.clone(), construct.kind, Some(construct.name)));
                     }
                     if c.children.is_empty() {
                         *scope = named;
                     } else {
-                        walk(language, &c.children, &mut named.clone(), out);
+                        walk(
+                            language,
+                            vocabulary,
+                            &c.children,
+                            &mut named.clone(),
+                            &named,
+                            out,
+                        );
                     }
                 }
                 Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Page => {
@@ -103,7 +113,7 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                             Some(construct.name),
                         ));
                     }
-                    walk(language, &c.children, scope, out);
+                    walk(language, vocabulary, &c.children, scope, enclosing, out);
                 }
                 Some(Directive::Describe(construct)) => {
                     let outer = object_scope(c, scope);
@@ -117,19 +127,45 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                                 ));
                             }
                             let mut inner = item.path.clone();
-                            walk(language, &c.children, &mut inner, out);
+                            walk(
+                                language,
+                                vocabulary,
+                                &c.children,
+                                &mut inner,
+                                &item.path,
+                                out,
+                            );
                         }
-                        None => walk(language, &c.children, scope, out),
+                        None => walk(language, vocabulary, &c.children, scope, enclosing, out),
                     }
                 }
                 Some(Directive::Auto(_)) => {}
-                None => walk(language, &c.children, scope, out),
+                None => walk(language, vocabulary, &c.children, scope, enclosing, out),
             }
         }
     }
+    let vocabulary = language.vocabulary();
     let mut out = Vec::new();
-    walk(language, &document.children, &mut Vec::new(), &mut out);
+    walk(
+        language,
+        &vocabulary,
+        &document.children,
+        &mut Vec::new(),
+        &[],
+        &mut out,
+    );
     out
+}
+
+/// The name of a scope construct written `argument` in the content of
+/// `enclosing`: inside it (a namespace in a namespace); on the page
+/// itself, as written (modules are named in full).
+fn nested_name(enclosing: &[String], argument: &str) -> Vec<String> {
+    enclosing
+        .iter()
+        .cloned()
+        .chain(split_name(argument))
+        .collect()
 }
 
 /// Expands the domain's directives in `document` and resolves its roles.
@@ -144,7 +180,15 @@ pub(crate) async fn apply<L: Language>(
     let page = document.source.clone();
     // Object and module directives, with `auto` left as placeholders.
     let children = std::mem::take(&mut document.children);
-    document.children = expand(language, children, &mut Vec::new(), diagnostics);
+    let vocabulary = language.vocabulary();
+    document.children = expand(
+        language,
+        &vocabulary,
+        children,
+        &mut Vec::new(),
+        &[],
+        diagnostics,
+    );
     // Each `auto`, rendered from the generated items.
     let mut autos = Vec::new();
     collect_autos(&document.children, &mut autos);
@@ -161,11 +205,22 @@ pub(crate) async fn apply<L: Language>(
                 _ => None,
             }
         });
-        let vocabulary = language.vocabulary();
         let wanted = vocabulary.construct(&construct);
+        // The first construct of a kind is its generic one: it takes any
+        // item of that kind (`auto-method` a class method); a finer one
+        // takes only its own construct, or an item no finer than its kind.
+        let generic = |wanted: &Construct| {
+            vocabulary
+                .constructs
+                .iter()
+                .find(|c| c.kind == wanted.kind)
+                .is_some_and(|c| c.name == wanted.name)
+        };
         let fits = |item: &Item| match (&item.construct, wanted) {
             (_, None) => true,
-            (Some(made), Some(wanted)) => *made == wanted.name,
+            (Some(made), Some(wanted)) => {
+                *made == wanted.name || (item.kind == wanted.kind && generic(wanted))
+            }
             (None, Some(wanted)) => item.kind == wanted.kind,
         };
         match found {
@@ -208,6 +263,7 @@ pub(crate) async fn apply<L: Language>(
     let mut children = std::mem::take(&mut document.children);
     resolve_scoped(
         language,
+        &vocabulary,
         &state.index.0,
         fallbacks,
         &mut children,
@@ -220,29 +276,39 @@ pub(crate) async fn apply<L: Language>(
 
 /// Object and module directives to their nodes; `auto` to placeholders
 /// holding their name and scope.
+#[allow(clippy::too_many_arguments)]
 fn expand(
     language: &impl Language,
+    vocabulary: &Vocabulary,
     nodes: Vec<Node>,
     scope: &mut Vec<String>,
+    enclosing: &[String],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Node> {
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
         let Node::Directive(c) = &mut node else {
             if let Some(children) = node.children_mut() {
-                let expanded = expand(language, std::mem::take(children), scope, diagnostics);
+                let expanded = expand(
+                    language,
+                    vocabulary,
+                    std::mem::take(children),
+                    scope,
+                    enclosing,
+                    diagnostics,
+                );
                 *children = expanded;
             }
             out.push(node);
             continue;
         };
-        match directive(language, &c.name) {
+        match directive(language, vocabulary, &c.name) {
             Some(Directive::SetScope) => {
                 *scope = split_name(argument(c));
                 out.push(scope_marker(c.span, scope));
             }
             Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
-                let named = split_name(argument(c));
+                let named = nested_name(enclosing, argument(c));
                 if !flag(c, "noindex") {
                     out.push(crate::object_target(
                         language,
@@ -258,7 +324,14 @@ fn expand(
                     *scope = named;
                 } else {
                     // With content, the scope of that content only.
-                    out.extend(expand(language, children, &mut named.clone(), diagnostics));
+                    out.extend(expand(
+                        language,
+                        vocabulary,
+                        children,
+                        &mut named.clone(),
+                        &named,
+                        diagnostics,
+                    ));
                     out.push(scope_marker(c.span, scope));
                 }
             }
@@ -273,7 +346,14 @@ fn expand(
                     ));
                 }
                 let children = std::mem::take(&mut c.children);
-                out.extend(expand(language, children, scope, diagnostics));
+                out.extend(expand(
+                    language,
+                    vocabulary,
+                    children,
+                    scope,
+                    enclosing,
+                    diagnostics,
+                ));
             }
             Some(Directive::Describe(construct)) => {
                 let outer = object_scope(c, scope);
@@ -288,7 +368,11 @@ fn expand(
                 if !flag(c, "noindex") {
                     children.push(crate::object_target(
                         language,
-                        &crate::object_type(language, &item.kind, item.construct.as_deref()),
+                        &vocabulary.object_type(
+                            language.domain(),
+                            &item.kind,
+                            item.construct.as_deref(),
+                        ),
                         &item.path,
                         c.span,
                     ));
@@ -302,8 +386,10 @@ fn expand(
                 let mut inner = item.path.clone();
                 children.extend(expand(
                     language,
+                    vocabulary,
                     std::mem::take(&mut c.children),
                     &mut inner,
+                    &item.path,
                     diagnostics,
                 ));
                 let mut node = api_item(&item, children);
@@ -326,7 +412,14 @@ fn expand(
             }
             None => {
                 let children = std::mem::take(&mut c.children);
-                c.children = expand(language, children, scope, diagnostics);
+                c.children = expand(
+                    language,
+                    vocabulary,
+                    children,
+                    scope,
+                    enclosing,
+                    diagnostics,
+                );
                 out.push(node);
             }
         }
@@ -419,8 +512,10 @@ fn replace_autos(nodes: Vec<Node>, rendered: &mut impl Iterator<Item = Vec<Node>
 
 /// Resolves references, tracking scope: an `api-scope` marker sets it for
 /// what follows (and is removed), an `api-item` for its children.
+#[allow(clippy::too_many_arguments)]
 fn resolve_scoped(
     language: &impl Language,
+    vocabulary: &Vocabulary,
     index: &Index,
     fallbacks: Fallbacks<'_>,
     nodes: &mut Vec<Node>,
@@ -450,6 +545,7 @@ fn resolve_scoped(
         };
         if let Some(replacement) = role(
             language,
+            vocabulary,
             index,
             fallbacks,
             &nodes[i],
@@ -466,6 +562,7 @@ fn resolve_scoped(
             match item_scope {
                 Some(mut inner) => resolve_scoped(
                     language,
+                    vocabulary,
                     index,
                     fallbacks,
                     children,
@@ -475,6 +572,7 @@ fn resolve_scoped(
                 ),
                 None => resolve_scoped(
                     language,
+                    vocabulary,
                     index,
                     fallbacks,
                     children,
@@ -499,8 +597,10 @@ pub(crate) fn resolve_roles(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut scope = scope.to_vec();
+    let vocabulary = &language.vocabulary();
     resolve_scoped(
         language,
+        vocabulary,
         index,
         fallbacks,
         nodes,
@@ -511,8 +611,10 @@ pub(crate) fn resolve_roles(
 }
 
 /// A domain reference's replacement, if `node` is one.
+#[allow(clippy::too_many_arguments)]
 fn role(
     language: &impl Language,
+    vocabulary: &Vocabulary,
     index: &Index,
     fallbacks: Fallbacks<'_>,
     node: &Node,
@@ -524,13 +626,20 @@ fn role(
         return None;
     };
     let name = c.name.as_str();
-    // `py:func`, or `func` where the domain is the primary one (such role
-    // nodes exist only if declared).
-    let role = name
-        .strip_prefix(language.domain())
-        .and_then(|r| r.strip_prefix(':'))
-        .unwrap_or(name);
-    let vocabulary = language.vocabulary();
+    // `py:func`, `js:func` (the domain's alias), or `func` where the domain
+    // is the primary one (such role nodes exist only if declared).
+    let (written, role) = match name.split_once(':') {
+        Some((prefix, role))
+            if vocabulary
+                .prefixes(language.domain())
+                .iter()
+                .any(|p| p == prefix) =>
+        {
+            (prefix, role)
+        }
+        Some(_) => return None,
+        None => (language.domain(), name),
+    };
     let takes = vocabulary.role(role)?.takes.clone();
     let raw = c.text.as_str();
     let (title, target) = split_title(raw);
@@ -540,7 +649,7 @@ fn role(
         None => (false, target),
     };
     let target = target.trim_start_matches('.').to_owned();
-    let callable = callable(&vocabulary, &takes);
+    let callable = callable(vocabulary, &takes);
     let shown = title.unwrap_or_else(|| {
         let mut shown = if short {
             split_name(&target).last().cloned().unwrap_or_default()
@@ -591,7 +700,7 @@ fn role(
         // Left for other resolvers (inventories); shown as is if none.
         None => vec![Node::PendingReference(PendingReference {
             span: c.span,
-            domain: language.domain().into(),
+            domain: written.into(),
             role: role.into(),
             target,
             scope: scope.to_vec(),

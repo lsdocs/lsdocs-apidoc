@@ -64,7 +64,7 @@
 //! - `apply` (document, `edit`, priority 300): expands the directives and resolves
 //!   the roles, reading the fallback domains' `apidoc-<domain>-index`
 //!   too. It writes every node kind (`{"node": "*"}`): the auto directives
-//!   inserts doc comments parsed by the project's parsers. Sent only
+//!   insert doc comments parsed by the project's parsers. Sent only
 //!   pages with one of the domain's directives, a role or an `api-item`.
 //!   A role whose target is not in the index becomes a
 //!   `pending_reference` (domain, role, target, scope), for the site's
@@ -752,6 +752,10 @@ impl<L: Language> RunProject for Generate<L> {
     async fn run(&self, out: &mut ProjectOutput, ctx: &Context) -> PluginResult<()> {
         let options = Options::read(ctx.settings())?;
         let language = &*self.language;
+        let vocabulary = language.vocabulary();
+        let object_type = |kind: &ItemKind, construct: Option<&str>| {
+            vocabulary.object_type(language.domain(), kind, construct)
+        };
         let mut state = State::default();
         // Items described by hand, where they are.
         for entry in ctx.entries(&self.described)?.iter() {
@@ -760,7 +764,7 @@ impl<L: Language> RunProject for Generate<L> {
                 domain: language.domain().to_owned(),
                 anchor: lsdocs_apidoc::anchor(language.domain(), &item.path),
                 path: item.path.clone(),
-                object_type: object_type(language, &item.kind.0, item.construct.as_deref()),
+                object_type: object_type(&item.kind.0, item.construct.as_deref()),
                 kind: item.kind.0.clone(),
                 page: entry.source.clone().unwrap_or_default(),
             });
@@ -794,7 +798,7 @@ impl<L: Language> RunProject for Generate<L> {
                 state.index.0.add(Entry {
                     domain: language.domain().to_owned(),
                     path: item.path.clone(),
-                    object_type: object_type(language, &item.kind, item.construct.as_deref()),
+                    object_type: object_type(&item.kind, item.construct.as_deref()),
                     kind: item.kind.clone(),
                     page: page.clone(),
                     anchor: lsdocs_apidoc::anchor(language.domain(), &item.path),
