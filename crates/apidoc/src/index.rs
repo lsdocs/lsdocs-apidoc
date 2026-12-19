@@ -35,6 +35,9 @@ pub struct Entry {
     pub path: Vec<String>,
     /// What it is.
     pub kind: ItemKind,
+    /// Its object type, as roles and link targets name it: `classmethod`.
+    #[serde(default)]
+    pub object_type: String,
     /// The page it is documented on (a source path).
     pub page: String,
     /// Its anchor on that page.
@@ -73,14 +76,14 @@ impl Index {
     /// Resolves `name` (`Class.method`, `pkg::f`) in `domain`, seen from
     /// `scope` (the qualified name of the module or type the reference is
     /// in): first relative to the scope and each scope around it, then as
-    /// the end of exactly one qualified name. `kinds`, if given, limits the
-    /// kinds that match (`:py:func:` takes functions and methods).
+    /// the end of exactly one qualified name. Only entries `accept` takes
+    /// match (`:py:func:` takes functions and methods).
     pub fn resolve(
         &self,
         domain: &str,
         name: &str,
         scope: &[String],
-        kinds: Option<&[ItemKind]>,
+        accept: &dyn Fn(&Entry) -> bool,
     ) -> Resolved<'_> {
         let parts = split_name(name);
         if parts.is_empty() {
@@ -89,7 +92,7 @@ impl Index {
         let candidates = || {
             self.entries
                 .iter()
-                .filter(move |e| e.domain == domain && kinds.is_none_or(|k| k.contains(&e.kind)))
+                .filter(move |e| e.domain == domain && accept(e))
         };
         for depth in (0..=scope.len()).rev() {
             let mut full = scope[..depth].to_vec();
@@ -129,6 +132,7 @@ mod tests {
         Entry {
             domain: "py".into(),
             anchor: anchor("py", &path),
+            object_type: kind.objtype("py").to_owned(),
             path,
             kind,
             page: "api/pkg.md".into(),
@@ -157,26 +161,31 @@ mod tests {
         let scope = split_name("pkg.mod.Class");
         // In the class, `run` is its method; in the module, the function.
         assert_eq!(
-            found(index.resolve("py", "run", &scope, None)),
+            found(index.resolve("py", "run", &scope, &|_| true)),
             "py.pkg.mod.Class.run"
         );
         assert_eq!(
-            found(index.resolve("py", "run", &split_name("pkg.mod"), None)),
+            found(index.resolve("py", "run", &split_name("pkg.mod"), &|_| true)),
             "py.pkg.mod.run"
         );
         let functions = [ItemKind::Function];
         assert_eq!(
-            found(index.resolve("py", "run", &scope, Some(&functions))),
+            found(index.resolve("py", "run", &scope, &|e: &Entry| {
+                functions.contains(&e.kind)
+            })),
             "py.pkg.mod.run"
         );
         assert_eq!(
-            found(index.resolve("py", "pkg::other::Class", &[], None)),
+            found(index.resolve("py", "pkg::other::Class", &[], &|_| true)),
             "py.pkg.other.Class"
         );
         assert!(
-            matches!(index.resolve("py", "Class", &[], None), Resolved::Ambiguous(v) if v.len() == 2)
+            matches!(index.resolve("py", "Class", &[], &|_| true), Resolved::Ambiguous(v) if v.len() == 2)
         );
-        assert_eq!(index.resolve("rs", "run", &[], None), Resolved::Missing);
-        assert_eq!(index.resolve("py", "", &[], None), Resolved::Missing);
+        assert_eq!(
+            index.resolve("rs", "run", &[], &|_| true),
+            Resolved::Missing
+        );
+        assert_eq!(index.resolve("py", "", &[], &|_| true), Resolved::Missing);
     }
 }

@@ -281,7 +281,12 @@ impl<'a, L: Language> Renderer<'a, L> {
         index: &Index,
     ) -> Node {
         let mut children = vec![
-            crate::object_target(self.language, &item.kind, &item.path, None),
+            crate::object_target(
+                self.language,
+                &crate::object_type(self.language, &item.kind, item.construct.as_deref()),
+                &item.path,
+                None,
+            ),
             self.signature(item),
         ];
         children.extend(self.documentation(item, page, parsed, index));
@@ -335,7 +340,7 @@ impl<'a, L: Language> Renderer<'a, L> {
         // The section's id, as an object (for inventories).
         children.push(crate::object_target(
             self.language,
-            &item.kind,
+            &crate::object_type(self.language, &item.kind, item.construct.as_deref()),
             &item.path,
             None,
         ));

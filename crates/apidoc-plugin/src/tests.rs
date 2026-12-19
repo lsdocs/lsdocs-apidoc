@@ -8,7 +8,10 @@ use lsdocs_plugin_sdk::protocol::{Diagnostic, InitializeParams, Severity, SiteIn
 use lsdocs_plugin_sdk::testing::{TestRun, context_with_parsers, run};
 use serde_json::{Value, json};
 
-use super::{Extracted, Language, default_describe, default_signature, plugin, syntax};
+use super::{
+    Alias, Construct, Extracted, Language, RoleDecl, ScopeKind, Vocabulary, default_describe,
+    default_signature, object_type, plugin, syntax,
+};
 
 /// A language whose items are the plugin's `items` option: the framework
 /// tested without an extractor.
@@ -23,6 +26,33 @@ impl Language for Fake {
     }
     fn code_language(&self) -> &str {
         "text"
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        Vocabulary {
+            constructs: vec![
+                Construct::new("function", ItemKind::Function, "function"),
+                Construct::new("class", ItemKind::Class, "class"),
+                Construct::new("method", ItemKind::Method, "method"),
+                Construct::new("attribute", ItemKind::Field, "attribute"),
+                Construct::new("property", ItemKind::Property, "property"),
+                Construct::new("data", ItemKind::Constant, "data"),
+                Construct::new("exception", ItemKind::Class, "exception"),
+                Construct::new("type", ItemKind::TypeAlias, "type"),
+                Construct::new("module", ItemKind::Module, "module").scope(ScopeKind::Names),
+            ],
+            scope_directive: Some("current-module".into()),
+            roles: vec![
+                RoleDecl::new("func", &["function", "method"]),
+                RoleDecl::new("meth", &["method", "function"]),
+                RoleDecl::new("class", &["class", "exception"]),
+                RoleDecl::new("attr", &["attribute", "property", "data"]),
+                RoleDecl::new("data", &["data"]),
+                RoleDecl::new("mod", &["module"]),
+                RoleDecl::new("type", &["type", "class", "exception"]),
+                RoleDecl::new("obj", &[]),
+            ],
+            ..Vocabulary::default()
+        }
     }
     fn extract(&self, options: &Value, _root: &Path) -> Result<Extracted, String> {
         let items: Vec<Item> =
@@ -209,9 +239,9 @@ async fn hand_written_descriptions_auto_and_references() {
     let rst = ".. fk:module:: pkg\n\n\
                .. fk:function:: local(x: int) -> int\n\n   \
                Does *things*. See :fk:func:`helper` and :fk:class:`~pkg.Greeter`.\n\n\
-               .. fk:auto:: helper\n\n\
+               .. fk:auto-function:: helper\n\n\
                Also :fk:func:`local`, :fk:obj:`the greeter <Greeter>` and :fk:func:`missing`.\n";
-    let md = "```{fk:currentmodule} pkg\n```\n\n\
+    let md = "```{fk:current-module} pkg\n```\n\n\
               ```{fk:class} Other(Greeter)\nSee {fk:meth}`greet`.\n```\n";
     let out = build(
         &[("guide/a.rst", rst), ("b.md", md)],
@@ -270,7 +300,7 @@ async fn problems_are_warnings() {
     let out = build(
         &[(
             "a.md",
-            "```{fk:auto} nothing\n```\n\n```{fk:function} (x)\n```\n",
+            "```{fk:auto-function} nothing\n```\n\n```{fk:function} (x)\n```\n",
         )],
         json!({"items": items(), "generate": true}),
     )
@@ -281,7 +311,7 @@ async fn problems_are_warnings() {
         messages,
         [
             "fk:function: cannot read the signature \"(x)\"",
-            "fk:auto: no item named \"nothing\""
+            "fk:auto-function: no item named \"nothing\""
         ]
     );
     // Without generated pages, only hand-written items.
@@ -445,14 +475,36 @@ fn declares_hooks() {
         "exception",
         "type",
         "module",
-        "currentmodule",
+        "current-module",
     ]
     .iter()
     .map(|d| json!({"directive": format!("fk:{d}")}))
     .collect();
+    let all_directives = [
+        "function",
+        "auto-function",
+        "class",
+        "auto-class",
+        "method",
+        "auto-method",
+        "attribute",
+        "auto-attribute",
+        "property",
+        "auto-property",
+        "data",
+        "auto-data",
+        "exception",
+        "auto-exception",
+        "type",
+        "auto-type",
+        "module",
+        "auto-module",
+        "current-module",
+    ]
+    .map(|d| format!("fk:{d}"));
     let described = json!({"collection": {
         "name": "apidoc-fk-described",
-        "shape": {"record": {"path": {"list": "string"}, "kind": "any"}}
+        "shape": {"record": {"path": {"list": "string"}, "kind": "any", "construct": {"optional": "string"}}}
     }});
     let index = json!({"collection": {
         "name": "apidoc-fk-index",
@@ -469,8 +521,10 @@ fn declares_hooks() {
             "priority": {"optional": "integer"}
         }}
     }});
-    let mut applying = describing.clone();
-    applying.push(json!({"directive": "fk:auto"}));
+    let mut applying: Vec<Value> = all_directives
+        .iter()
+        .map(|d| json!({"directive": d}))
+        .collect();
     applying.push(json!({"role": "fk:*"}));
     applying.extend(
         [
@@ -526,22 +580,7 @@ fn declares_hooks() {
             .map(|d| d["name"].as_str().unwrap().to_owned())
             .collect()
     };
-    assert_eq!(
-        names(&defines["directives"]),
-        [
-            "fk:function",
-            "fk:class",
-            "fk:method",
-            "fk:attribute",
-            "fk:property",
-            "fk:data",
-            "fk:exception",
-            "fk:type",
-            "fk:module",
-            "fk:currentmodule",
-            "fk:auto"
-        ]
-    );
+    assert_eq!(names(&defines["directives"]), all_directives);
     let roles = [
         "fk:func", "fk:meth", "fk:class", "fk:attr", "fk:data", "fk:mod", "fk:type", "fk:obj",
     ];
@@ -584,7 +623,7 @@ fn declares_hooks() {
 async fn pages_collect_is_not_sent_still_resolve() {
     let described = ".. fk:module:: pkg\n\n.. fk:function:: local(x: int) -> int\n";
     let roles = "See {fk:func}`pkg.local` and {fk:func}`pkg.helper`.\n";
-    let auto = "```{fk:auto} pkg.helper\n```\n";
+    let auto = "```{fk:auto-function} pkg.helper\n```\n";
     let out = build(
         &[("a.rst", described), ("b.md", roles), ("c.md", auto)],
         json!({"items": items()}),
@@ -677,7 +716,7 @@ async fn items_are_link_targets() {
             expect("method", "pkg.Greeter.greet", "api/fk/pkg.md"),
             expect("function", "pkg.helper", "api/fk/pkg.md"),
             expect("module", "pkg.sub", "api/fk/pkg.sub.md"),
-            expect("constant", "pkg.sub.LIMIT", "api/fk/pkg.sub.md"),
+            expect("data", "pkg.sub.LIMIT", "api/fk/pkg.sub.md"),
         ]
     );
 }
@@ -834,4 +873,100 @@ fn declarations_have_descriptions() {
         }
     }
     assert!(absent.is_empty(), "no description: {}", absent.join(", "));
+}
+
+/// A language with a small vocabulary of its own: a scope construct, a
+/// page construct, a construct sharing its kind with none, aliases, a
+/// domain alias and a fallback domain.
+struct Tl;
+
+impl Language for Tl {
+    fn domain(&self) -> &str {
+        "tl"
+    }
+    fn name(&self) -> &str {
+        "Test"
+    }
+    fn code_language(&self) -> &str {
+        "text"
+    }
+    fn extract(&self, _options: &Value, _root: &Path) -> Result<Extracted, String> {
+        Ok(Extracted::default())
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        Vocabulary {
+            constructs: vec![
+                Construct::new("module", ItemKind::Module, "module").scope(ScopeKind::Names),
+                Construct::new("class", ItemKind::Class, "class"),
+                Construct::new("class-method", ItemKind::Method, "classmethod"),
+                Construct::new("header", ItemKind::Module, "header")
+                    .scope(ScopeKind::Page)
+                    .no_auto(),
+            ],
+            scope_directive: Some("current-module".into()),
+            roles: vec![RoleDecl::new("func", &["function", "classmethod"])],
+            aliases: vec![
+                Alias::directive("classmethod", "class-method"),
+                Alias::role("meth", "func"),
+            ],
+            domain_alias: Some("tla".into()),
+            fallback: vec!["c".into()],
+        }
+    }
+}
+
+#[test]
+fn declares_exactly_the_vocabulary() {
+    let syntax = syntax(&Tl, false);
+    let mut directives: Vec<String> = syntax.directives.iter().map(|d| d.name.clone()).collect();
+    directives.sort();
+    let mut expected: Vec<String> = [
+        "module",
+        "auto-module",
+        "class",
+        "auto-class",
+        "class-method",
+        "auto-class-method",
+        "header",
+        "current-module",
+        "classmethod",
+    ]
+    .iter()
+    .flat_map(|n| [format!("tl:{n}"), format!("tla:{n}")])
+    .collect();
+    expected.sort();
+    assert_eq!(directives, expected);
+    let mut roles: Vec<String> = syntax.roles.iter().map(|r| r.name.clone()).collect();
+    roles.sort();
+    assert_eq!(roles, ["tl:func", "tl:meth", "tla:func", "tla:meth"]);
+}
+
+#[test]
+fn aliases_name_their_canonical() {
+    let syntax = syntax(&Tl, false);
+    let alias = syntax
+        .directives
+        .iter()
+        .find(|d| d.name == "tl:classmethod")
+        .unwrap();
+    assert!(
+        alias
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("`tl:class-method`"),
+        "{alias:?}"
+    );
+    let role = syntax.roles.iter().find(|r| r.name == "tl:meth").unwrap();
+    assert!(role.description.as_deref().unwrap().contains("`tl:func`"));
+}
+
+#[test]
+fn object_type_prefers_construct() {
+    assert_eq!(
+        object_type(&Tl, &ItemKind::Method, Some("class-method")),
+        "classmethod"
+    );
+    assert_eq!(object_type(&Tl, &ItemKind::Method, None), "classmethod");
+    assert_eq!(object_type(&Tl, &ItemKind::Package, None), "module");
 }
