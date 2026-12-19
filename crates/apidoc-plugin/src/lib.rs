@@ -8,8 +8,9 @@
 //! source (C and C++) implements [`Family`] instead: [`family`] makes one
 //! plugin, `apidoc-<name>`, for all of them, with one extraction (each
 //! top-level item names its domain), one set of hooks and one index. Each
-//! language keeps its own domain, directives, roles and pages. The
-//! plugin:
+//! language keeps its own domain, directives, roles and pages; an item
+//! may also be another domain's by [`Family::also_in`] (a C++ function
+//! with C linkage is `c`'s too). The plugin:
 //!
 //! - **generates pages** (the hook `generate`): one per module,
 //!   under `output` (default `api/<domain>`), each item a section with its
@@ -72,8 +73,10 @@
 //!   `link-roles` entry for every role (the object types it takes and the
 //!   domains it searches, in order), so the resolver knows what the
 //!   domain's references mean; and the generated pages (`documents`).
-//! - `apply` (document, `edit`, priority 300): expands the directives and resolves
-//!   the roles of each of its domains. It writes every node kind (`{"node": "*"}`): the auto directives
+//! - `apply` (document, `edit`, priority 300): expands every domain's
+//!   directives, then resolves every domain's roles, each in the scopes
+//!   its own domain writes, so a doc comment any auto directive placed
+//!   has its references resolved. It writes every node kind (`{"node": "*"}`): the auto directives
 //!   insert doc comments parsed by the project's parsers. Sent only
 //!   pages with one of the domain's directives, a role or an `api-item`.
 //!   A role whose target is not in the index becomes a
@@ -444,13 +447,16 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
         }
     }
     let for_defines = Arc::clone(&family);
+    let for_settings = Arc::clone(&family);
     Plugin::new(name, version)
         .settings({
             let keys = family::settings_keys(&*family);
             move |c| {
                 let keys: Vec<(&str, lsdocs_plugin_sdk::config::Kind)> =
                     keys.iter().map(|(k, kind)| (k.as_str(), *kind)).collect();
-                lsdocs_plugin_sdk::config::settings_toml_keys(c, &keys)
+                let loaded = lsdocs_plugin_sdk::config::settings_toml_keys(c, &keys)?;
+                family::check_settings(&*for_settings, &loaded.settings)?;
+                Ok(loaded)
             }
         })
         .defines(move |setup: &Setup| {
@@ -714,7 +720,7 @@ pub(crate) fn warning(
 }
 
 /// Where generated pages go, under the source directory.
-fn output(language: &impl Language, options: &Options) -> String {
+pub(crate) fn output(language: &impl Language, options: &Options) -> String {
     options
         .output
         .clone()
@@ -817,9 +823,26 @@ impl<F: Family> RunProject for Generate<F> {
             }
             let mut items = extracted.items;
             let first = languages.first().map(|l| l.domain().to_owned());
+            let domains = family::domains(family);
             for item in &mut items {
                 if item.domain.is_none() {
                     item.domain.clone_from(&first);
+                }
+                if let Some(domain) = &item.domain
+                    && !domains.contains(&domain.as_str())
+                {
+                    out.diagnostic(warning(
+                        None,
+                        format!(
+                            "{}: its domain `{domain}` is not one of this plugin's ({}); not documented",
+                            item.path.join("."),
+                            domains
+                                .iter()
+                                .map(|d| format!("`{d}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ));
                 }
             }
             if !options.private {
@@ -842,20 +865,33 @@ impl<F: Family> RunProject for Generate<F> {
                 let output = output(language, &options);
                 let pages = render::pages(&mine, &output);
                 for (page, item) in &pages.placed {
+                    let anchor = lsdocs_apidoc::anchor(domain, &item.path);
+                    // Also another domain's, by its name there (C linkage),
+                    // at the same place.
+                    for (other, path) in family.also_in(item) {
+                        state.index.0.add(Entry {
+                            object_type: object_type(&other, &item.kind, item.construct.as_deref()),
+                            domain: other,
+                            path,
+                            kind: item.kind.clone(),
+                            page: page.clone(),
+                            anchor: anchor.clone(),
+                        });
+                    }
                     state.index.0.add(Entry {
                         domain: domain.to_owned(),
                         path: item.path.clone(),
                         object_type: object_type(domain, &item.kind, item.construct.as_deref()),
                         kind: item.kind.clone(),
                         page: page.clone(),
-                        anchor: lsdocs_apidoc::anchor(domain, &item.path),
+                        anchor,
                     });
                 }
                 per_domain.push((language, options, mine, output));
             }
             for (language, options, mine, output) in per_domain {
                 let renderer = render::Renderer::new(language, &options, ctx)
-                    .bare(primary.as_deref() == Some(language.domain()) || languages.len() == 1);
+                    .bare(primary.as_deref() == Some(language.domain()));
                 for document in renderer.documents(&mine, &output, &state.index.0).await {
                     out.document(document);
                 }
@@ -891,24 +927,23 @@ impl<F: Family> RewriteDocument for Apply<F> {
         let entries = ctx.entries(&self.index)?;
         let empty = State::default();
         let state = entries.first().map_or(&empty, |e| &e.value);
-        let single = family.languages().len() == 1;
         let mut diagnostics = Vec::new();
+        // Every domain's directives first, so the doc comments any auto
+        // directive places are there; then every domain's references,
+        // each in its own scopes.
         for language in family.languages() {
             let options = domain_options(&options, ctx.settings(), language)?;
-            let bare = single || primary.as_deref() == Some(language.domain());
+            let bare = primary.as_deref() == Some(language.domain());
+            let renderer = render::Renderer::new(language, &options, ctx).bare(bare);
+            domain::expand_page(language, state, &renderer, document, &mut diagnostics).await;
+        }
+        for language in family.languages() {
+            let bare = primary.as_deref() == Some(language.domain());
             let fallback = language.vocabulary().fallback;
             let lookup = domain::Lookup::new(&state.index.0, &fallback).bare(bare);
-            let renderer = render::Renderer::new(language, &options, ctx).bare(bare);
-            domain::apply(
-                language,
-                state,
-                &lookup,
-                &renderer,
-                document,
-                &mut diagnostics,
-            )
-            .await;
+            domain::resolve_page(language, &lookup, document, &mut diagnostics);
         }
+        domain::strip_scope_markers(&mut document.children);
         for diagnostic in diagnostics {
             out.diagnostic(diagnostic);
         }

@@ -169,10 +169,9 @@ fn nested_name(enclosing: &[String], argument: &str) -> Vec<String> {
 }
 
 /// Expands the domain's directives in `document` and resolves its roles.
-pub(crate) async fn apply<L: Language>(
+pub(crate) async fn expand_page<L: Language>(
     language: &L,
     state: &State,
-    lookup: &Lookup<'_>,
     renderer: &Renderer<'_, L>,
     document: &mut Document,
     diagnostics: &mut Vec<Diagnostic>,
@@ -191,7 +190,7 @@ pub(crate) async fn apply<L: Language>(
     );
     // Each `auto`, rendered from the generated items.
     let mut autos = Vec::new();
-    collect_autos(&document.children, &mut autos);
+    collect_autos(language.domain(), &document.children, &mut autos);
     let mut rendered = Vec::new();
     for (name, members, span, scope, construct) in autos {
         let path = split_name(&name);
@@ -258,8 +257,22 @@ pub(crate) async fn apply<L: Language>(
     diagnostics.extend(renderer.take_diagnostics());
     let mut rendered = rendered.into_iter();
     let children = std::mem::take(&mut document.children);
-    document.children = replace_autos(children, &mut rendered);
-    // References, in the scope they are written in.
+    document.children = replace_autos(language.domain(), children, &mut rendered);
+}
+
+/// Resolves `language`'s references in `document`, each in the scope it
+/// is written in (its domain's `api-scope` markers and `api-item`s). Run
+/// after every domain's [`expand_page`], so the doc comments an auto
+/// directive of any domain placed are there; the markers stay for the
+/// other domains' passes ([`strip_scope_markers`] removes them).
+pub(crate) fn resolve_page(
+    language: &impl Language,
+    lookup: &Lookup<'_>,
+    document: &mut Document,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let page = document.source.clone();
+    let vocabulary = language.vocabulary();
     let mut children = std::mem::take(&mut document.children);
     resolve_scoped(
         language,
@@ -271,6 +284,25 @@ pub(crate) async fn apply<L: Language>(
         diagnostics,
     );
     document.children = children;
+}
+
+/// Removes every `api-scope` marker, once every domain has resolved.
+pub(crate) fn strip_scope_markers(nodes: &mut Vec<Node>) {
+    nodes.retain(|n| !matches!(n, Node::Custom(c) if c.kind == "api-scope"));
+    for node in nodes.iter_mut() {
+        if let Some(children) = node.children_mut() {
+            strip_scope_markers(children);
+        }
+    }
+}
+
+/// Whether a marker or item node belongs to `domain` (one without a
+/// domain belongs to every domain).
+fn of_domain(c: &Custom, domain: &str) -> bool {
+    c.attrs
+        .get("domain")
+        .and_then(Value::as_str)
+        .is_none_or(|d| d == domain)
 }
 
 /// Object and module directives to their nodes; `auto` to placeholders
@@ -303,7 +335,7 @@ fn expand(
         match directive(language, vocabulary, &c.name) {
             Some(Directive::SetScope) => {
                 *scope = split_name(argument(c));
-                out.push(scope_marker(c.span, scope));
+                out.push(scope_marker(c.span, language.domain(), scope));
             }
             Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
                 let named = nested_name(enclosing, argument(c));
@@ -315,7 +347,7 @@ fn expand(
                         c.span,
                     ));
                 }
-                out.push(scope_marker(c.span, &named));
+                out.push(scope_marker(c.span, language.domain(), &named));
                 let children = std::mem::take(&mut c.children);
                 if children.is_empty() {
                     // Without content, the current scope until the next.
@@ -330,7 +362,7 @@ fn expand(
                         &named,
                         diagnostics,
                     ));
-                    out.push(scope_marker(c.span, scope));
+                    out.push(scope_marker(c.span, language.domain(), scope));
                 }
             }
             Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Page => {
@@ -390,7 +422,7 @@ fn expand(
                     &item.path,
                     diagnostics,
                 ));
-                let mut node = api_item(&item, children);
+                let mut node = api_item(language.domain(), &item, children);
                 *node.span_mut() = c.span;
                 out.push(node);
             }
@@ -403,6 +435,7 @@ fn expand(
                         ("members".to_owned(), json!(!flag(c, "no-members"))),
                         ("scope".to_owned(), json!(scope)),
                         ("construct".to_owned(), json!(construct.name)),
+                        ("domain".to_owned(), json!(language.domain())),
                     ]
                     .into(),
                     children: Vec::new(),
@@ -460,11 +493,15 @@ impl<'a> Lookup<'a> {
 pub(crate) type Described = (Vec<String>, ItemKind, Option<String>);
 
 /// A marker: references after it are in `scope`.
-fn scope_marker(span: Option<Span>, scope: &[String]) -> Node {
+fn scope_marker(span: Option<Span>, domain: &str, scope: &[String]) -> Node {
     Node::Custom(Custom {
         span,
         kind: "api-scope".into(),
-        attrs: [("scope".to_owned(), json!(scope))].into(),
+        attrs: [
+            ("scope".to_owned(), json!(scope)),
+            ("domain".to_owned(), json!(domain)),
+        ]
+        .into(),
         children: Vec::new(),
     })
 }
@@ -479,10 +516,11 @@ fn callable(vocabulary: &Vocabulary, takes: &[String]) -> bool {
         })
 }
 
-fn collect_autos(nodes: &[Node], out: &mut Vec<Auto>) {
+fn collect_autos(domain: &str, nodes: &[Node], out: &mut Vec<Auto>) {
     for node in nodes {
         if let Node::Custom(c) = node
             && c.kind == "api-auto"
+            && of_domain(c, domain)
         {
             let scope: Vec<String> = c
                 .attrs
@@ -509,21 +547,26 @@ fn collect_autos(nodes: &[Node], out: &mut Vec<Auto>) {
             ));
             continue;
         }
-        collect_autos(node.children(), out);
+        collect_autos(domain, node.children(), out);
     }
 }
 
-fn replace_autos(nodes: Vec<Node>, rendered: &mut impl Iterator<Item = Vec<Node>>) -> Vec<Node> {
+fn replace_autos(
+    domain: &str,
+    nodes: Vec<Node>,
+    rendered: &mut impl Iterator<Item = Vec<Node>>,
+) -> Vec<Node> {
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
         if let Node::Custom(c) = &node
             && c.kind == "api-auto"
+            && of_domain(c, domain)
         {
             out.extend(rendered.next().unwrap_or_default());
             continue;
         }
         if let Some(children) = node.children_mut() {
-            let replaced = replace_autos(std::mem::take(children), rendered);
+            let replaced = replace_autos(domain, std::mem::take(children), rendered);
             *children = replaced;
         }
         out.push(node);
@@ -547,16 +590,18 @@ fn resolve_scoped(
         if let Node::Custom(c) = &nodes[i]
             && c.kind == "api-scope"
         {
-            *scope = c
-                .attrs
-                .get("scope")
-                .and_then(|s| serde_json::from_value(s.clone()).ok())
-                .unwrap_or_default();
-            nodes.remove(i);
+            if of_domain(c, language.domain()) {
+                *scope = c
+                    .attrs
+                    .get("scope")
+                    .and_then(|s| serde_json::from_value(s.clone()).ok())
+                    .unwrap_or_default();
+            }
+            i += 1;
             continue;
         }
         let item_scope = match &nodes[i] {
-            Node::Custom(c) if c.kind == "api-item" => c
+            Node::Custom(c) if c.kind == "api-item" && of_domain(c, language.domain()) => c
                 .attrs
                 .get("scope")
                 .and_then(|s| serde_json::from_value::<Vec<String>>(s.clone()).ok()),
@@ -622,6 +667,7 @@ pub(crate) fn resolve_roles(
         &mut scope,
         diagnostics,
     );
+    strip_scope_markers(nodes);
 }
 
 /// A domain reference's replacement, if `node` is one.

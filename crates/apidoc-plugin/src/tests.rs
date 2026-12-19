@@ -1345,6 +1345,13 @@ impl Family for TestFamily {
     fn languages(&self) -> &[Tf] {
         &[Tf::Tl, Tf::C]
     }
+    /// A `tl` item with C linkage is also a `c` target, by its own name.
+    fn also_in(&self, item: &Item) -> Vec<(String, Vec<String>)> {
+        match item.extra.get("linkage").map(String::as_str) {
+            Some("C") => vec![("c".into(), vec![item.name().to_owned()])],
+            _ => Vec::new(),
+        }
+    }
     fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
         Fake.extract(options, root)
     }
@@ -1498,4 +1505,215 @@ async fn output_per_domain() {
             "api/tl/index.md"
         ]
     );
+}
+
+/// [`family_items`], with a `tl` function `app.run` that is also a `c`
+/// target (C linkage), and C's `add` documented as calling it.
+fn linked_items() -> Value {
+    json!([
+        {"kind": "module", "path": ["lib"], "domain": "c", "members": [
+            {"kind": "function", "path": ["lib", "add"],
+             "docs": "Calls {tl:func}`app.run`.\n"}
+        ]},
+        {"kind": "module", "path": ["app"], "domain": "tl", "members": [
+            {"kind": "function", "path": ["app", "run"], "extra": {"linkage": "C"}}
+        ]}
+    ])
+}
+
+/// The last domain's auto-placed item names the first domain's role: it
+/// resolves, whatever order the family declares its languages in.
+#[tokio::test]
+async fn auto_docs_resolve_every_domains_roles() {
+    let out = build_family(
+        &[("a.md", "```{c:auto-function} lib.add\n```\n")],
+        json!({"items": linked_items()}),
+    )
+    .await;
+    let (a, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    let found = links(&a.children);
+    assert!(
+        found
+            .iter()
+            .any(|l| l.ends_with("api/tl/app.md#tl.app.run")),
+        "{found:?}"
+    );
+}
+
+/// A scope written for one domain does not qualify another's roles: a
+/// `c` role inside a `tl` module named `app` is not looked up as
+/// `app.run`, so with `c` items `app.run` and `lib.run` it is ambiguous.
+#[tokio::test]
+async fn scopes_are_their_domains() {
+    let out = build_family(
+        &[(
+            "a.md",
+            "```{tl:module} app
+
+{c:func}`run`
+```
+",
+        )],
+        json!({"items": json!([
+            {"kind": "module", "path": ["app"], "domain": "c", "members": [
+                {"kind": "function", "path": ["app", "run"]}
+            ]},
+            {"kind": "module", "path": ["lib"], "domain": "c", "members": [
+                {"kind": "function", "path": ["lib", "run"]}
+            ]}
+        ])}),
+    )
+    .await;
+    let (_, diagnostics) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("more than one target")),
+        "{diagnostics:?}"
+    );
+}
+
+/// An item described in one domain scopes only that domain's roles: a
+/// `tl` role in a `c:function add` description is not looked up as
+/// `add.run`, so with `tl` items `add.run` and `other.run` it is ambiguous.
+#[tokio::test]
+async fn item_scopes_are_their_domains() {
+    let out = build_family(
+        &[(
+            "a.md",
+            "```{c:function} add()
+
+{tl:func}`run`
+```
+",
+        )],
+        json!({"items": json!([
+            {"kind": "module", "path": ["add"], "domain": "tl", "members": [
+                {"kind": "function", "path": ["add", "run"]}
+            ]},
+            {"kind": "module", "path": ["other"], "domain": "tl", "members": [
+                {"kind": "function", "path": ["other", "run"]}
+            ]}
+        ])}),
+    )
+    .await;
+    let (_, diagnostics) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("more than one target")),
+        "{diagnostics:?}"
+    );
+}
+
+/// A family indexes an item under the extra domains it names (C linkage).
+#[tokio::test]
+async fn extra_domains_index_an_item() {
+    let out = build_family(
+        &[("a.md", "{c:func}`run`\n")],
+        json!({"items": linked_items()}),
+    )
+    .await;
+    let (a, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert_eq!(links(&a.children), ["run() -> api/tl/app.md#tl.app.run"]);
+    let targets: Vec<(String, String)> = out
+        .entries("link-targets")
+        .into_iter()
+        .map(|e| {
+            (
+                e.value["domain"].as_str().unwrap().to_owned(),
+                e.value["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(targets.contains(&("c".into(), "run".into())), "{targets:?}");
+}
+
+/// Without `primary`, unprefixed roles are not the domain's, even where
+/// another plugin declares them.
+#[tokio::test]
+async fn bare_roles_need_primary() {
+    let syntax = syntax(&Fake, true);
+    let out = build_plugin(
+        plugin(Fake, "0.0.0"),
+        &syntax,
+        &[("a.md", "{func}`pkg.helper`\n")],
+        json!({"items": items()}),
+    )
+    .await;
+    let (a, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert!(links(&a.children).is_empty());
+}
+
+/// Items of a domain the family lacks are reported, not dropped silently.
+#[tokio::test]
+async fn unknown_item_domains_warn() {
+    let out = build_family(
+        &[],
+        json!({"items": json!([{"kind": "module", "path": ["x"], "domain": "c++"}])}),
+    )
+    .await;
+    let messages: Vec<String> = out
+        .project_diagnostics
+        .iter()
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("`c++`") && m.contains("`tl`")),
+        "{messages:?}"
+    );
+}
+
+/// A family's `primary` and domain tables are checked when the settings
+/// are read: one error, naming what is allowed.
+#[test]
+fn family_settings_are_checked_at_setup() {
+    let dir = std::env::temp_dir().join(format!("lsdocs-apidoc-tf-{}", std::process::id()));
+    let settings = dir.join("lsdocs/tf/settings.toml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let params = InitializeParams {
+        config: lsdocs_plugin_sdk::protocol::ConfigInfo {
+            dir: dir.to_string_lossy().into_owned(),
+            name: "tf".into(),
+        },
+        ..InitializeParams::default()
+    };
+    let setup = |text: &str| {
+        std::fs::write(&settings, text).unwrap();
+        family(TestFamily, "0.0.0").setup(&params)
+    };
+    let primary_true = setup("primary = true\n");
+    let primary_unknown = setup("primary = \"cxx\"\n");
+    let bad_key = setup("[c]\nouput = \"x\"\n");
+    let same_output = setup("[c]\noutput = \"api\"\n[tl]\noutput = \"api\"\n");
+    let fine = setup("primary = \"c\"\n[c]\noutput = \"api/cee\"\n");
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = primary_true.unwrap_err();
+    assert!(err.contains("`tl`") && err.contains("`c`"), "{err}");
+    assert!(primary_unknown.unwrap_err().contains("`cxx`"));
+    assert!(bad_key.unwrap_err().contains("`ouput`"));
+    assert!(same_output.unwrap_err().contains("`api`"));
+    assert!(fine.is_ok(), "{fine:?}");
 }

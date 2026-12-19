@@ -315,7 +315,7 @@ impl<'a, L: Language> Renderer<'a, L> {
                 children.push(self.block(member, page, parsed, true, index));
             }
         }
-        api_item(item, children)
+        api_item(self.language.domain(), item, children)
     }
 
     /// A section for `item` at heading `level`, with its members' sections
@@ -640,13 +640,14 @@ fn entry_list(title: &str, entries: &[Entry], get: &impl Fn(&str) -> Vec<Node>) 
 }
 
 /// A custom block holding a hand-placed item.
-pub(crate) fn api_item(item: &Item, children: Vec<Node>) -> Node {
+pub(crate) fn api_item(domain: &str, item: &Item, children: Vec<Node>) -> Node {
     Node::Custom(Custom {
         span: None,
         kind: "api-item".into(),
         attrs: [
             ("item_kind".to_owned(), json!(item.kind.label())),
             ("scope".to_owned(), json!(item.path)),
+            ("domain".to_owned(), json!(domain)),
         ]
         .into(),
         children,

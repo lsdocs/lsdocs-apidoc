@@ -32,8 +32,18 @@ pub trait Family: Send + Sync + 'static {
     }
 
     /// Extracts the API of every language at once: top-level items name
-    /// their domain ([`lsdocs_apidoc::Item::domain`]).
+    /// their domain ([`lsdocs_apidoc::Item::domain`]). `options` are the
+    /// plugin's settings whole, the domain tables (`[c]`, `[cpp]`)
+    /// included: read only the keys the package declares.
     fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String>;
+
+    /// The other domains `item` is also indexed and linked under, each with
+    /// its name there: a C++ function with C linkage is also `c`'s, by its
+    /// unqualified name. Its page and anchor stay its own domain's.
+    fn also_in(&self, item: &lsdocs_apidoc::Item) -> Vec<(String, Vec<String>)> {
+        let _ = item;
+        Vec::new()
+    }
 }
 
 /// One language as a family of its own, named after its domain.
@@ -114,11 +124,14 @@ pub(crate) fn primary<F: Family>(family: &F, settings: &Value) -> Result<Option<
         Some(Value::Bool(true)) if domains.len() == 1 => Ok(Some(domains[0].to_owned())),
         Some(Value::String(d)) if domains.contains(&d.as_str()) => Ok(Some(d.clone())),
         Some(other) => Err(format!(
-            "`primary` must be {}, not {other}",
+            "`primary` must be {}, not `{}`",
             match domains.len() {
                 1 => "`true` or `false`".to_owned(),
                 _ => format!("one of the domains {}", quoted(&domains)),
-            }
+            },
+            other
+                .as_str()
+                .map_or_else(|| other.to_string(), str::to_owned)
         )),
     }
 }
@@ -145,7 +158,8 @@ pub(crate) fn settings_keys<F: Family>(family: &F) -> Vec<(String, Kind)> {
         .iter()
         .filter(|(k, _)| !several || !matches!(*k, "output" | "title"))
         .map(|(k, kind)| match (*k, several) {
-            ("primary", true) => ((*k).to_owned(), Kind::String),
+            // A domain name; checked by `check_settings`, which lists them.
+            ("primary", true) => ((*k).to_owned(), Kind::Any),
             _ => ((*k).to_owned(), *kind),
         })
         .collect();
@@ -195,4 +209,25 @@ pub(crate) fn for_domain(
         }
     }
     Ok(out)
+}
+
+/// Checks the settings a family reads beyond their kinds, when they are
+/// loaded: `primary` names one of its domains (or is a flag in a family of
+/// one), each domain table holds only `output` and `title`, and no two
+/// domains put their pages in one place.
+pub(crate) fn check_settings<F: Family>(family: &F, settings: &Value) -> Result<(), String> {
+    primary(family, settings)?;
+    let options = crate::Options::read(settings).map_err(|e| e.to_string())?;
+    let mut outputs: Vec<(String, &str)> = Vec::new();
+    for language in family.languages() {
+        let domain = language.domain();
+        let output = crate::output(language, &for_domain(&options, settings, domain)?);
+        if let Some((_, other)) = outputs.iter().find(|(o, _)| *o == output) {
+            return Err(format!(
+                "`{other}` and `{domain}` both put their pages in `{output}`: give each its own `output`"
+            ));
+        }
+        outputs.push((output, domain));
+    }
+    Ok(())
 }
