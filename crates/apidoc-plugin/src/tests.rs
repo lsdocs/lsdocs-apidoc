@@ -1470,6 +1470,40 @@ async fn primary_names_a_domain() {
     );
 }
 
+/// `title` names the index page, in a family of one and per domain.
+#[tokio::test]
+async fn title_names_the_index_page() {
+    let title = |out: &TestRun, source: &str| -> (String, String) {
+        let (doc, _) = out
+            .documents
+            .iter()
+            .find(|(d, _)| d.source == source)
+            .unwrap();
+        let heading = doc
+            .descendants()
+            .find_map(|n| match n {
+                Node::Heading(h) => Some(plain_text(&h.children)),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let meta = doc.metadata["title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        (heading, meta)
+    };
+    let out = build_family(
+        &[],
+        json!({"items": family_items(), "c": {"title": "C reference"}}),
+    )
+    .await;
+    assert_eq!(
+        title(&out, "api/c/index.md"),
+        ("C reference".to_owned(), "C reference".to_owned())
+    );
+    assert_eq!(title(&out, "api/tl/index.md").0, "Test API");
+}
+
 #[tokio::test]
 async fn output_per_domain() {
     let sources = |out: &TestRun| -> Vec<String> {
