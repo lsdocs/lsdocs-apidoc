@@ -67,6 +67,8 @@ pub(crate) struct Renderer<'a, L: Language> {
     bare: bool,
     format: String,
     style: docstring::DocStyle,
+    /// The index page's title (`title`), else `<Language> API`.
+    title: Option<String>,
     ctx: &'a Context,
     pub diagnostics: Mutex<Vec<Diagnostic>>,
 }
@@ -97,6 +99,7 @@ impl<'a, L: Language> Renderer<'a, L> {
                 .clone()
                 .unwrap_or_else(|| language.doc_format().to_owned()),
             style: options.doc_style.unwrap_or_else(|| language.doc_style()),
+            title: options.title.clone(),
             vocabulary: language.vocabulary(),
             bare: true,
             language,
@@ -240,7 +243,10 @@ impl<'a, L: Language> Renderer<'a, L> {
         // The index page: the modules, then items outside any module.
         let page = index_page(output);
         let parsed = self.parse_docs(&loose, true, &page).await;
-        let title = format!("{} API", self.language.name());
+        let title = self
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("{} API", self.language.name()));
         let mut children = vec![Node::Heading(Heading {
             span: None,
             level: 1,
