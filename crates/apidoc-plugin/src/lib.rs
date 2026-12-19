@@ -34,7 +34,7 @@
 //!   this domain lacks tries the fallback domains' indexes in order
 //!   (`cpp` falls back to `c`). Item anchors are
 //!   `<domain>.<qualified name>`, so `ref` and links by anchor work too.
-
+//!
 //! Settings every language package takes (besides its own, e.g. paths):
 //!
 //! | Option | Default | Meaning |
