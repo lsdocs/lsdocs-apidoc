@@ -618,7 +618,7 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
 }
 
 /// The indefinite article before `word`: `an` before a vowel, else `a`.
-fn article(word: &str) -> &'static str {
+pub(crate) fn article(word: &str) -> &'static str {
     match word.chars().next().map(|c| c.to_ascii_lowercase()) {
         Some('a' | 'e' | 'i' | 'o' | 'u') => "an",
         _ => "a",

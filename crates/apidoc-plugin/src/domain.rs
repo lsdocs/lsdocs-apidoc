@@ -2,7 +2,7 @@
 //! `module`, `auto`, and references.
 
 use lsdocs_apidoc::index::{Resolved, split_name};
-use lsdocs_apidoc::{Index, ItemKind};
+use lsdocs_apidoc::{Index, Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{
     Custom, Directive as DirectiveNode, Document, Node, PendingReference, Span, Text,
 };
@@ -24,8 +24,16 @@ enum Directive {
 }
 
 fn directive(language: &impl Language, kind: &str) -> Option<Directive> {
-    let rest = kind.strip_prefix(language.domain())?.strip_prefix(':')?;
     let vocabulary = language.vocabulary();
+    let (prefix, rest) = kind.split_once(':')?;
+    if !vocabulary
+        .prefixes(language.domain())
+        .iter()
+        .any(|p| p == prefix)
+    {
+        return None;
+    }
+    let rest = vocabulary.canonical_directive(rest);
     if vocabulary.scope_directive.as_deref() == Some(rest) {
         return Some(Directive::SetScope);
     }
@@ -77,9 +85,23 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                     *scope = split_name(argument(c));
                 }
                 Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
-                    *scope = split_name(argument(c));
+                    let named = split_name(argument(c));
                     if !flag(c, "noindex") {
-                        out.push((scope.clone(), construct.kind, Some(construct.name)));
+                        out.push((named.clone(), construct.kind, Some(construct.name)));
+                    }
+                    if c.children.is_empty() {
+                        *scope = named;
+                    } else {
+                        walk(language, &c.children, &mut named.clone(), out);
+                    }
+                }
+                Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Page => {
+                    if !flag(c, "noindex") {
+                        out.push((
+                            vec![argument(c).to_owned()],
+                            construct.kind,
+                            Some(construct.name),
+                        ));
                     }
                     walk(language, &c.children, scope, out);
                 }
@@ -138,7 +160,30 @@ pub(crate) async fn apply<L: Language>(
                 _ => None,
             }
         });
+        let vocabulary = language.vocabulary();
+        let wanted = vocabulary.construct(&construct);
+        let fits = |item: &Item| match (&item.construct, wanted) {
+            (_, None) => true,
+            (Some(made), Some(wanted)) => *made == wanted.name,
+            (None, Some(wanted)) => item.kind == wanted.kind,
+        };
         match found {
+            Some(item) if !fits(item) => {
+                let is = item
+                    .construct
+                    .clone()
+                    .unwrap_or_else(|| item.kind.label().to_owned());
+                diagnostics.push(warning(
+                    span,
+                    format!(
+                        "{}:auto-{construct}: {name:?} is {} {is}, not {} {construct}",
+                        language.domain(),
+                        crate::article(&is),
+                        crate::article(&construct),
+                    ),
+                ));
+                rendered.push(Vec::new());
+            }
             Some(item) => {
                 rendered.push(renderer.auto(item, members, &page, &state.index.0).await);
             }
@@ -195,16 +240,36 @@ fn expand(
                 out.push(scope_marker(c.span, scope));
             }
             Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
-                *scope = split_name(argument(c));
+                let named = split_name(argument(c));
                 if !flag(c, "noindex") {
                     out.push(crate::object_target(
                         language,
                         &construct.object_type,
-                        scope,
+                        &named,
                         c.span,
                     ));
                 }
-                out.push(scope_marker(c.span, scope));
+                out.push(scope_marker(c.span, &named));
+                let children = std::mem::take(&mut c.children);
+                if children.is_empty() {
+                    // Without content, the current scope until the next.
+                    *scope = named;
+                } else {
+                    // With content, the scope of that content only.
+                    out.extend(expand(language, children, &mut named.clone(), diagnostics));
+                    out.push(scope_marker(c.span, scope));
+                }
+            }
+            Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Page => {
+                // A page's subject (a header): documented, qualifying no name.
+                if !flag(c, "noindex") {
+                    out.push(crate::object_target(
+                        language,
+                        &construct.object_type,
+                        &[argument(c).to_owned()],
+                        c.span,
+                    ));
+                }
                 let children = std::mem::take(&mut c.children);
                 out.extend(expand(language, children, scope, diagnostics));
             }

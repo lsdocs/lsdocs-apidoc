@@ -15,6 +15,7 @@ use super::{
 
 /// A language whose items are the plugin's `items` option: the framework
 /// tested without an extractor.
+#[derive(Clone, Copy)]
 struct Fake;
 
 impl Language for Fake {
@@ -117,8 +118,17 @@ async fn build(pages: &[(&str, &str)], options: Value) -> Vec<(Document, Vec<Dia
 
 /// [`build`], with everything the hooks produced.
 async fn build_run(pages: &[(&str, &str)], options: Value) -> TestRun {
+    build_with(Fake, pages, options).await
+}
+
+/// [`build_run`] for `language`.
+async fn build_with<L: Language + Copy>(
+    language: L,
+    pages: &[(&str, &str)],
+    options: Value,
+) -> TestRun {
     let primary = options["primary"] == true;
-    let syntax = syntax(&Fake, primary);
+    let syntax = syntax(&language, primary);
     let documents = pages
         .iter()
         .map(|(source, text)| {
@@ -138,7 +148,7 @@ async fn build_run(pages: &[(&str, &str)], options: Value) -> TestRun {
         },
         options,
     );
-    let plugin = plugin(Fake, "0.0.0");
+    let plugin = plugin(language, "0.0.0");
     let ctx = context_with_parsers(
         &plugin,
         &init,
@@ -877,7 +887,8 @@ fn declarations_have_descriptions() {
 
 /// A language with a small vocabulary of its own: a scope construct, a
 /// page construct, a construct sharing its kind with none, aliases, a
-/// domain alias and a fallback domain.
+/// domain alias and a fallback domain. Its items are the `items` option.
+#[derive(Clone, Copy)]
 struct Tl;
 
 impl Language for Tl {
@@ -890,8 +901,8 @@ impl Language for Tl {
     fn code_language(&self) -> &str {
         "text"
     }
-    fn extract(&self, _options: &Value, _root: &Path) -> Result<Extracted, String> {
-        Ok(Extracted::default())
+    fn extract(&self, options: &Value, _root: &Path) -> Result<Extracted, String> {
+        Fake.extract(options, _root)
     }
     fn vocabulary(&self) -> Vocabulary {
         Vocabulary {
@@ -969,4 +980,122 @@ fn object_type_prefers_construct() {
     );
     assert_eq!(object_type(&Tl, &ItemKind::Method, None), "classmethod");
     assert_eq!(object_type(&Tl, &ItemKind::Package, None), "module");
+}
+
+/// The object targets of `doc`: id and kind.
+fn targets(doc: &Document) -> Vec<(String, String)> {
+    doc.descendants()
+        .filter_map(|n| match n {
+            Node::ObjectTarget(t) => Some((t.id.clone(), t.kind.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The pages `rst` and `md` built with [`Tl`], without generated items.
+async fn tl_page(rst: &str) -> (Document, Vec<Diagnostic>) {
+    build_with(Tl, &[("a.rst", rst)], json!({"items": []}))
+        .await
+        .documents
+        .into_iter()
+        .find(|(d, _)| d.source == "a.rst")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn alias_directive_behaves_as_canonical() {
+    let (alias, _) = tl_page(".. tl:class:: C\n\n   .. tl:classmethod:: m()\n").await;
+    let (canonical, _) = tl_page(".. tl:class:: C\n\n   .. tl:class-method:: m()\n").await;
+    assert_eq!(targets(&alias), targets(&canonical));
+    assert!(targets(&alias).contains(&("tl.C.m".into(), "classmethod".into())));
+}
+
+#[tokio::test]
+async fn domain_alias_prefix_works() {
+    let (doc, diagnostics) = tl_page(".. tla:class:: C\n").await;
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(targets(&doc), [("tl.C".to_owned(), "class".to_owned())]);
+}
+
+#[tokio::test]
+async fn scope_with_content_ends_with_the_block() {
+    let (doc, _) =
+        tl_page(".. tl:module:: a\n\n   .. tl:class:: X\n\n.. tl:class:: Y\n\nSee :tl:func:`f`.\n")
+            .await;
+    let ids: Vec<String> = targets(&doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["tl.a", "tl.a.X", "tl.Y"]);
+    // A reference after the block is not in `a`.
+    let pending = doc
+        .descendants()
+        .find_map(|n| match n {
+            Node::PendingReference(p) => Some(p.scope.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(pending.is_empty(), "{pending:?}");
+}
+
+#[tokio::test]
+async fn scope_without_content_lasts() {
+    let (doc, _) = tl_page(
+        ".. tl:module:: a\n\n.. tl:class:: Y\n\n.. tl:current-module:: b\n\n.. tl:class:: Z\n",
+    )
+    .await;
+    let ids: Vec<String> = targets(&doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["tl.a", "tl.a.Y", "tl.b.Z"]);
+}
+
+#[tokio::test]
+async fn page_scope_sets_no_scope() {
+    let (doc, _) = tl_page(".. tl:header:: foo.h\n\n   .. tl:class:: X\n").await;
+    assert_eq!(
+        targets(&doc),
+        [
+            ("tl.foo.h".to_owned(), "header".to_owned()),
+            ("tl.X".to_owned(), "class".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn auto_checks_construct_then_kind() {
+    let items = json!([{
+        "kind": "module",
+        "path": ["pkg"],
+        "members": [{
+            "kind": "class",
+            "path": ["pkg", "C"],
+            "members": [
+                {"kind": "method", "path": ["pkg", "C", "made"], "construct": "class-method"},
+                {"kind": "method", "path": ["pkg", "C", "plain"]}
+            ]
+        }]
+    }]);
+    let rst = ".. tl:auto-class-method:: pkg.C.made\n\n\
+               .. tl:auto-class-method:: pkg.C.plain\n\n\
+               .. tl:auto-class-method:: pkg.C\n";
+    let out = build_with(Tl, &[("a.rst", rst)], json!({"items": items})).await;
+    let (doc, diagnostics) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.rst")
+        .unwrap();
+    let ids: Vec<String> = targets(doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["tl.pkg.C.made", "tl.pkg.C.plain"]);
+    let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["tl:auto-class-method: \"pkg.C\" is a class, not a class-method"]
+    );
+}
+
+#[tokio::test]
+async fn undeclared_names_are_not_directives() {
+    let (doc, _) = tl_page(".. tl:auto:: C\n\n.. tl:currentmodule:: a\n\n.. tl:class:: Y\n").await;
+    let ids: Vec<String> = targets(&doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["tl.Y"]);
+    assert!(
+        !doc.descendants()
+            .any(|n| matches!(n, Node::Custom(c) if c.kind == "api-auto"))
+    );
 }
