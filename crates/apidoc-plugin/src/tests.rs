@@ -1846,31 +1846,6 @@ async fn any_kind_roles_show_no_parentheses() {
     }
 }
 
-/// A name part holding a separator (a header, `point.h`) is linked by
-/// its whole name, and `~` shows the whole part.
-#[tokio::test]
-async fn dotted_name_parts_link() {
-    let md = "{ts:obj}`m.point.h` and {ts:obj}`~m.point.h`\n";
-    let items = json!([{
-        "kind": "module",
-        "path": ["m"],
-        "members": [{"kind": "class", "path": ["m", "point.h"]}]
-    }]);
-    let out = build_with(Ts, &[("a.md", md)], json!({"items": items})).await;
-    let (doc, _) = out
-        .documents
-        .iter()
-        .find(|(d, _)| d.source == "a.md")
-        .unwrap();
-    assert_eq!(
-        links(&doc.children),
-        [
-            "m.point.h -> api/ts/m.md#ts.m.point.h",
-            "point.h -> api/ts/m.md#ts.m.point.h"
-        ]
-    );
-}
-
 #[tokio::test]
 async fn empty_domains_get_no_pages() {
     let out = build_family(
@@ -1897,4 +1872,29 @@ async fn single_language_keeps_an_empty_index() {
         .map(|(d, _)| d.source.clone())
         .collect();
     assert_eq!(sources, ["api/tl/index.md"]);
+}
+
+/// A name part holding a separator (a header, `point.h`) is linked by
+/// its whole name, and `~` shows the whole part.
+#[tokio::test]
+async fn dotted_name_parts_link() {
+    let md = "{ts:obj}`m.point.h` and {ts:obj}`~m.point.h`\n";
+    let items = json!([{
+        "kind": "module",
+        "path": ["m"],
+        "members": [{"kind": "class", "path": ["m", "point.h"]}]
+    }]);
+    let out = build_with(Ts, &[("a.md", md)], json!({"items": items})).await;
+    let (doc, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert_eq!(
+        links(&doc.children),
+        [
+            "m.point.h -> api/ts/m.md#ts.m.point.h",
+            "point.h -> api/ts/m.md#ts.m.point.h"
+        ]
+    );
 }
