@@ -939,6 +939,10 @@ impl<F: Family> RunProject for Generate<F> {
         let syntax = state.syntax.0.clone();
         let mut owners: BTreeMap<(String, Vec<String>), String> = BTreeMap::new();
         let mut parsed: BTreeMap<String, render::Parsed> = BTreeMap::new();
+        // Each item's doc comment is walked once per page placing it.
+        let mut walked: std::collections::BTreeSet<(String, String, Vec<String>)> =
+            std::collections::BTreeSet::new();
+        let none = render::Parsed::new();
         let mut queue: std::collections::VecDeque<(Placement, String)> = ctx
             .entries(&self.placed)?
             .iter()
@@ -967,14 +971,17 @@ impl<F: Family> RunProject for Generate<F> {
             let owner = owners.get(&(domain.clone(), item.path.clone())).cloned();
             let renderer = render::Renderer::new(language, &options, &syntax, ctx);
             for one in &shown {
-                let pieces = renderer.parse_docs(&[one], false, &page).await;
-                if owner.is_none() {
+                let known = parsed.get(&page).unwrap_or(&none);
+                let pieces = renderer.parse_docs(&[one], false, &page, known).await;
+                if walked.insert((page.clone(), domain.clone(), one.path.clone())) {
                     // What the doc comment describes and places, in the
                     // scope of its item, for every domain of the family.
                     for language in languages {
                         let nodes: Vec<Node> = pieces.values().flatten().cloned().collect();
                         let (described, placed) = domain::found_in(language, &nodes, &one.path);
-                        for (path, kind, construct) in described {
+                        for (path, kind, construct) in
+                            described.into_iter().filter(|_| owner.is_none())
+                        {
                             let domain = language.domain();
                             state.index.0.add(Entry {
                                 domain: domain.to_owned(),
@@ -985,7 +992,11 @@ impl<F: Family> RunProject for Generate<F> {
                                 page: page.clone(),
                             });
                         }
-                        queue.extend(placed.into_iter().map(|p| (p, page.clone())));
+                        // Their spans are the doc comment's text's.
+                        queue.extend(placed.into_iter().map(|mut p| {
+                            p.span = Opaque(None);
+                            (p, page.clone())
+                        }));
                     }
                 }
                 parsed.entry(page.clone()).or_default().extend(pieces);

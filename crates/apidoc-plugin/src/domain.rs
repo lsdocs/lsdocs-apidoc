@@ -231,7 +231,7 @@ pub(crate) async fn expand_page<L: Language>(
         vocabulary: language.vocabulary(),
         state,
         renderer,
-        parsed: &parsed,
+        parsed,
         page: &page,
         showing: Vec::new(),
         diagnostics: Vec::new(),
@@ -247,7 +247,9 @@ struct Expansion<'a, L: Language> {
     vocabulary: Vocabulary,
     state: &'a State,
     renderer: &'a Renderer<'a, L>,
-    parsed: &'a crate::render::Parsed,
+    /// The doc comments parsed for the page: by `generate`, and here
+    /// what it did not parse.
+    parsed: crate::render::Parsed,
     page: &'a str,
     /// The items whose blocks are being expanded, outermost first: one a
     /// doc comment places inside itself is not shown again.
@@ -307,15 +309,26 @@ impl<L: Language> Expansion<'_, L> {
                     // Placed inside its own doc comment: `generate` warned.
                     Ok(item) if self.showing.contains(&item.path) => rendered.push(Vec::new()),
                     Ok(item) => {
+                        let more = self
+                            .renderer
+                            .parse_docs(&[item], members, self.page, &self.parsed)
+                            .await;
+                        self.parsed.extend(more);
                         let block = self.renderer.auto(
                             item,
                             members,
                             self.page,
                             &self.state.index.0,
-                            self.parsed,
+                            &self.parsed,
                         );
                         self.showing.push(item.path.clone());
+                        let from = self.diagnostics.len();
                         let expanded = self.nodes(block, item.path.clone()).await;
+                        // Spans of directives in a doc comment are its
+                        // text's, not the page's.
+                        for d in &mut self.diagnostics[from..] {
+                            d.span = None;
+                        }
                         self.showing.pop();
                         rendered.push(expanded);
                     }

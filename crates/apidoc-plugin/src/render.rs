@@ -158,7 +158,14 @@ impl<'a, L: Language> Renderer<'a, L> {
 
     /// Parses the doc comment pieces of `items` (and their members, if
     /// `members`), as part of `page`.
-    pub async fn parse_docs(&self, items: &[&Item], members: bool, page: &str) -> Parsed {
+    /// Pieces already in `known` are not parsed again.
+    pub async fn parse_docs(
+        &self,
+        items: &[&Item],
+        members: bool,
+        page: &str,
+        known: &Parsed,
+    ) -> Parsed {
         let mut pieces_of = Vec::new();
         for item in items {
             for item in placed_items(item, members) {
@@ -174,7 +181,7 @@ impl<'a, L: Language> Renderer<'a, L> {
         let mut parsed = Parsed::new();
         for (format, text, origin) in pieces_of {
             let key = key(&format, &text, origin.as_ref());
-            if text.trim().is_empty() || parsed.contains_key(&key) {
+            if text.trim().is_empty() || parsed.contains_key(&key) || known.contains_key(&key) {
                 continue;
             }
             let has_origin = origin.is_some();

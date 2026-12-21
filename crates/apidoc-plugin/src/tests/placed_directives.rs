@@ -92,3 +92,38 @@ async fn doc_comment_placing_itself_warns_once() {
         .count();
     assert_eq!(blocks, 1);
 }
+
+#[tokio::test]
+async fn nested_auto_on_a_second_placing_page_has_docs() {
+    let items = json!([{
+        "kind": "module",
+        "path": ["pkg"],
+        "docs": "The package.\n\n```{fk:auto-function} helper\n```\n",
+        "members": [{"kind": "function", "path": ["pkg", "helper"], "docs": "Helps."}]
+    }]);
+    let out = build_run(
+        &[("a.md", PLACE_PKG), ("b.md", PLACE_PKG)],
+        json!({"items": items}),
+    )
+    .await;
+    let (b, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "b.md")
+        .unwrap();
+    let text = lsdocs_plugin_sdk::doctree::plain_text(block(b, "fk.pkg.helper").children());
+    assert!(text.contains("Helps."), "{text}");
+}
+
+#[tokio::test]
+async fn warning_in_a_doc_comment_has_no_page_span() {
+    let docs = "The package.\n\n```{fk:auto-function} nothing\n```\n";
+    let out = build_run(&[("guide.md", PLACE_PKG)], json!({"items": pkg_with(docs)})).await;
+    let (_, diagnostics) = &out.documents[0];
+    let miss: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.message.contains("no item named"))
+        .collect();
+    assert_eq!(miss.len(), 1, "{diagnostics:?}");
+    assert_eq!(miss[0].span, None);
+}
