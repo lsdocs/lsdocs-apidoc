@@ -149,9 +149,10 @@ pub trait Language: Send + Sync + 'static {
         "md"
     }
 
-    /// The docstring convention its comments usually follow.
+    /// The docstring convention its comments usually follow: `plain`
+    /// unless the language says otherwise.
     fn doc_style(&self) -> DocStyle {
-        DocStyle::Auto
+        DocStyle::Plain
     }
 
     /// The settings the package reads itself (`paths`, ...), besides the

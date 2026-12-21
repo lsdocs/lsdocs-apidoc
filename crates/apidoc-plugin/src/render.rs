@@ -10,10 +10,10 @@ use lsdocs_apidoc::{Index, Item, anchor};
 use lsdocs_plugin_sdk::doctree::{
     Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Document,
     Emphasis, Heading, InlineCode, Link, LinkTarget, List, ListItem, Node, Paragraph, Role,
-    Section, Strong, text,
+    Section, Span, Strong, text,
 };
 use lsdocs_plugin_sdk::protocol::{
-    Diagnostic, Fragment, FragmentContext, HostParseParams, Origin, Severity,
+    Diagnostic, Fragment, FragmentContext, HostParseParams, Origin, OriginSpan, Severity,
 };
 use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
@@ -75,12 +75,24 @@ pub(crate) struct Renderer<'a, L: Language> {
 
 /// Parsed doc comment pieces, by text and where it comes from (the same
 /// text in two places is parsed for each, so findings point at both).
-type Parsed = BTreeMap<(String, Option<(String, Vec<u32>)>), Vec<Node>>;
+/// Parsed pieces by their text and origin (file and spans, each as
+/// `[text start, text end, source start, source end]`).
+type Parsed = BTreeMap<PieceKey, Vec<Node>>;
 
-fn key(text: &str, origin: Option<&Origin>) -> (String, Option<(String, Vec<u32>)>) {
+/// A piece's text and where it comes from.
+type PieceKey = (String, Option<(String, Vec<[u32; 4]>)>);
+
+fn key(text: &str, origin: Option<&Origin>) -> PieceKey {
     (
         text.to_owned(),
-        origin.map(|o| (o.source.clone(), o.lines.clone())),
+        origin.map(|o| {
+            let spans = o
+                .spans
+                .iter()
+                .map(|s| [s.text.start, s.text.end, s.source.start, s.source.end])
+                .collect();
+            (o.source.clone(), spans)
+        }),
     )
 }
 
@@ -137,19 +149,25 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 
     /// Where `piece`, a part of `item`'s doc comment, comes from: its file
-    /// and the line map [`docstring::locate`] finds. `None` if unknown.
+    /// and the spans [`docstring::locate`] finds. `None` if unknown.
     fn origin(&self, item: &Item, piece: &str) -> Option<Origin> {
         let docs = item.docs.as_deref()?;
         let location = item.location.as_ref()?;
-        let lines = docstring::locate(docs, &item.docs_lines, piece);
-        if lines.is_empty() {
+        let spans: Vec<OriginSpan> = docstring::locate(docs, &item.docs_map, piece)
+            .into_iter()
+            .map(|s| OriginSpan {
+                text: Span::new(s.text[0], s.text[1]),
+                source: Span::new(s.source[0], s.source[1]),
+            })
+            .collect();
+        if spans.is_empty() {
             return None;
         }
         let source = origin_path(self.ctx.project().root.as_deref(), &location.file);
         Some(Origin {
             source,
-            offset: lines[0],
-            lines,
+            offset: 0,
+            spans,
         })
     }
 

@@ -6,23 +6,22 @@
 //! ```
 //! use lsdocs_apidoc::docstring::{parse, DocStyle};
 //!
-//! let docs = parse("Add two numbers.\n\nArgs:\n    a (int): The first.\n    b: The second.\n\nReturns:\n    int: The sum.\n", DocStyle::Auto);
+//! let docs = parse("Add two numbers.\n\nArgs:\n    a (int): The first.\n    b: The second.\n\nReturns:\n    int: The sum.\n", DocStyle::Google);
 //! assert_eq!(docs.body, "Add two numbers.");
 //! assert_eq!(docs.params[0].name.as_deref(), Some("a"));
 //! assert_eq!(docs.params[0].ty.as_deref(), Some("int"));
 //! assert_eq!(docs.returns.unwrap().text, "The sum.");
 //! ```
 
+use crate::model::DocSpan;
 use serde::{Deserialize, Serialize};
 
 /// The docstring convention a comment follows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DocStyle {
-    /// Find out from the text (the default).
+    /// No sections: all of it is the body (the default).
     #[default]
-    Auto,
-    /// No sections: all of it is the body.
     Plain,
     /// Google style: `Args:`, `Returns:`, ... with indented entries.
     Google,
@@ -95,71 +94,17 @@ pub struct Docs {
 /// Splits a doc comment (comment markers already removed) into its parts.
 pub fn parse(text: &str, style: DocStyle) -> Docs {
     let text = dedent(text);
-    match resolve_style(&text, style) {
+    match style {
         DocStyle::Google => google(&text),
         DocStyle::Numpy => numpy(&text),
         DocStyle::Sphinx => sphinx(&text),
         DocStyle::Tags => tags(&text),
         DocStyle::Headings => headings(&text),
-        DocStyle::Plain | DocStyle::Auto => Docs {
+        DocStyle::Plain => Docs {
             body: text.trim().to_owned(),
             ..Docs::default()
         },
     }
-}
-
-/// The style `text` is in, for [`DocStyle::Auto`].
-pub fn detect(text: &str) -> DocStyle {
-    resolve_style(&dedent(text), DocStyle::Auto)
-}
-
-fn resolve_style(text: &str, style: DocStyle) -> DocStyle {
-    if style != DocStyle::Auto {
-        return style;
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if numpy_section(trimmed).is_some()
-            && lines
-                .get(i + 1)
-                .is_some_and(|next| is_underline(next.trim()))
-        {
-            return DocStyle::Numpy;
-        }
-    }
-    for line in &lines {
-        let trimmed = line.trim();
-        if !line.starts_with(char::is_whitespace)
-            && trimmed
-                .strip_suffix(':')
-                .is_some_and(|title| google_section(title).is_some())
-        {
-            return DocStyle::Google;
-        }
-    }
-    if lines.iter().any(|l| {
-        let t = l.trim_start();
-        [":param", ":return", ":raises", ":type", ":rtype"]
-            .iter()
-            .any(|p| t.starts_with(p))
-    }) {
-        return DocStyle::Sphinx;
-    }
-    if lines.iter().any(|l| tag(l.trim_start()).is_some()) {
-        return DocStyle::Tags;
-    }
-    if lines.iter().any(|l| {
-        heading(l).is_some_and(|title| {
-            matches!(
-                title.to_lowercase().as_str(),
-                "examples" | "panics" | "errors" | "safety" | "arguments"
-            )
-        })
-    }) {
-        return DocStyle::Headings;
-    }
-    DocStyle::Plain
 }
 
 /// `text` without the indentation all its lines (but the first) share:
@@ -870,23 +815,24 @@ fn tag_entry(text: &str) -> Entry {
     }
 }
 
-/// Where each line of `piece`, a part of doc comment `docs` (its summary,
-/// a parameter's text...), starts in the source file, given where each
-/// line of `docs` starts there (`docs_lines`, as [`Item::docs_lines`]
-/// records them). The piece's first line must end a line of `docs`, and
-/// its other lines must be the lines after it, in order. Empty when that
-/// fails (the piece was rewrapped), when more than one place fits (the
-/// same text twice), or when `docs_lines` doesn't cover `docs`: the
-/// piece's place is then unknown.
+/// Where `piece`, a part of doc comment `docs` (its summary, a
+/// parameter's text...), comes from in the source file, given `map`, where
+/// `docs` comes from (as [`Item::docs_map`] records it): pairs of a run of
+/// `piece` (offsets in the piece) and its bytes in the source. The piece's
+/// first line must end a line of `docs`, and its other lines must be the
+/// lines after it, in order, each with its leading and trailing whitespace
+/// ignored; blank lines map nothing. Empty when that fails (the piece was
+/// rewrapped), when more than one place fits (the same text twice), or when
+/// `map` does not cover a line of the piece: its place is then unknown.
 ///
-/// [`Item::docs_lines`]: crate::model::Item::docs_lines
-pub fn locate(docs: &str, docs_lines: &[u32], piece: &str) -> Vec<u32> {
-    let lines: Vec<&str> = docs.lines().collect();
+/// [`Item::docs_map`]: crate::model::Item::docs_map
+pub fn locate(docs: &str, map: &[DocSpan], piece: &str) -> Vec<DocSpan> {
+    let lines: Vec<&str> = docs.split('\n').collect();
     let wanted: Vec<&str> = piece.lines().collect();
     let Some(first) = wanted.first().map(|w| w.trim_end()) else {
         return Vec::new();
     };
-    if lines.len() != docs_lines.len() || first.trim().is_empty() {
+    if map.is_empty() || first.trim().is_empty() {
         return Vec::new();
     }
     let fits = |k: usize| {
@@ -900,25 +846,74 @@ pub fn locate(docs: &str, docs_lines: &[u32], piece: &str) -> Vec<u32> {
     let (Some(k), None) = (places.next(), places.next()) else {
         return Vec::new();
     };
+    let line_starts: Vec<usize> = lines
+        .iter()
+        .scan(0, |at, line| {
+            let start = *at;
+            *at += line.len() + 1;
+            Some(start)
+        })
+        .collect();
     let mut out = Vec::new();
+    let mut piece_at = 0usize;
     for (i, want) in wanted.iter().enumerate() {
         let line = lines[k + i];
-        let at = if i == 0 {
+        let content = if i == 0 { first } else { want.trim() };
+        // Where the content sits in `docs`, and in the piece.
+        let in_line = if i == 0 {
             line.trim_end().len() - first.len()
-        } else if want.trim().is_empty() {
-            0
         } else {
             line.len() - line.trim_start().len()
         };
-        let Some(offset) = u32::try_from(at)
-            .ok()
-            .and_then(|at| docs_lines[k + i].checked_add(at))
-        else {
+        let in_piece = piece_at + (want.len() - want.trim_start().len()) * usize::from(i > 0);
+        piece_at += want.len() + 1;
+        if content.is_empty() {
+            continue;
+        }
+        let from = line_starts[k + i] + in_line;
+        let Some(mapped) = map_run(map, from, from + content.len(), in_piece) else {
             return Vec::new();
         };
-        out.push(offset);
+        out.extend(mapped);
     }
     out
+}
+
+/// The pairs of `map` covering `docs` bytes `[from, to)`, moved to start
+/// at `at` in the piece: equal-length pairs cut to the run, others (a
+/// placeholder) only when wholly inside it. `None` when no pair covers
+/// part of the run.
+fn map_run(map: &[DocSpan], from: usize, to: usize, at: usize) -> Option<Vec<DocSpan>> {
+    let (from, to, at) = (
+        u32::try_from(from).ok()?,
+        u32::try_from(to).ok()?,
+        u32::try_from(at).ok()?,
+    );
+    let mut out = Vec::new();
+    let mut covered = 0;
+    for pair in map {
+        let [ts, te] = pair.text;
+        let [ss, se] = pair.source;
+        let (lo, hi) = (ts.max(from), te.min(to));
+        if lo >= hi {
+            continue;
+        }
+        if te - ts == se - ss {
+            out.push(DocSpan {
+                text: [lo - from + at, hi - from + at],
+                source: [ss + (lo - ts), ss + (hi - ts)],
+            });
+        } else if ts >= from && te <= to {
+            out.push(*pair);
+            if let Some(last) = out.last_mut() {
+                last.text = [ts - from + at, te - from + at];
+            }
+        } else {
+            continue;
+        }
+        covered += hi - lo;
+    }
+    (covered == to - from).then_some(out)
 }
 
 #[cfg(test)]
@@ -937,8 +932,7 @@ mod tests {
     #[test]
     fn headings_style() {
         let text = "Adds.\n\nMore.\n\n# Arguments\n\n* `a` - The first,\n  really.\n* `b` - The second.\n\n# Examples\n\n```\n# use x::add;\nassert_eq!(add(1, 2), 3);\n```\n\n# Panics\n\nOn overflow.\n\n## Returns\n\nThe sum.\n\n# Deprecated\n\nUse `plus`.\n";
-        assert_eq!(detect(text), DocStyle::Headings);
-        let docs = parse(text, DocStyle::Auto);
+        let docs = parse(text, DocStyle::Headings);
         assert_eq!(docs.body, "Adds.\n\nMore.");
         assert_eq!(
             docs.params,
@@ -961,14 +955,13 @@ mod tests {
         // Arguments that are not a list of names stay a section.
         let docs = parse("# Arguments\n\nAny.\n", DocStyle::Headings);
         assert_eq!(docs.sections, [("Arguments".to_owned(), "Any.".to_owned())]);
-        assert_eq!(detect("# Title\n\nText."), DocStyle::Plain);
     }
 
     #[test]
     fn google_style() {
         let docs = parse(
             "Fetch rows.\n\n    More about it.\n\n    Args:\n        table (str): The table,\n            by name.\n        keys: Keys.\n\n    Returns:\n        dict: Rows by key.\n\n    Raises:\n        IOError: When it fails.\n\n    Example:\n        >>> fetch('t')\n\n    Note:\n        Slow.\n",
-            DocStyle::Auto,
+            DocStyle::Google,
         );
         assert_eq!(docs.body, "Fetch rows.\n\nMore about it.");
         assert_eq!(
@@ -994,7 +987,7 @@ mod tests {
     fn numpy_style() {
         let docs = parse(
             "Sum things.\n\nParameters\n----------\nx : int\n    The first.\ny\n    The second.\n\nReturns\n-------\nint\n    The sum.\n\nSee Also\n--------\nproduct : Multiply.\n",
-            DocStyle::Auto,
+            DocStyle::Numpy,
         );
         assert_eq!(docs.body, "Sum things.");
         assert_eq!(
@@ -1012,7 +1005,7 @@ mod tests {
     fn sphinx_style() {
         let docs = parse(
             "Open it.\n\n:param str path: Where.\n:param mode: How,\n   in detail.\n:type mode: int\n:returns: A handle.\n:rtype: File\n:raises OSError: If missing.\n",
-            DocStyle::Auto,
+            DocStyle::Sphinx,
         );
         assert_eq!(docs.body, "Open it.");
         assert_eq!(
@@ -1030,7 +1023,7 @@ mod tests {
     fn tag_styles() {
         let docs = parse(
             "Parses it.\n\n@param {string} text - The input.\n@param [opts] Options,\n  more.\n@returns {Tree} The tree.\n@throws {SyntaxError} On bad input.\n@deprecated Use `parse2`.\n@since 1.2\n@example\n```ts\nparse('x')\n```\n",
-            DocStyle::Auto,
+            DocStyle::Tags,
         );
         assert_eq!(docs.body, "Parses it.");
         assert_eq!(
@@ -1051,7 +1044,7 @@ mod tests {
 
         let doxygen = parse(
             "\\brief Adds.\n\\param[in] a First.\n\\tparam T The type.\n\\return The sum.\n",
-            DocStyle::Auto,
+            DocStyle::Tags,
         );
         assert_eq!(doxygen.body, "Adds.");
         assert_eq!(doxygen.params, [entry(Some("a"), None, "First.")]);
@@ -1060,9 +1053,14 @@ mod tests {
     }
 
     #[test]
+    fn auto_is_not_a_style() {
+        assert!(serde_json::from_str::<DocStyle>("\"auto\"").is_err());
+        assert_eq!(DocStyle::default(), DocStyle::Plain);
+    }
+
+    #[test]
     fn plain_text_is_all_body() {
-        let docs = parse("Just text.\n\nArgs are fine here.", DocStyle::Auto);
-        assert_eq!(detect("Just text."), DocStyle::Plain);
+        let docs = parse("Just text.\n\nArgs are fine here.", DocStyle::Plain);
         assert_eq!(docs.body, "Just text.\n\nArgs are fine here.");
         assert_eq!(
             parse("Text.\n\nArgs:\n    x: y", DocStyle::Plain).body,
@@ -1074,56 +1072,109 @@ mod tests {
 #[cfg(test)]
 mod locate_tests {
     use super::*;
+    use crate::model::{DocSpan, docs_map_of_lines};
 
     const DOCS: &str = "Sum two numbers.\n\nArgs:\n    x (int): the first\n        and more.\n";
     const LINES: [u32; 5] = [4, 25, 30, 40, 70];
 
+    /// Where each located line starts in the source.
+    fn starts(spans: &[DocSpan]) -> Vec<u32> {
+        spans.iter().map(|s| s.source[0]).collect()
+    }
+
+    fn map() -> Vec<DocSpan> {
+        docs_map_of_lines(DOCS, &LINES)
+    }
+
     #[test]
     fn locate_body_and_param() {
         let docs = parse(DOCS, DocStyle::Google);
-        assert_eq!(locate(DOCS, &LINES, &docs.body), [4]);
+        let body = locate(DOCS, &map(), &docs.body);
+        assert_eq!(starts(&body), [4]);
+        assert_eq!(body[0].text, [0, 16]);
         assert_eq!(docs.params[0].text, "the first\nand more.");
-        assert_eq!(
-            locate(DOCS, &LINES, &docs.params[0].text),
-            [40 + 13, 70 + 8]
-        );
+        let param = locate(DOCS, &map(), &docs.params[0].text);
+        assert_eq!(starts(&param), [40 + 13, 70 + 8]);
+        assert_eq!(param[0].text, [0, 9]);
+        assert_eq!(param[1].text, [10, 19]);
     }
 
     #[test]
     fn rewrapped_piece_is_not_located() {
-        assert_eq!(
-            locate(DOCS, &LINES, "the first and more."),
-            Vec::<u32>::new()
-        );
+        assert!(locate(DOCS, &map(), "the first and more.").is_empty());
     }
 
     #[test]
-    fn mismatched_line_count_is_unknown() {
-        assert_eq!(
-            locate(DOCS, &LINES[..4], "Sum two numbers."),
-            Vec::<u32>::new()
-        );
+    fn uncovered_line_is_unknown() {
+        let short = docs_map_of_lines(DOCS, &LINES[..4]);
+        assert!(locate(DOCS, &short, "and more.").is_empty());
     }
 
     #[test]
     fn ambiguous_piece_is_not_located() {
         let docs = "Args:\n    a: The value, or None.\n    b: None.\n";
-        assert_eq!(locate(docs, &[0, 10, 40], "None."), Vec::<u32>::new());
+        let map = docs_map_of_lines(docs, &[0, 10, 40]);
+        assert!(locate(docs, &map, "None.").is_empty());
     }
 
     #[test]
     fn piece_ends_its_line() {
-        assert_eq!(locate("x: x\n", &[5], "x"), [8]);
+        assert_eq!(
+            starts(&locate("x: x\n", &docs_map_of_lines("x: x\n", &[5]), "x")),
+            [8]
+        );
     }
 
     #[test]
     fn continuation_lines_are_consecutive() {
         let docs = "a: one\nx\nthe\n";
-        assert_eq!(locate(docs, &[0, 10, 20], "one\nthe"), Vec::<u32>::new());
+        let map = docs_map_of_lines(docs, &[0, 10, 20]);
+        assert!(locate(docs, &map, "one\nthe").is_empty());
     }
 
     #[test]
-    fn blank_piece_lines_take_the_next_blank_line() {
-        assert_eq!(locate("a\n\nb\n", &[0, 2, 3], "a\n\nb"), [0, 2, 3]);
+    fn blank_piece_lines_map_nothing() {
+        let docs = "a\n\nb\n";
+        let map = docs_map_of_lines(docs, &[0, 2, 3]);
+        assert_eq!(starts(&locate(docs, &map, "a\n\nb")), [0, 3]);
+    }
+
+    #[test]
+    fn locate_keeps_a_token_pair() {
+        let token = crate::model::placeholder(0);
+        assert_eq!(token.len(), 7);
+        let docs = format!("x: See {token} now.");
+        let map = vec![
+            DocSpan {
+                text: [0, 7],
+                source: [200, 207],
+            },
+            DocSpan {
+                text: [7, 14],
+                source: [207, 218],
+            },
+            DocSpan {
+                text: [14, 19],
+                source: [218, 223],
+            },
+        ];
+        let piece = format!("See {token} now.");
+        assert_eq!(
+            locate(&docs, &map, &piece),
+            [
+                DocSpan {
+                    text: [0, 4],
+                    source: [203, 207]
+                },
+                DocSpan {
+                    text: [4, 11],
+                    source: [207, 218]
+                },
+                DocSpan {
+                    text: [11, 16],
+                    source: [218, 223]
+                },
+            ]
+        );
     }
 }

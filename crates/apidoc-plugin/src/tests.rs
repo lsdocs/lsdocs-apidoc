@@ -203,7 +203,7 @@ fn links(node: &[Node]) -> Vec<String> {
 
 #[tokio::test]
 async fn generates_a_page_per_module() {
-    let out = build(&[], json!({"items": items()})).await;
+    let out = build(&[], json!({"items": items(), "doc_style": "google"})).await;
     let sources: Vec<&str> = out.iter().map(|(d, _)| d.source.as_str()).collect();
     assert_eq!(
         sources,
@@ -761,7 +761,7 @@ fn located(docs: &str, lines: &[Vec<u32>]) -> Value {
                 "kind": "function",
                 "path": ["pkg", format!("f{i}")],
                 "docs": docs,
-                "docs_lines": at,
+                "docs_map": lsdocs_apidoc::docs_map_of_lines(docs, at),
                 "location": {"file": "src/pkg.fk", "line": 1},
             })
         })
@@ -837,7 +837,7 @@ async fn submodule_findings_are_reported_once() {
             "kind": "module",
             "path": ["pkg", "sub"],
             "docs": docs,
-            "docs_lines": [42],
+            "docs_map": lsdocs_apidoc::docs_map_of_lines(docs, &[42]),
             "location": {"file": "src/pkg/sub.fk", "line": 1},
         }],
     }]);
