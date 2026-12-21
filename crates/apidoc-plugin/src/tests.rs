@@ -201,34 +201,40 @@ fn links(node: &[Node]) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
-async fn generates_a_page_per_module() {
-    let out = build(&[], json!({"items": items(), "doc_style": "google"})).await;
-    let sources: Vec<&str> = out.iter().map(|(d, _)| d.source.as_str()).collect();
-    assert_eq!(
-        sources,
-        ["api/fk/index.md", "api/fk/pkg.md", "api/fk/pkg.sub.md"]
-    );
-    for (doc, diagnostics) in &out {
-        assert!(diagnostics.is_empty(), "{}: {diagnostics:?}", doc.source);
-    }
-    let (index, _) = &out[0];
-    assert_eq!(index.metadata["title"], json!("Fake API"));
-    assert_eq!(
-        links(&index.children),
-        ["pkg -> pkg.md", "pkg.sub -> pkg.sub.md"]
-    );
+/// The `api-item` block an auto directive placed for the item `id`.
+fn block<'a>(doc: &'a Document, id: &str) -> &'a Node {
+    doc.descendants()
+        .find(|n| {
+            matches!(n, Node::Custom(c) if c.kind == "api-item"
+                && matches!(c.children.first(), Some(Node::ObjectTarget(t)) if t.id == id))
+        })
+        .unwrap_or_else(|| panic!("no block for {id} in {doc:#?}"))
+}
 
-    let (pkg, _) = &out[1];
-    assert_eq!(pkg.title().as_deref(), Some("pkg"));
+#[tokio::test]
+async fn auto_shows_signatures_and_doc_sections() {
+    let md = "```{fk:auto-module} pkg\n:no-members:\n```\n\n\
+              ```{fk:auto-class} pkg.Greeter\n```\n\n\
+              ```{fk:auto-function} pkg.helper\n```\n\n\
+              ```{fk:auto-data} pkg.sub.LIMIT\n```\n";
+    let out = build(
+        &[("guide.md", md)],
+        json!({"items": items(), "doc_style": "google"}),
+    )
+    .await;
+    let (page, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
     // The module's doc comment, parsed as Markdown.
     assert!(
-        pkg.descendants()
+        block(page, "fk.pkg")
+            .descendants()
             .any(|n| matches!(n, Node::Strong(s) if plain_text(&s.children) == "package"))
     );
-    let greeter = find(pkg, "fk.pkg.Greeter");
-    assert_eq!(codes(greeter)[0], "class Greeter(Base)");
-    let greet = find(pkg, "fk.pkg.Greeter.greet");
+    assert_eq!(
+        codes(block(page, "fk.pkg.Greeter"))[0],
+        "class Greeter(Base)"
+    );
+    let greet = block(page, "fk.pkg.Greeter.greet");
     assert_eq!(codes(greet), ["greet(self, name: str = \"you\") -> str"]);
     let text = plain_text(greet.children());
     assert!(
@@ -241,18 +247,24 @@ async fn generates_a_page_per_module() {
     );
     // The reference in the docstring resolves from the method's scope.
     assert_eq!(links(greet.children()), ["helper() -> #fk.pkg.helper"]);
-    // Private items are left out; submodules are linked.
-    assert!(
-        !pkg.descendants()
-            .any(|n| matches!(n, Node::Section(s) if s.id.as_deref() == Some("fk.pkg._hidden")))
-    );
-    assert!(links(&pkg.children).contains(&"pkg.sub -> pkg.sub.md".to_owned()));
-    let (sub, _) = &out[2];
-    assert_eq!(codes(find(sub, "fk.pkg.sub.LIMIT")), ["LIMIT: int = 3"]);
+    assert_eq!(codes(block(page, "fk.pkg.sub.LIMIT")), ["LIMIT: int = 3"]);
+}
 
-    // With `private`, the hidden function is there too.
-    let out = build(&[], json!({"items": items(), "private": true})).await;
-    find(&out[1].0, "fk.pkg._hidden");
+#[tokio::test]
+async fn private_items_need_private() {
+    let md = "```{fk:auto-function} pkg._hidden\n```\n";
+    let out = build(&[("guide.md", md)], json!({"items": items()})).await;
+    let messages: Vec<&str> = out[0].1.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["fk:auto-function: no item named \"pkg._hidden\""]
+    );
+    let out = build(
+        &[("guide.md", md)],
+        json!({"items": items(), "private": true}),
+    )
+    .await;
+    block(&out[0].0, "fk.pkg._hidden");
 }
 
 #[tokio::test]
@@ -264,8 +276,9 @@ async fn hand_written_descriptions_auto_and_references() {
                Also :fk:func:`local`, :fk:obj:`the greeter <Greeter>` and :fk:func:`missing`.\n";
     let md = "```{fk:current-module} pkg\n```\n\n\
               ```{fk:class} Other(Greeter)\nSee {fk:meth}`greet`.\n```\n";
+    let api = "```{fk:auto-class} pkg.Greeter\n```\n";
     let out = build(
-        &[("guide/a.rst", rst), ("b.md", md)],
+        &[("guide/a.rst", rst), ("b.md", md), ("api.md", api)],
         json!({"items": items()}),
     )
     .await;
@@ -277,10 +290,10 @@ async fn hand_written_descriptions_auto_and_references() {
     assert_eq!(
         links(&a.children),
         [
-            "helper() -> ../api/fk/pkg.md#fk.pkg.helper",
-            "Greeter -> ../api/fk/pkg.md#fk.pkg.Greeter",
+            "helper() -> #fk.pkg.helper",
+            "Greeter -> ../api.md#fk.pkg.Greeter",
             "local() -> #fk.pkg.local",
-            "the greeter -> ../api/fk/pkg.md#fk.pkg.Greeter",
+            "the greeter -> ../api.md#fk.pkg.Greeter",
         ]
     );
     // Not found: shown as code, no warning (as Sphinx without nitpicky).
@@ -299,10 +312,10 @@ async fn hand_written_descriptions_auto_and_references() {
     find(b, "fk.pkg.Other");
     assert_eq!(
         links(&b.children),
-        ["greet() -> api/fk/pkg.md#fk.pkg.Greeter.greet"]
+        ["greet() -> api.md#fk.pkg.Greeter.greet"]
     );
-    // Hand-written items can be referenced from generated pages too: the
-    // index has them.
+    // Hand-written items can be referenced from any page: the index has
+    // them.
     let a_md = "{fk:func}`pkg.local`\n";
     let out = build(
         &[("guide/a.rst", rst), ("c.md", a_md)],
@@ -323,7 +336,7 @@ async fn problems_are_warnings() {
             "a.md",
             "```{fk:auto-function} nothing\n```\n\n```{fk:function} (x)\n```\n",
         )],
-        json!({"items": items(), "generate": true}),
+        json!({"items": items()}),
     )
     .await;
     let (_, diagnostics) = out.iter().find(|(d, _)| d.source == "a.md").unwrap();
@@ -335,9 +348,6 @@ async fn problems_are_warnings() {
             "fk:auto-function: no item named \"nothing\""
         ]
     );
-    // Without generated pages, only hand-written items.
-    let out = build(&[("a.md", "x\n")], json!({"generate": false})).await;
-    assert_eq!(out.len(), 1);
 }
 
 #[test]
@@ -373,14 +383,17 @@ fn signatures_round_trip() {
 #[tokio::test]
 async fn primary_domain_roles_have_no_prefix() {
     let out = build(
-        &[("a.rst", "See :func:`pkg.helper`.\n")],
+        &[
+            ("a.rst", "See :func:`pkg.helper`.\n"),
+            ("guide.md", &placing("pkg.helper")),
+        ],
         json!({"items": items(), "primary": true}),
     )
     .await;
     let (a, _) = out.iter().find(|(d, _)| d.source == "a.rst").unwrap();
     assert_eq!(
         links(&a.children),
-        ["pkg.helper() -> api/fk/pkg.md#fk.pkg.helper"]
+        ["pkg.helper() -> guide.md#fk.pkg.helper"]
     );
 }
 
@@ -389,7 +402,7 @@ fn unknown_settings_are_errors() {
     let dir = std::env::temp_dir().join(format!("lsdocs-apidoc-keys-{}", std::process::id()));
     let settings = dir.join("lsdocs/fk/settings.toml");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(&settings, "output = \"api\"\nouptut = \"x\"\n").unwrap();
+    std::fs::write(&settings, "private = true\nouptut = \"x\"\n").unwrap();
     let params = InitializeParams {
         config: lsdocs_plugin_sdk::protocol::ConfigInfo {
             dir: dir.to_string_lossy().into_owned(),
@@ -398,11 +411,174 @@ fn unknown_settings_are_errors() {
         ..InitializeParams::default()
     };
     let err = plugin(Fake, "0.0.0").setup(&params).unwrap_err();
-    std::fs::write(&settings, "output = \"api\"\n").unwrap();
+    std::fs::write(&settings, "private = true\n").unwrap();
     let ok = plugin(Fake, "0.0.0").setup(&params);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(err.contains("`ouptut`"), "{err}");
     assert!(ok.is_ok(), "{ok:?}");
+}
+
+/// The `link-targets` of `run`: name, page and anchor.
+fn link_targets(run: &TestRun) -> Vec<(String, String, String)> {
+    run.entries("link-targets")
+        .into_iter()
+        .map(|e| {
+            let v = e.value;
+            let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            (
+                s(&v["name"]),
+                s(&v["target"]["document"]),
+                s(&v["target"]["anchor"]),
+            )
+        })
+        .collect()
+}
+
+/// A page placing `name` as a function.
+fn placing(name: &str) -> String {
+    format!("```{{fk:auto-function}} {name}\n```\n")
+}
+
+#[tokio::test]
+async fn writes_no_documents() {
+    let out = build_run(
+        &[("guide.md", &placing("pkg.helper"))],
+        json!({"items": items()}),
+    )
+    .await;
+    let sources: Vec<&str> = out
+        .documents
+        .iter()
+        .map(|(d, _)| d.source.as_str())
+        .collect();
+    assert_eq!(sources, ["guide.md"]);
+}
+
+#[test]
+fn removed_settings_are_errors() {
+    let dir = std::env::temp_dir().join(format!("lsdocs-apidoc-removed-{}", std::process::id()));
+    let setup = |name: &str, text: &str| {
+        let settings = dir.join(format!("lsdocs/{name}/settings.toml"));
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, text).unwrap();
+        let params = InitializeParams {
+            config: lsdocs_plugin_sdk::protocol::ConfigInfo {
+                dir: dir.to_string_lossy().into_owned(),
+                name: name.into(),
+            },
+            ..InitializeParams::default()
+        };
+        if name == "tf" {
+            family(TestFamily, "0.0.0").setup(&params).map(|_| ())
+        } else {
+            plugin(Fake, "0.0.0").setup(&params).map(|_| ())
+        }
+    };
+    let results: Vec<_> = [
+        ("fk", "generate = true\n", "`generate`"),
+        ("fk", "output = \"api\"\n", "`output`"),
+        ("fk", "title = \"API\"\n", "`title`"),
+        ("tf", "[c]\noutput = \"api\"\n", "`c`"),
+    ]
+    .into_iter()
+    .map(|(name, text, named)| (setup(name, text), named))
+    .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    for (result, named) in results {
+        let err = result.unwrap_err();
+        assert!(err.contains(named), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn placed_item_is_a_link_target() {
+    let out = build_run(
+        &[("guide.md", &placing("pkg.helper"))],
+        json!({"items": items()}),
+    )
+    .await;
+    assert_eq!(
+        link_targets(&out),
+        [(
+            "pkg.helper".to_owned(),
+            "guide.md".to_owned(),
+            "fk.pkg.helper".to_owned()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn unplaced_item_is_no_link_target() {
+    let md = format!(
+        "{}\nSee {{fk:func}}`pkg.Greeter.greet`.\n",
+        placing("pkg.helper")
+    );
+    let out = build(&[("guide.md", &md)], json!({"items": items()})).await;
+    let p = pending(&out[0].0);
+    assert_eq!(p.target, "pkg.Greeter.greet");
+}
+
+#[tokio::test]
+async fn item_placed_twice_warns() {
+    let page = placing("pkg.helper");
+    let out = build_run(
+        &[("a.md", &page), ("b.md", &page)],
+        json!({"items": items()}),
+    )
+    .await;
+    let warnings: Vec<(Option<&str>, &str)> = out
+        .project_diagnostics
+        .iter()
+        .map(|d| (d.source.as_deref(), d.message.as_str()))
+        .collect();
+    assert_eq!(
+        warnings,
+        [(
+            Some("b.md"),
+            "`fk:auto-function`: `pkg.helper` is already placed on `a.md`"
+        )]
+    );
+    assert_eq!(link_targets(&out)[0].1, "a.md");
+}
+
+#[tokio::test]
+async fn item_placed_twice_on_one_page_warns() {
+    let page = format!("{}\n{}", placing("pkg.helper"), placing("pkg.helper"));
+    let out = build_run(&[("a.md", &page)], json!({"items": items()})).await;
+    let warnings: Vec<(Option<&str>, &str)> = out
+        .project_diagnostics
+        .iter()
+        .map(|d| (d.source.as_deref(), d.message.as_str()))
+        .collect();
+    assert_eq!(
+        warnings,
+        [(
+            Some("a.md"),
+            "`fk:auto-function`: `pkg.helper` is already placed on `a.md`"
+        )]
+    );
+    assert_eq!(link_targets(&out).len(), 1);
+}
+
+#[tokio::test]
+async fn members_are_placed_with_their_parent() {
+    let md = "```{fk:auto-class} pkg.Greeter\n```\n";
+    let out = build_run(&[("guide.md", md)], json!({"items": items()})).await;
+    let names: Vec<(String, String)> = link_targets(&out)
+        .into_iter()
+        .map(|(name, page, _)| (name, page))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("pkg.Greeter".to_owned(), "guide.md".to_owned()),
+            ("pkg.Greeter.greet".to_owned(), "guide.md".to_owned()),
+        ]
+    );
+    // Without members, only the class.
+    let md = "```{fk:auto-class} pkg.Greeter\n:no-members:\n```\n";
+    let out = build_run(&[("guide.md", md)], json!({"items": items()})).await;
+    assert_eq!(link_targets(&out).len(), 1);
 }
 
 /// The one `PendingReference` in `doc`.
@@ -453,14 +629,15 @@ async fn titled_missing_reference_is_explicit() {
 
 #[tokio::test]
 async fn items_get_object_targets() {
-    let out = build(&[], json!({"items": items()})).await;
-    let (pkg, _) = &out[1];
-    // In the item's section, sharing its id.
-    let Node::Section(section) = find(pkg, "fk.pkg.helper") else {
-        panic!("{pkg:#?}")
-    };
-    let Node::ObjectTarget(t) = &section.children[1] else {
-        panic!("{section:#?}")
+    let out = build(
+        &[("guide.md", &placing("pkg.helper"))],
+        json!({"items": items()}),
+    )
+    .await;
+    let (guide, _) = &out[0];
+    // First in the item's block.
+    let Node::ObjectTarget(t) = find(guide, "fk.pkg.helper") else {
+        panic!("{guide:#?}")
     };
     assert_eq!(t.id, "fk.pkg.helper");
     assert_eq!(
@@ -486,21 +663,6 @@ fn declares_hooks() {
     let plugin = plugin(Fake, "0.0.0");
     let setup = lsdocs_plugin_sdk::testing::setup(&plugin, InitializeParams::default());
     let capabilities = plugin.capabilities_for(&setup);
-    let describing: Vec<Value> = [
-        "function",
-        "class",
-        "method",
-        "attribute",
-        "property",
-        "data",
-        "exception",
-        "type",
-        "module",
-        "current-module",
-    ]
-    .iter()
-    .map(|d| json!({"directive": format!("fk:{d}")}))
-    .collect();
     let all_directives = [
         "function",
         "auto-function",
@@ -529,8 +691,23 @@ fn declares_hooks() {
     }});
     let index = json!({"collection": {
         "name": "apidoc-fk-index",
-        "shape": {"record": {"index": "any", "items": "any"}}
+        "shape": {"record": {"index": "any", "extracted": "any", "items": "any"}}
     }});
+    let placed = json!({"collection": {
+        "name": "apidoc-fk-placed",
+        "shape": {"record": {
+            "domain": "string",
+            "name": "string",
+            "construct": "string",
+            "scope": {"list": "string"},
+            "members": "boolean",
+            "span": "any"
+        }}
+    }});
+    let reading: Vec<Value> = all_directives
+        .iter()
+        .map(|d| json!({"directive": d}))
+        .collect();
     let link_targets = json!({"collection": {
         "name": "link-targets",
         "shape": {"record": {
@@ -571,15 +748,15 @@ fn declares_hooks() {
                 "scope": "document",
                 "stage": "generate",
                 "priority": 300,
-                "reads": describing,
-                "writes": [described]
+                "reads": reading,
+                "writes": [described, placed]
             },
             {
                 "id": "generate",
                 "scope": "project",
                 "stage": "generate",
-                "reads": [described],
-                "writes": [index, link_targets, link_roles, {"documents": {}}]
+                "reads": [described, placed],
+                "writes": [index, link_targets, link_roles]
             },
             {
                 "id": "apply",
@@ -596,8 +773,7 @@ fn declares_hooks() {
     assert_eq!(
         defines["nodes"],
         json!([
-            {"name": "custom:api-item", "override": true},
-            {"name": "custom:api-kind", "override": true}
+            {"name": "custom:api-item", "override": true}
         ])
     );
     // The directives and roles are the syntax the legacy declaration gave
@@ -665,7 +841,7 @@ async fn pages_collect_is_not_sent_still_resolve() {
         links(&b.children),
         [
             "pkg.local() -> a.rst#fk.pkg.local",
-            "pkg.helper() -> api/fk/pkg.md#fk.pkg.helper"
+            "pkg.helper() -> c.md#fk.pkg.helper"
         ]
     );
     let (c, diagnostics) = out.iter().find(|(d, _)| d.source == "c.md").unwrap();
@@ -675,26 +851,7 @@ async fn pages_collect_is_not_sent_still_resolve() {
     assert_eq!(all, ["helper(x: int)"]);
 }
 
-/// Generated pages go through `apply`: a directive of the domain in a doc
-/// comment is expanded there.
-#[tokio::test]
-async fn generated_pages_are_applied() {
-    let items = json!([{
-        "kind": "module",
-        "path": ["pkg"],
-        "docs": "The package.\n\n```{fk:function} extra(x)\nMore.\n```\n"
-    }]);
-    let out = build(&[], json!({"items": items})).await;
-    let (pkg, diagnostics) = out
-        .iter()
-        .find(|(d, _)| d.source == "api/fk/pkg.md")
-        .unwrap();
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    assert!(matches!(find(pkg, "fk.extra"), Node::ObjectTarget(_)));
-    assert_eq!(codes(&pkg.children[0]), ["extra(x)"]);
-}
-
-/// `generate` adds every item, generated or described by hand, to
+/// `generate` adds every item a page describes or places to
 /// `link-targets`, for the site's resolver.
 #[tokio::test]
 async fn items_are_link_targets() {
@@ -718,7 +875,12 @@ async fn items_are_link_targets() {
         None,
         &syntax,
     );
-    let run = lsdocs_plugin_sdk::testing::run(&plugin, &ctx, vec![doc])
+    let (guide, _) = lsdocs_parser_markdown::myst::parse_with_syntax(
+        "guide.md",
+        "```{fk:auto-module} pkg\n```\n\n```{fk:auto-module} pkg.sub\n```\n",
+        &syntax,
+    );
+    let run = lsdocs_plugin_sdk::testing::run(&plugin, &ctx, vec![doc, guide])
         .await
         .unwrap();
     let targets: Vec<Value> = run
@@ -741,12 +903,12 @@ async fn items_are_link_targets() {
         [
             expect("module", "other", "a.rst"),
             expect("function", "other.local", "a.rst"),
-            expect("module", "pkg", "api/fk/pkg.md"),
-            expect("class", "pkg.Greeter", "api/fk/pkg.md"),
-            expect("method", "pkg.Greeter.greet", "api/fk/pkg.md"),
-            expect("function", "pkg.helper", "api/fk/pkg.md"),
-            expect("module", "pkg.sub", "api/fk/pkg.sub.md"),
-            expect("data", "pkg.sub.LIMIT", "api/fk/pkg.sub.md"),
+            expect("module", "pkg", "guide.md"),
+            expect("class", "pkg.Greeter", "guide.md"),
+            expect("method", "pkg.Greeter.greet", "guide.md"),
+            expect("function", "pkg.helper", "guide.md"),
+            expect("module", "pkg.sub", "guide.md"),
+            expect("data", "pkg.sub.LIMIT", "guide.md"),
         ]
     );
 }
@@ -790,7 +952,7 @@ fn lint(out: &TestRun) -> Vec<(String, String, u32)> {
 async fn doc_pieces_are_located_fragments() {
     let docs = "Use see:fk:func:`helper` here.";
     let out = build_run(
-        &[],
+        &[("guide.md", &placing("pkg.f0"))],
         json!({"items": located(docs, &[vec![42]]), "doc_format": "rst"}),
     )
     .await;
@@ -799,7 +961,12 @@ async fn doc_pieces_are_located_fragments() {
     assert_eq!(found[0].0, "role-glued-to-text");
     assert!(found[0].1.ends_with("src/pkg.fk"), "{found:?}");
     assert_eq!(found[0].2, 42 + 7);
-    let fixes: usize = out.project_diagnostics.iter().map(|d| d.fixes.len()).sum();
+    let fixes: usize = out
+        .documents
+        .iter()
+        .flat_map(|(_, d)| d)
+        .map(|d| d.fixes.len())
+        .sum();
     assert_eq!(fixes, 0);
 }
 
@@ -807,7 +974,7 @@ async fn doc_pieces_are_located_fragments() {
 async fn unlocated_docs_are_not_linted() {
     let docs = "Use see:fk:func:`helper` here.";
     let out = build_run(
-        &[],
+        &[("guide.md", &placing("pkg.f0"))],
         json!({"items": located(docs, &[vec![]]), "doc_format": "rst"}),
     )
     .await;
@@ -817,8 +984,9 @@ async fn unlocated_docs_are_not_linted() {
 #[tokio::test]
 async fn same_text_two_places() {
     let docs = "Use see:fk:func:`helper` here.";
+    let page = format!("{}\n{}", placing("pkg.f0"), placing("pkg.f1"));
     let out = build_run(
-        &[],
+        &[("guide.md", &page)],
         json!({"items": located(docs, &[vec![42], vec![90]]), "doc_format": "rst"}),
     )
     .await;
@@ -841,7 +1009,13 @@ async fn submodule_findings_are_reported_once() {
             "location": {"file": "src/pkg/sub.fk", "line": 1},
         }],
     }]);
-    let out = build_run(&[], json!({"items": items, "doc_format": "rst"})).await;
+    // A module's block leaves its submodules out: they have their own.
+    let md = "```{fk:auto-module} pkg\n```\n\n```{fk:auto-module} pkg.sub\n```\n";
+    let out = build_run(
+        &[("guide.md", md)],
+        json!({"items": items, "doc_format": "rst"}),
+    )
+    .await;
     assert_eq!(lint(&out).len(), 1, "{:?}", lint(&out));
 }
 
@@ -1011,7 +1185,7 @@ fn targets(doc: &Document) -> Vec<(String, String)> {
         })
         .collect()
 }
-
+/// The page `rst` built with [`Tl`], without extracted items.
 /// The pages `rst` and `md` built with [`Tl`], without generated items.
 async fn tl_page(rst: &str) -> (Document, Vec<Diagnostic>) {
     build_with(Tl, &[("a.rst", rst)], json!({"items": []}))
@@ -1150,7 +1324,8 @@ async fn link_target_kind_is_object_type() {
         "path": ["C"],
         "members": [{"kind": "method", "path": ["C", "m"], "construct": "class-method"}]
     }]);
-    let out = build_with(Tl, &[], json!({"items": items})).await;
+    let md = "```{tl:auto-class} C\n```\n";
+    let out = build_with(Tl, &[("api.md", md)], json!({"items": items})).await;
     let kinds: Vec<(String, String)> = out
         .entries("link-targets")
         .into_iter()
@@ -1404,7 +1579,10 @@ fn family_declares_every_language() {
 #[tokio::test]
 async fn role_falls_back_within_family() {
     let out = build_family(
-        &[("a.md", "{tl:func}`lib.add`\n")],
+        &[
+            ("a.md", "{tl:func}`lib.add`\n"),
+            ("api.md", "```{c:auto-function} lib.add\n```\n"),
+        ],
         json!({"items": family_items()}),
     )
     .await;
@@ -1413,24 +1591,15 @@ async fn role_falls_back_within_family() {
         .iter()
         .find(|(d, _)| d.source == "a.md")
         .unwrap();
-    assert_eq!(links(&a.children), ["lib.add() -> api/c/lib.md#c.lib.add"]);
+    assert_eq!(links(&a.children), ["lib.add() -> api.md#c.lib.add"]);
 }
 
 #[tokio::test]
-async fn generated_page_falls_back_within_family() {
-    let out = build_family(&[], json!({"items": family_items()})).await;
-    let (app, _) = out
-        .documents
-        .iter()
-        .find(|(d, _)| d.source == "api/tl/app.md")
-        .unwrap();
-    let found = links(&app.children);
-    assert!(
-        found
-            .iter()
-            .any(|l| l.starts_with("lib.add() -> ") && l.ends_with("c/lib.md#c.lib.add")),
-        "{found:?}"
-    );
+async fn placed_docs_fall_back_within_family() {
+    let md = "```{tl:auto-module} app\n```\n\n```{c:auto-function} lib.add\n```\n";
+    let out = build_family(&[("api.md", md)], json!({"items": family_items()})).await;
+    let (api, _) = &out.documents[0];
+    assert_eq!(links(&api.children), ["lib.add() -> #c.lib.add"]);
 }
 
 #[test]
@@ -1452,7 +1621,10 @@ async fn primary_names_a_domain() {
         .collect();
     assert_eq!(bare, ["func"]);
     let out = build_family(
-        &[("a.md", "{func}`lib.add`\n")],
+        &[
+            ("a.md", "{func}`lib.add`\n"),
+            ("api.md", "```{c:auto-function} lib.add\n```\n"),
+        ],
         json!({"items": family_items(), "primary": "c"}),
     )
     .await;
@@ -1461,83 +1633,12 @@ async fn primary_names_a_domain() {
         .iter()
         .find(|(d, _)| d.source == "a.md")
         .unwrap();
-    assert_eq!(links(&a.children), ["lib.add() -> api/c/lib.md#c.lib.add"]);
+    assert_eq!(links(&a.children), ["lib.add() -> api.md#c.lib.add"]);
     let err = crate::family::primary(&TestFamily, &json!({"primary": true})).unwrap_err();
     assert!(err.contains("`tl`") && err.contains("`c`"), "{err}");
     assert_eq!(
         crate::family::primary(&Single::new(Tl), &json!({"primary": true})).unwrap(),
         Some("tl".to_owned())
-    );
-}
-
-/// `title` names the index page, in a family of one and per domain.
-#[tokio::test]
-async fn title_names_the_index_page() {
-    let title = |out: &TestRun, source: &str| -> (String, String) {
-        let (doc, _) = out
-            .documents
-            .iter()
-            .find(|(d, _)| d.source == source)
-            .unwrap();
-        let heading = doc
-            .descendants()
-            .find_map(|n| match n {
-                Node::Heading(h) => Some(plain_text(&h.children)),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let meta = doc.metadata["title"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        (heading, meta)
-    };
-    let out = build_family(
-        &[],
-        json!({"items": family_items(), "c": {"title": "C reference"}}),
-    )
-    .await;
-    assert_eq!(
-        title(&out, "api/c/index.md"),
-        ("C reference".to_owned(), "C reference".to_owned())
-    );
-    assert_eq!(title(&out, "api/tl/index.md").0, "Test API");
-}
-
-#[tokio::test]
-async fn output_per_domain() {
-    let sources = |out: &TestRun| -> Vec<String> {
-        let mut s: Vec<String> = out
-            .documents
-            .iter()
-            .map(|(d, _)| d.source.clone())
-            .collect();
-        s.sort();
-        s
-    };
-    let out = build_family(&[], json!({"items": family_items()})).await;
-    assert_eq!(
-        sources(&out),
-        [
-            "api/c/index.md",
-            "api/c/lib.md",
-            "api/tl/app.md",
-            "api/tl/index.md"
-        ]
-    );
-    let out = build_family(
-        &[],
-        json!({"items": family_items(), "c": {"output": "api/cee"}}),
-    )
-    .await;
-    assert_eq!(
-        sources(&out),
-        [
-            "api/cee/index.md",
-            "api/cee/lib.md",
-            "api/tl/app.md",
-            "api/tl/index.md"
-        ]
     );
 }
 
@@ -1560,7 +1661,10 @@ fn linked_items() -> Value {
 #[tokio::test]
 async fn auto_docs_resolve_every_domains_roles() {
     let out = build_family(
-        &[("a.md", "```{c:auto-function} lib.add\n```\n")],
+        &[
+            ("a.md", "```{c:auto-function} lib.add\n```\n"),
+            ("api.md", "```{tl:auto-module} app\n```\n"),
+        ],
         json!({"items": linked_items()}),
     )
     .await;
@@ -1571,9 +1675,7 @@ async fn auto_docs_resolve_every_domains_roles() {
         .unwrap();
     let found = links(&a.children);
     assert!(
-        found
-            .iter()
-            .any(|l| l.ends_with("api/tl/app.md#tl.app.run")),
+        found.iter().any(|l| l.ends_with("api.md#tl.app.run")),
         "{found:?}"
     );
 }
@@ -1584,14 +1686,20 @@ async fn auto_docs_resolve_every_domains_roles() {
 #[tokio::test]
 async fn scopes_are_their_domains() {
     let out = build_family(
-        &[(
-            "a.md",
-            "```{tl:module} app
+        &[
+            (
+                "a.md",
+                "```{tl:module} app
 
 {c:func}`run`
 ```
 ",
-        )],
+            ),
+            (
+                "api.md",
+                "```{c:auto-function} app.run\n```\n\n```{c:auto-function} lib.run\n```\n",
+            ),
+        ],
         json!({"items": json!([
             {"kind": "module", "path": ["app"], "domain": "c", "members": [
                 {"kind": "function", "path": ["app", "run"]}
@@ -1621,14 +1729,20 @@ async fn scopes_are_their_domains() {
 #[tokio::test]
 async fn item_scopes_are_their_domains() {
     let out = build_family(
-        &[(
-            "a.md",
-            "```{c:function} add()
+        &[
+            (
+                "a.md",
+                "```{c:function} add()
 
 {tl:func}`run`
 ```
 ",
-        )],
+            ),
+            (
+                "api.md",
+                "```{tl:auto-module} add\n```\n\n```{tl:auto-module} other\n```\n",
+            ),
+        ],
         json!({"items": json!([
             {"kind": "module", "path": ["add"], "domain": "tl", "members": [
                 {"kind": "function", "path": ["add", "run"]}
@@ -1656,7 +1770,10 @@ async fn item_scopes_are_their_domains() {
 #[tokio::test]
 async fn extra_domains_index_an_item() {
     let out = build_family(
-        &[("a.md", "{c:func}`run`\n")],
+        &[
+            ("a.md", "{c:func}`run`\n"),
+            ("api.md", "```{tl:auto-module} app\n```\n"),
+        ],
         json!({"items": linked_items()}),
     )
     .await;
@@ -1665,7 +1782,7 @@ async fn extra_domains_index_an_item() {
         .iter()
         .find(|(d, _)| d.source == "a.md")
         .unwrap();
-    assert_eq!(links(&a.children), ["run() -> api/tl/app.md#tl.app.run"]);
+    assert_eq!(links(&a.children), ["run() -> api.md#tl.app.run"]);
     let targets: Vec<(String, String)> = out
         .entries("link-targets")
         .into_iter()
@@ -1740,15 +1857,13 @@ fn family_settings_are_checked_at_setup() {
     };
     let primary_true = setup("primary = true\n");
     let primary_unknown = setup("primary = \"cxx\"\n");
-    let bad_key = setup("[c]\nouput = \"x\"\n");
-    let same_output = setup("[c]\noutput = \"api\"\n[tl]\noutput = \"api\"\n");
-    let fine = setup("primary = \"c\"\n[c]\noutput = \"api/cee\"\n");
+    let bad_key = setup("ouput = \"x\"\n");
+    let fine = setup("primary = \"c\"\n");
     let _ = std::fs::remove_dir_all(&dir);
     let err = primary_true.unwrap_err();
     assert!(err.contains("`tl`") && err.contains("`c`"), "{err}");
     assert!(primary_unknown.unwrap_err().contains("`cxx`"));
     assert!(bad_key.unwrap_err().contains("`ouput`"));
-    assert!(same_output.unwrap_err().contains("`api`"));
     assert!(fine.is_ok(), "{fine:?}");
 }
 
@@ -1789,8 +1904,8 @@ impl Language for Ts {
 }
 
 /// A role taking callables and classes shows `()` after a function and
-/// nothing after a class: the target's kind decides, on written and
-/// generated pages alike.
+/// nothing after a class: the target's kind decides, in pages and placed
+/// doc comments alike.
 #[tokio::test]
 async fn parentheses_follow_the_targets_kind() {
     let md = "{ts:func}`m.f` and {ts:func}`m.C`\n";
@@ -1803,7 +1918,13 @@ async fn parentheses_follow_the_targets_kind() {
             {"kind": "class", "path": ["m", "C"]}
         ]
     }]);
-    let out = build_with(Ts, &[("a.md", md)], json!({"items": items})).await;
+    let api = "```{ts:auto-module} m\n```\n";
+    let out = build_with(
+        Ts,
+        &[("a.md", md), ("api.md", api)],
+        json!({"items": items}),
+    )
+    .await;
     let page = |source: &str| {
         let (doc, _) = out
             .documents
@@ -1814,14 +1935,10 @@ async fn parentheses_follow_the_targets_kind() {
     };
     assert_eq!(
         page("a.md"),
-        ["m.f() -> api/ts/m.md#ts.m.f", "m.C -> api/ts/m.md#ts.m.C"]
+        ["m.f() -> api.md#ts.m.f", "m.C -> api.md#ts.m.C"]
     );
-    let generated = page("api/ts/m.md");
-    assert!(
-        generated.contains(&"m.f() -> #ts.m.f".to_owned())
-            && generated.contains(&"m.C -> #ts.m.C".to_owned()),
-        "{generated:?}"
-    );
+    // In a placed doc comment too.
+    assert_eq!(page("api.md"), ["m.f() -> #ts.m.f", "m.C -> #ts.m.C"]);
 }
 
 /// In a family of several, a domain without items gets no pages; its
@@ -1837,7 +1954,19 @@ async fn any_kind_roles_show_no_parentheses() {
         "docs": md,
         "members": [{"kind": "function", "path": ["m", "f"]}]
     }]);
-    let out = build_with(Ts, &[("a.md", md)], json!({"items": items})).await;
+    let api = "```{ts:auto-module} m\n```\n";
+    let out = build_with(
+        Ts,
+        &[("a.md", md), ("api.md", api)],
+        json!({"items": items}),
+    )
+    .await;
+    let shown: Vec<String> = out
+        .documents
+        .iter()
+        .flat_map(|(d, _)| links(&d.children))
+        .collect();
+    assert_eq!(shown.len(), 2, "{shown:?}");
     for (doc, _) in &out.documents {
         let shown = links(&doc.children);
         assert!(
@@ -1859,43 +1988,21 @@ async fn macros_show_no_parentheses() {
         "path": ["m"],
         "members": [{"kind": "macro", "path": ["m", "MAX"]}]
     }]);
-    let out = build_with(Ts, &[("a.md", md)], json!({"items": items})).await;
+    let api = "```{ts:auto-module} m\n```\n";
+    let out = build_with(
+        Ts,
+        &[("a.md", md), ("api.md", api)],
+        json!({"items": items}),
+    )
+    .await;
     let (doc, _) = out
         .documents
         .iter()
         .find(|(d, _)| d.source == "a.md")
         .unwrap();
-    assert_eq!(links(&doc.children), ["m.MAX -> api/ts/m.md#ts.m.MAX"]);
+    assert_eq!(links(&doc.children), ["m.MAX -> api.md#ts.m.MAX"]);
     let text = plain_text(&doc.children);
     assert!(!text.contains("()"), "{text}");
-}
-
-#[tokio::test]
-async fn empty_domains_get_no_pages() {
-    let out = build_family(
-        &[],
-        json!({"items": json!([{"kind": "module", "path": ["app"], "domain": "tl"}])}),
-    )
-    .await;
-    let mut sources: Vec<String> = out
-        .documents
-        .iter()
-        .map(|(d, _)| d.source.clone())
-        .collect();
-    sources.sort();
-    assert_eq!(sources, ["api/tl/app.md", "api/tl/index.md"]);
-}
-
-/// A family of one keeps its index page, even with no items.
-#[tokio::test]
-async fn single_language_keeps_an_empty_index() {
-    let out = build_with(Tl, &[], json!({"items": []})).await;
-    let sources: Vec<String> = out
-        .documents
-        .iter()
-        .map(|(d, _)| d.source.clone())
-        .collect();
-    assert_eq!(sources, ["api/tl/index.md"]);
 }
 
 /// A name part holding a separator (a header, `point.h`) is linked by
@@ -1908,7 +2015,13 @@ async fn dotted_name_parts_link() {
         "path": ["m"],
         "members": [{"kind": "class", "path": ["m", "point.h"]}]
     }]);
-    let out = build_with(Ts, &[("a.md", md)], json!({"items": items})).await;
+    let api = "```{ts:auto-module} m\n```\n";
+    let out = build_with(
+        Ts,
+        &[("a.md", md), ("api.md", api)],
+        json!({"items": items}),
+    )
+    .await;
     let (doc, _) = out
         .documents
         .iter()
@@ -1917,8 +2030,8 @@ async fn dotted_name_parts_link() {
     assert_eq!(
         links(&doc.children),
         [
-            "m.point.h -> api/ts/m.md#ts.m.point.h",
-            "point.h -> api/ts/m.md#ts.m.point.h"
+            "m.point.h -> api.md#ts.m.point.h",
+            "point.h -> api.md#ts.m.point.h"
         ]
     );
 }

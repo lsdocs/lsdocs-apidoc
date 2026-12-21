@@ -148,15 +148,12 @@ pub fn family_syntax<F: Family>(family: &F, primary: Option<&str>) -> Syntax {
     out
 }
 
-/// The settings keys of the family: the framework's, the package's own,
-/// and in a family of several, a table per domain (`output`, `title`)
-/// with `primary` naming a domain; `output` and `title` are then only per
-/// domain, as each domain has its own pages.
+/// The settings keys of the family: the framework's and the package's
+/// own. In a family of several, `primary` names a domain.
 pub(crate) fn settings_keys<F: Family>(family: &F) -> Vec<(String, Kind)> {
     let several = family.languages().len() > 1;
     let mut keys: Vec<(String, Kind)> = crate::FRAMEWORK_SETTINGS
         .iter()
-        .filter(|(k, _)| !several || !matches!(*k, "output" | "title"))
         .map(|(k, kind)| match (*k, several) {
             // A domain name; checked by `check_settings`, which lists them.
             ("primary", true) => ((*k).to_owned(), Kind::Any),
@@ -169,65 +166,12 @@ pub(crate) fn settings_keys<F: Family>(family: &F) -> Vec<(String, Kind)> {
             .iter()
             .map(|(k, kind)| ((*k).to_owned(), *kind)),
     );
-    if several {
-        keys.extend(
-            domains(family)
-                .into_iter()
-                .map(|d| (d.to_owned(), Kind::Table)),
-        );
-    }
     keys
-}
-
-/// The options for `domain`: those of the family, with `output` and
-/// `title` from the domain's table.
-pub(crate) fn for_domain(
-    options: &crate::Options,
-    settings: &Value,
-    domain: &str,
-) -> Result<crate::Options, String> {
-    let mut out = options.clone();
-    let Some(table) = settings.get(domain) else {
-        return Ok(out);
-    };
-    let Value::Object(table) = table else {
-        return Err(format!("`{domain}` must be a table"));
-    };
-    for (key, value) in table {
-        let value = value
-            .as_str()
-            .ok_or_else(|| format!("`{domain}.{key}` must be a string"))?
-            .to_owned();
-        match key.as_str() {
-            "output" => out.output = Some(value),
-            "title" => out.title = Some(value),
-            _ => {
-                return Err(format!(
-                    "`{domain}` takes `output` and `title`, not `{key}`"
-                ));
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Checks the settings a family reads beyond their kinds, when they are
 /// loaded: `primary` names one of its domains (or is a flag in a family of
-/// one), each domain table holds only `output` and `title`, and no two
-/// domains put their pages in one place.
+/// one).
 pub(crate) fn check_settings<F: Family>(family: &F, settings: &Value) -> Result<(), String> {
-    primary(family, settings)?;
-    let options = crate::Options::read(settings).map_err(|e| e.to_string())?;
-    let mut outputs: Vec<(String, &str)> = Vec::new();
-    for language in family.languages() {
-        let domain = language.domain();
-        let output = crate::output(language, &for_domain(&options, settings, domain)?);
-        if let Some((_, other)) = outputs.iter().find(|(o, _)| *o == output) {
-            return Err(format!(
-                "`{other}` and `{domain}` both put their pages in `{output}`: give each its own `output`"
-            ));
-        }
-        outputs.push((output, domain));
-    }
-    Ok(())
+    primary(family, settings).map(|_| ())
 }

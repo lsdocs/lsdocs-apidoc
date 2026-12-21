@@ -1,4 +1,4 @@
-//! Items to document nodes: generated pages, and items placed in
+//! Items to document nodes, for the items auto directives place in
 //! hand-written pages.
 
 use std::collections::BTreeMap;
@@ -6,11 +6,10 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use lsdocs_apidoc::docstring::{self, Docs, Entry};
-use lsdocs_apidoc::{Index, Item, anchor};
+use lsdocs_apidoc::{Index, Item};
 use lsdocs_plugin_sdk::doctree::{
-    Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Document,
-    Emphasis, Heading, InlineCode, Link, LinkTarget, List, ListItem, Node, Paragraph, Role,
-    Section, Span, Strong, text,
+    Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Emphasis,
+    InlineCode, Link, LinkTarget, Node, Paragraph, Role, Span, Strong, text,
 };
 use lsdocs_plugin_sdk::protocol::{
     Diagnostic, Fragment, FragmentContext, HostParseParams, Origin, OriginSpan, Severity,
@@ -19,44 +18,6 @@ use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
 
 use crate::{Language, Options, domain, warning};
-
-/// Where each item is documented.
-#[derive(Debug, Default)]
-pub(crate) struct Pages {
-    /// Every documented item and the page it is on.
-    pub placed: Vec<(String, Item)>,
-}
-
-/// The page of the module at `path`.
-pub(crate) fn module_page(output: &str, path: &[String]) -> String {
-    format!("{output}/{}.md", path.join("."))
-}
-
-/// The page listing the modules.
-pub(crate) fn index_page(output: &str) -> String {
-    format!("{output}/index.md")
-}
-
-/// Places every item: a module on its own page, anything else on its
-/// module's page (or the index page, outside any module).
-pub(crate) fn pages(items: &[Item], output: &str) -> Pages {
-    fn place(item: &Item, page: &str, output: &str, out: &mut Pages) {
-        let page = if item.kind.is_module() {
-            module_page(output, &item.path)
-        } else {
-            page.to_owned()
-        };
-        out.placed.push((page.clone(), item.clone()));
-        for member in &item.members {
-            place(member, &page, output, out);
-        }
-    }
-    let mut out = Pages::default();
-    for item in items {
-        place(item, &index_page(output), output, &mut out);
-    }
-    out
-}
 
 /// Renders items, parsing doc comments through the host.
 pub(crate) struct Renderer<'a, L: Language> {
@@ -67,8 +28,6 @@ pub(crate) struct Renderer<'a, L: Language> {
     bare: bool,
     format: String,
     style: docstring::DocStyle,
-    /// The index page's title (`title`), else `<Language> API`.
-    title: Option<String>,
     ctx: &'a Context,
     pub diagnostics: Mutex<Vec<Diagnostic>>,
 }
@@ -111,7 +70,6 @@ impl<'a, L: Language> Renderer<'a, L> {
                 .clone()
                 .unwrap_or_else(|| language.doc_format().to_owned()),
             style: options.doc_style.unwrap_or_else(|| language.doc_style()),
-            title: options.title.clone(),
             vocabulary: language.vocabulary(),
             bare: true,
             language,
@@ -176,12 +134,7 @@ impl<'a, L: Language> Renderer<'a, L> {
     async fn parse_docs(&self, items: &[&Item], members: bool, page: &str) -> Parsed {
         let mut pieces_of = Vec::new();
         for item in items {
-            let all = if members {
-                page_items(item)
-            } else {
-                vec![*item]
-            };
-            for item in all {
+            for item in placed_items(item, members) {
                 if let Some(docs) = self.docs(item) {
                     for text in pieces(&docs) {
                         let origin = self.origin(item, &text);
@@ -233,73 +186,6 @@ impl<'a, L: Language> Renderer<'a, L> {
         parsed
     }
 
-    /// The generated pages: one per module, and the index page.
-    pub async fn documents(&self, items: &[Item], output: &str, index: &Index) -> Vec<Document> {
-        let mut documents = Vec::new();
-        let modules: Vec<&Item> = items
-            .iter()
-            .flat_map(Item::walk)
-            .filter(|i| i.kind.is_module())
-            .collect();
-        let loose: Vec<&Item> = items.iter().filter(|i| !i.kind.is_module()).collect();
-        let sep = self.language.separator();
-        for module in &modules {
-            let page = module_page(output, &module.path);
-            let parsed = self.parse_docs(&[module], true, &page).await;
-            let mut doc = Document::new(&page);
-            doc.metadata
-                .insert("title".into(), json!(module.qualified(sep)));
-            let mut node = self.item(module, 1, &page, &parsed, true, output, index);
-            if let Node::Section(s) = &mut node
-                && let Some(Node::Heading(h)) = s.children.first_mut()
-            {
-                h.children = vec![text(module.qualified(sep))];
-            }
-            doc.children = vec![node];
-            documents.push(doc);
-        }
-        // The index page: the modules, then items outside any module.
-        let page = index_page(output);
-        let parsed = self.parse_docs(&loose, true, &page).await;
-        let title = self
-            .title
-            .clone()
-            .unwrap_or_else(|| format!("{} API", self.language.name()));
-        let mut children = vec![Node::Heading(Heading {
-            span: None,
-            level: 1,
-            id: None,
-            children: vec![text(&title)],
-        })];
-        if !modules.is_empty() {
-            let entries = modules
-                .iter()
-                .map(|m| {
-                    let target = module_page(output, &m.path);
-                    list_item(vec![link(
-                        &page,
-                        &target,
-                        None,
-                        vec![code(&m.qualified(sep))],
-                    )])
-                })
-                .collect();
-            children.push(list(entries));
-        }
-        for item in loose {
-            children.push(self.item(item, 2, &page, &parsed, true, output, index));
-        }
-        let mut doc = Document::new(&page);
-        doc.metadata.insert("title".into(), json!(title));
-        doc.children = vec![Node::Section(Section {
-            span: None,
-            id: None,
-            children,
-        })];
-        documents.insert(0, doc);
-        documents
-    }
-
     /// `item` for a hand-written page (`<domain>:auto`): a block with its
     /// signature and documentation, members included if `members`.
     pub async fn auto(&self, item: &Item, members: bool, page: &str, index: &Index) -> Vec<Node> {
@@ -332,104 +218,11 @@ impl<'a, L: Language> Renderer<'a, L> {
         ];
         children.extend(self.documentation(item, page, parsed, index));
         if members {
-            for member in &item.members {
-                if member.kind.is_module() {
-                    continue;
-                }
+            for member in shown_members(item) {
                 children.push(self.block(member, page, parsed, true, index));
             }
         }
         api_item(self.language.domain(), item, children)
-    }
-
-    /// A section for `item` at heading `level`, with its members' sections
-    /// (modules among them as links to their pages).
-    #[allow(clippy::too_many_arguments)]
-    fn item(
-        &self,
-        item: &Item,
-        level: u8,
-        page: &str,
-        parsed: &Parsed,
-        members: bool,
-        output: &str,
-        index: &Index,
-    ) -> Node {
-        let mut heading = vec![
-            Node::Custom(Custom {
-                span: None,
-                kind: "api-kind".into(),
-                attrs: [
-                    ("inline".to_owned(), json!(true)),
-                    ("html_tag".to_owned(), json!("em")),
-                ]
-                .into(),
-                children: vec![text(item.kind.label())],
-            }),
-            text(" "),
-            code(item.name()),
-        ];
-        if item.kind.is_module() {
-            heading = vec![text(item.qualified(self.language.separator()))];
-        }
-        let mut children = vec![Node::Heading(Heading {
-            span: None,
-            level: level.min(6),
-            id: None,
-            children: heading,
-        })];
-        // The section's id, as an object (for inventories).
-        children.push(crate::object_target(
-            self.language,
-            &self.vocabulary.object_type(
-                self.language.domain(),
-                &item.kind,
-                item.construct.as_deref(),
-            ),
-            &item.path,
-            None,
-        ));
-        if !item.kind.is_module() {
-            children.push(self.signature(item));
-        }
-        children.extend(self.documentation(item, page, parsed, index));
-        if members {
-            let submodules: Vec<&Item> =
-                item.members.iter().filter(|m| m.kind.is_module()).collect();
-            if !submodules.is_empty() {
-                children.push(field_title("Submodules"));
-                children.push(list(
-                    submodules
-                        .iter()
-                        .map(|m| {
-                            let target = module_page(output, &m.path);
-                            list_item(vec![link(
-                                page,
-                                &target,
-                                None,
-                                vec![code(&m.qualified(self.language.separator()))],
-                            )])
-                        })
-                        .collect(),
-                ));
-            }
-            for member in item.members.iter().filter(|m| !m.kind.is_module()) {
-                children.push(self.item(
-                    member,
-                    level.saturating_add(1),
-                    page,
-                    parsed,
-                    true,
-                    output,
-                    index,
-                ));
-            }
-        }
-        Node::Section(Section {
-            span: None,
-            id: Some(anchor(self.language.domain(), &item.path)),
-            children,
-        })
     }
 
     fn signature(&self, item: &Item) -> Node {
@@ -577,10 +370,20 @@ pub(crate) fn origin_path(root: Option<&str>, file: &str) -> String {
     }
 }
 
-fn page_items(item: &Item) -> Vec<&Item> {
+/// The members an auto directive shows with `item`: all but modules,
+/// which have their own.
+fn shown_members(item: &Item) -> impl Iterator<Item = &Item> {
+    item.members.iter().filter(|m| !m.kind.is_module())
+}
+
+/// The items an auto directive of `item` shows, and so places: the item,
+/// and if `members`, its shown members and theirs.
+pub(crate) fn placed_items(item: &Item, members: bool) -> Vec<&Item> {
     let mut out = vec![item];
-    for member in item.members.iter().filter(|m| !m.kind.is_module()) {
-        out.extend(page_items(member));
+    if members {
+        for member in shown_members(item) {
+            out.extend(placed_items(member, true));
+        }
     }
     out
 }
@@ -697,26 +500,6 @@ pub(crate) fn code(value: &str) -> Node {
 
 fn text_node(value: &str) -> Node {
     text(value)
-}
-
-fn list(items: Vec<Node>) -> Node {
-    Node::List(List {
-        span: None,
-        ordered: false,
-        start: None,
-        children: items,
-    })
-}
-
-fn list_item(inlines: Vec<Node>) -> Node {
-    Node::ListItem(ListItem {
-        span: None,
-        checked: None,
-        children: vec![Node::Paragraph(Paragraph {
-            span: None,
-            children: inlines,
-        })],
-    })
 }
 
 /// A link from the page `from` to `anchor` on the page `to`.

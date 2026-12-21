@@ -11,13 +11,13 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::render::{Renderer, api_item, code, link};
-use crate::{Construct, Language, ScopeKind, State, Vocabulary, warning};
+use crate::{Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, warning};
 
 /// What a directive node of the domain is.
 enum Directive {
     /// Describes a construct by hand.
     Describe(Construct),
-    /// Places a construct's generated documentation.
+    /// Places a construct's extracted documentation.
     Auto(Construct),
     /// Sets the current scope.
     SetScope,
@@ -65,9 +65,27 @@ fn object_scope(c: &DirectiveNode, scope: &[String]) -> Vec<String> {
     }
 }
 
+/// What a page's walk finds: the items it describes and those it places.
+#[derive(Default)]
+struct Found {
+    described: Vec<Described>,
+    placed: Vec<Placement>,
+}
+
 /// The items `document` describes by hand (object directives without
 /// `:noindex:`), with their kinds.
 pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<Described> {
+    walk_page(language, document).described
+}
+
+/// The items `document`'s auto directives place, in page order, each with
+/// the scope it is written in.
+pub(crate) fn placed(language: &impl Language, document: &Document) -> Vec<Placement> {
+    walk_page(language, document).placed
+}
+
+/// Walks `document`'s directives of `language`'s domain, tracking scope.
+fn walk_page(language: &impl Language, document: &Document) -> Found {
     /// `enclosing` is the item whose content `nodes` are (empty on the
     /// page itself): a scope construct in it is named inside it.
     fn walk(
@@ -76,7 +94,7 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
         nodes: &[Node],
         scope: &mut Vec<String>,
         enclosing: &[String],
-        out: &mut Vec<Described>,
+        out: &mut Found,
     ) {
         for node in nodes {
             let Node::Directive(c) = node else {
@@ -90,7 +108,8 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                 Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
                     let named = nested_name(enclosing, argument(c));
                     if !flag(c, "noindex") {
-                        out.push((named.clone(), construct.kind, Some(construct.name)));
+                        out.described
+                            .push((named.clone(), construct.kind, Some(construct.name)));
                     }
                     if c.children.is_empty() {
                         *scope = named;
@@ -107,7 +126,7 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                 }
                 Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Page => {
                     if !flag(c, "noindex") {
-                        out.push((
+                        out.described.push((
                             vec![argument(c).to_owned()],
                             construct.kind,
                             Some(construct.name),
@@ -120,7 +139,7 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                     match language.describe(&construct, argument(c), &outer) {
                         Some(item) => {
                             if !flag(c, "noindex") {
-                                out.push((
+                                out.described.push((
                                     item.path.clone(),
                                     item.kind.clone(),
                                     item.construct.clone(),
@@ -139,13 +158,22 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                         None => walk(language, vocabulary, &c.children, scope, enclosing, out),
                     }
                 }
-                Some(Directive::Auto(_)) => {}
+                Some(Directive::Auto(construct)) => {
+                    out.placed.push(Placement {
+                        domain: language.domain().to_owned(),
+                        name: argument(c).to_owned(),
+                        construct: construct.name,
+                        scope: scope.clone(),
+                        members: !flag(c, "no-members"),
+                        span: Opaque(c.span),
+                    });
+                }
                 None => walk(language, vocabulary, &c.children, scope, enclosing, out),
             }
         }
     }
     let vocabulary = language.vocabulary();
-    let mut out = Vec::new();
+    let mut out = Found::default();
     walk(
         language,
         &vocabulary,
@@ -188,46 +216,20 @@ pub(crate) async fn expand_page<L: Language>(
         &[],
         diagnostics,
     );
-    // Each `auto`, rendered from the generated items.
+    // Each `auto`, rendered from the extracted items.
     let mut autos = Vec::new();
     collect_autos(language.domain(), &document.children, &mut autos);
     let mut rendered = Vec::new();
     for (name, members, span, scope, construct) in autos {
-        let path = split_name(&name);
-        let found = state.item(language.domain(), &path).or_else(|| {
-            match state
-                .index
-                .0
-                .resolve(language.domain(), &name, &scope, &|_| true)
-            {
-                Resolved::Found(entry) => state.item(language.domain(), &entry.path),
-                _ => None,
-            }
-        });
-        let wanted = vocabulary.construct(&construct);
-        // The first construct of a kind is its generic one: it takes any
-        // item of that kind (`auto-method` a class method); a finer one
-        // takes only its own construct, or an item no finer than its kind.
-        let generic = |wanted: &Construct| {
-            vocabulary
-                .constructs
-                .iter()
-                .find(|c| c.kind == wanted.kind)
-                .is_some_and(|c| c.name == wanted.name)
-        };
-        let fits = |item: &Item| match (&item.construct, wanted) {
-            (_, None) => true,
-            (Some(made), Some(wanted)) => {
-                *made == wanted.name || (item.kind == wanted.kind && generic(wanted))
-            }
-            (None, Some(wanted)) => item.kind == wanted.kind,
-        };
-        match found {
-            Some(item) if !fits(item) => {
-                let is = item
-                    .construct
-                    .clone()
-                    .unwrap_or_else(|| item.kind.label().to_owned());
+        match find_auto(
+            state,
+            &vocabulary,
+            language.domain(),
+            &name,
+            &scope,
+            &construct,
+        ) {
+            Err(AutoMiss::WrongConstruct(is)) => {
                 diagnostics.push(warning(
                     span,
                     format!(
@@ -239,10 +241,10 @@ pub(crate) async fn expand_page<L: Language>(
                 ));
                 rendered.push(Vec::new());
             }
-            Some(item) => {
+            Ok(item) => {
                 rendered.push(renderer.auto(item, members, &page, &state.index.0).await);
             }
-            None => {
+            Err(AutoMiss::NoItem) => {
                 diagnostics.push(warning(
                     span,
                     format!(
@@ -258,6 +260,64 @@ pub(crate) async fn expand_page<L: Language>(
     let mut rendered = rendered.into_iter();
     let children = std::mem::take(&mut document.children);
     document.children = replace_autos(language.domain(), children, &mut rendered);
+}
+
+/// Why an auto directive places nothing.
+pub(crate) enum AutoMiss {
+    /// No extracted item has the name.
+    NoItem,
+    /// The item is another construct: this one (or its kind's label).
+    WrongConstruct(String),
+}
+
+/// The extracted item of `domain` an auto directive of `construct` names
+/// `name` in `scope`: at that path, else resolved in the scope. It must
+/// fit the construct: the first construct of a kind is its generic one
+/// and takes any item of that kind (`auto-method` a class method); a
+/// finer one takes only its own construct, or an item no finer than its
+/// kind.
+pub(crate) fn find_auto<'s>(
+    state: &'s State,
+    vocabulary: &Vocabulary,
+    domain: &str,
+    name: &str,
+    scope: &[String],
+    construct: &str,
+) -> Result<&'s Item, AutoMiss> {
+    let path = split_name(name);
+    let item = state
+        .item(domain, &path)
+        .or_else(
+            || match state.extracted.0.resolve(domain, name, scope, &|_| true) {
+                Resolved::Found(entry) => state.item(domain, &entry.path),
+                _ => None,
+            },
+        )
+        .ok_or(AutoMiss::NoItem)?;
+    let wanted = vocabulary.construct(construct);
+    let generic = |wanted: &Construct| {
+        vocabulary
+            .constructs
+            .iter()
+            .find(|c| c.kind == wanted.kind)
+            .is_some_and(|c| c.name == wanted.name)
+    };
+    let fits = match (&item.construct, wanted) {
+        (_, None) => true,
+        (Some(made), Some(wanted)) => {
+            *made == wanted.name || (item.kind == wanted.kind && generic(wanted))
+        }
+        (None, Some(wanted)) => item.kind == wanted.kind,
+    };
+    if fits {
+        Ok(item)
+    } else {
+        Err(AutoMiss::WrongConstruct(
+            item.construct
+                .clone()
+                .unwrap_or_else(|| item.kind.label().to_owned()),
+        ))
+    }
 }
 
 /// Resolves `language`'s references in `document`, each in the scope it
