@@ -17,6 +17,7 @@ use lsdocs_plugin_sdk::protocol::{
 use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
 
+use crate::syntax::{FileSyntax, file_key};
 use crate::{Language, Options, domain, warning};
 
 /// Renders items, parsing doc comments through the host.
@@ -26,23 +27,28 @@ pub(crate) struct Renderer<'a, L: Language> {
     vocabulary: crate::Vocabulary,
     /// Whether unprefixed roles are this domain's (`primary`).
     bare: bool,
-    format: String,
-    style: docstring::DocStyle,
+    /// The doc comment syntax of each item's file, keyed by
+    /// [`crate::syntax::file_key`].
+    files: &'a BTreeMap<String, FileSyntax>,
+    /// The syntax of a doc comment whose file is unknown or not in `files`:
+    /// the plugin-wide settings, else the language's defaults.
+    fallback: FileSyntax,
     ctx: &'a Context,
     pub diagnostics: Mutex<Vec<Diagnostic>>,
 }
 
-/// Parsed doc comment pieces, by text and where it comes from (the same
-/// text in two places is parsed for each, so findings point at both).
-/// Parsed pieces by their text and origin (file and spans, each as
-/// `[text start, text end, source start, source end]`).
+/// Parsed doc comment pieces, by their format, text and where they come
+/// from (the same text in two places is parsed for each, so findings point
+/// at both).
 type Parsed = BTreeMap<PieceKey, Vec<Node>>;
 
-/// A piece's text and where it comes from.
-type PieceKey = (String, Option<(String, Vec<[u32; 4]>)>);
+/// A piece's format, text and origin (file and spans, each as
+/// `[text start, text end, source start, source end]`).
+type PieceKey = (String, String, Option<(String, Vec<[u32; 4]>)>);
 
-fn key(text: &str, origin: Option<&Origin>) -> PieceKey {
+fn key(format: &str, text: &str, origin: Option<&Origin>) -> PieceKey {
     (
+        format.to_owned(),
         text.to_owned(),
         origin.map(|o| {
             let spans = o
@@ -63,13 +69,23 @@ impl<'a, L: Language> Renderer<'a, L> {
         self
     }
 
-    pub fn new(language: &'a L, options: &Options, ctx: &'a Context) -> Self {
+    /// A renderer for `language`'s items, their doc comments in the syntax
+    /// `files` gives their files.
+    pub fn new(
+        language: &'a L,
+        options: &Options,
+        files: &'a BTreeMap<String, FileSyntax>,
+        ctx: &'a Context,
+    ) -> Self {
         Self {
-            format: options
-                .doc_format
-                .clone()
-                .unwrap_or_else(|| language.doc_format().to_owned()),
-            style: options.doc_style.unwrap_or_else(|| language.doc_style()),
+            files,
+            fallback: FileSyntax {
+                format: options
+                    .doc_format
+                    .clone()
+                    .unwrap_or_else(|| language.doc_format().to_owned()),
+                style: options.doc_style.unwrap_or_else(|| language.doc_style()),
+            },
             vocabulary: language.vocabulary(),
             bare: true,
             language,
@@ -99,11 +115,22 @@ impl<'a, L: Language> Renderer<'a, L> {
         )
     }
 
+    /// The doc comment syntax of `item`'s file.
+    fn syntax_of(&self, item: &Item) -> &FileSyntax {
+        item.location
+            .as_ref()
+            .and_then(|l| {
+                self.files
+                    .get(&file_key(self.ctx.project().root.as_deref(), &l.file))
+            })
+            .unwrap_or(&self.fallback)
+    }
+
     fn docs(&self, item: &Item) -> Option<Docs> {
         item.docs
             .as_deref()
             .filter(|d| !d.trim().is_empty())
-            .map(|d| docstring::parse(d, self.style))
+            .map(|d| docstring::parse(d, self.syntax_of(item).style))
     }
 
     /// Where `piece`, a part of `item`'s doc comment, comes from: its file
@@ -138,20 +165,21 @@ impl<'a, L: Language> Renderer<'a, L> {
                 if let Some(docs) = self.docs(item) {
                     for text in pieces(&docs) {
                         let origin = self.origin(item, &text);
-                        pieces_of.push((text, origin));
+                        let format = self.syntax_of(item).format.clone();
+                        pieces_of.push((format, text, origin));
                     }
                 }
             }
         }
         let mut parsed = Parsed::new();
-        for (text, origin) in pieces_of {
-            let key = key(&text, origin.as_ref());
+        for (format, text, origin) in pieces_of {
+            let key = key(&format, &text, origin.as_ref());
             if text.trim().is_empty() || parsed.contains_key(&key) {
                 continue;
             }
             let has_origin = origin.is_some();
             let params = HostParseParams {
-                extension: self.format.clone(),
+                extension: format,
                 source: page.to_owned(),
                 text: text.clone(),
                 fragment: Some(Fragment {
@@ -241,7 +269,11 @@ impl<'a, L: Language> Renderer<'a, L> {
             return Vec::new();
         };
         let get = |text: &str| {
-            let key = key(text, self.origin(item, text).as_ref());
+            let key = key(
+                &self.syntax_of(item).format,
+                text,
+                self.origin(item, text).as_ref(),
+            );
             parsed.get(&key).cloned().unwrap_or_default()
         };
         let mut out = Vec::new();

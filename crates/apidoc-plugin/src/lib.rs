@@ -57,6 +57,13 @@
 //! | `doc_style` | the language's | Docstring sections: `plain`, `google`, `numpy`, `sphinx`, `tags`, `headings`. |
 //! | `primary` | `false` | Also take the domain's roles without their prefix (`:func:` for `:py:func:`), as Sphinx's `primary_domain` does. In a plugin of several languages, the domain whose roles they are (`"cpp"`). |
 //!
+//! `doc_format` and `doc_style` may also be set per path, on a table entry
+//! of the package's entries setting ([`Language::entries_option`], such as
+//! `paths = [{ path = "src/legacy", doc_style = "numpy" }]`): a doc comment
+//! takes each from the longest entry path holding its file, else the
+//! plugin-wide setting, else the language's default. Styles are explicit:
+//! there is no detection.
+//!
 //! Its hooks, referenced as `apidoc-<name>/<id>` (`<name>` is the domain
 //! for one language):
 //!
@@ -96,6 +103,7 @@ mod extraction;
 mod family;
 mod render;
 mod stash_cache;
+mod syntax;
 #[cfg(test)]
 mod tests;
 mod vocabulary;
@@ -152,6 +160,13 @@ pub trait Language: Send + Sync + 'static {
     /// unless the language says otherwise.
     fn doc_style(&self) -> DocStyle {
         DocStyle::Plain
+    }
+
+    /// The setting listing what to extract (`paths`, `crates`): its table
+    /// entries may set `doc_format` and `doc_style` for the files under
+    /// their `path`, over the plugin-wide settings.
+    fn entries_option(&self) -> &str {
+        "paths"
     }
 
     /// The settings the package reads itself (`paths`, ...), besides the
@@ -264,6 +279,9 @@ pub(crate) struct State {
     pub extracted: Opaque<Index>,
     /// The extracted items (top-level, each with its members), for `auto`.
     pub items: Opaque<Vec<Item>>,
+    /// The doc comment syntax of each file an extracted item is in, keyed
+    /// by [`syntax::file_key`].
+    pub syntax: Opaque<BTreeMap<String, syntax::FileSyntax>>,
 }
 
 impl State {
@@ -854,12 +872,28 @@ impl<F: Family> RunProject for Generate<F> {
                 item.retain(&|i| i.visibility == Visibility::Public);
             }
         }
-        // Every extracted item, where auto directives look names up.
+        // Every extracted item, where auto directives look names up, and
+        // the doc comment syntax of the files they are in.
+        let root = ctx.project().root.clone();
         for top in &items {
             let Some(domain) = top.domain.as_deref() else {
                 continue;
             };
+            let Some(language) = language_of(family, domain) else {
+                continue;
+            };
+            let entries = syntax::read_entries(ctx.settings(), language.entries_option())
+                .map_err(PluginError::new)?;
             for item in top.walk() {
+                if let Some(location) = &item.location {
+                    let key = syntax::file_key(root.as_deref(), &location.file);
+                    let found = entries.resolve(
+                        Some(&key),
+                        (options.doc_format.as_deref(), options.doc_style),
+                        (language.doc_format(), language.doc_style()),
+                    );
+                    state.syntax.0.insert(key, found);
+                }
                 state.extracted.0.add(Entry {
                     domain: domain.to_owned(),
                     path: item.path.clone(),
@@ -968,7 +1002,8 @@ impl<F: Family> RewriteDocument for Apply<F> {
         // each in its own scopes.
         for language in family.languages() {
             let bare = primary.as_deref() == Some(language.domain());
-            let renderer = render::Renderer::new(language, &options, ctx).bare(bare);
+            let renderer =
+                render::Renderer::new(language, &options, &state.syntax.0, ctx).bare(bare);
             domain::expand_page(language, state, &renderer, document, &mut diagnostics).await;
         }
         for language in family.languages() {

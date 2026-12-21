@@ -183,7 +183,12 @@ pub(crate) fn settings_keys<F: Family>(family: &F) -> Vec<(String, Kind)> {
 
 /// Checks the settings a family reads beyond their kinds, when they are
 /// loaded: `primary` names one of its domains (or is a flag in a family of
-/// one).
+/// one), and every `doc_style` (plugin-wide or on an entry) is a style.
 pub(crate) fn check_settings<F: Family>(family: &F, settings: &Value) -> Result<(), String> {
-    primary(family, settings).map(|_| ())
+    primary(family, settings)?;
+    crate::Options::read(settings).map_err(|e| e.to_string())?;
+    for language in family.languages() {
+        crate::syntax::read_entries(settings, language.entries_option())?;
+    }
+    Ok(())
 }

@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod doc_syntax;
 mod extraction;
 
 use std::path::Path;
@@ -693,7 +694,7 @@ fn declares_hooks() {
     }});
     let index = json!({"collection": {
         "name": "apidoc-fk-index",
-        "shape": {"record": {"index": "any", "extracted": "any", "items": "any"}}
+        "shape": {"record": {"index": "any", "extracted": "any", "items": "any", "syntax": "any"}}
     }});
     let placed = json!({"collection": {
         "name": "apidoc-fk-placed",
