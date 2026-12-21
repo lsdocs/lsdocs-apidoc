@@ -92,16 +92,20 @@
 //! later in that stage, so it runs early (at 300).
 
 mod domain;
+mod extraction;
 mod family;
 mod render;
+mod stash_cache;
 #[cfg(test)]
 mod tests;
 mod vocabulary;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+use extraction::Extractor;
+pub use extraction::Run;
 pub use family::{Family, Single, family_problems, family_syntax};
 pub use lsdocs_apidoc;
 use lsdocs_apidoc::index::Entry;
@@ -160,8 +164,19 @@ pub trait Language: Send + Sync + 'static {
     /// Extracts the API: the top-level items (usually modules), the files
     /// read, and problems found. `options` are the plugin's settings, as
     /// its settings file has them; `root` is the project directory, which
-    /// relative paths start from.
-    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String>;
+    /// relative paths start from. It runs on a blocking thread, once per
+    /// session unless a file read changes, when the first hook needs it;
+    /// it reports progress through `run` and returns `Err` once
+    /// [`Run::cancelled`] is set (checked between files).
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String>;
+
+    /// What the extraction depends on besides the plugin's version, its
+    /// settings and the files read, such as a toolchain's version: the
+    /// extraction cached in the stash is used only while it is the same.
+    /// Empty by default.
+    fn cache_key(&self) -> String {
+        String::new()
+    }
 
     /// An item's signature, as shown above its documentation.
     fn signature(&self, item: &Item) -> String {
@@ -386,6 +401,7 @@ const NODES: &[&str] = &["api-item"];
 /// The `collect` hook.
 struct Collect<F> {
     family: Arc<F>,
+    extractor: Arc<Extractor<F>>,
     described: Collection<DescribedItem>,
     placed: Collection<Placement>,
 }
@@ -393,6 +409,7 @@ struct Collect<F> {
 /// The `generate` hook.
 struct Generate<F> {
     family: Arc<F>,
+    extractor: Arc<Extractor<F>>,
     described: Collection<DescribedItem>,
     placed: Collection<Placement>,
     index: Collection<State>,
@@ -443,9 +460,14 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
             }
         }
     }
+    let extractor = Arc::new(Extractor::new(Arc::clone(&family), version));
     let for_defines = Arc::clone(&family);
     let for_settings = Arc::clone(&family);
     Plugin::new(name, version)
+        .on_shutdown({
+            let extractor = Arc::clone(&extractor);
+            move |_| extractor.cancel()
+        })
         .settings({
             let keys = family::settings_keys(&*family);
             move |c| {
@@ -476,6 +498,7 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
                 .writes(&placed),
             Collect {
                 family: Arc::clone(&family),
+                extractor: Arc::clone(&extractor),
                 described,
                 placed,
             },
@@ -489,6 +512,7 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
                 .writes(&LINK_ROLES),
             Generate {
                 family: Arc::clone(&family),
+                extractor: Arc::clone(&extractor),
                 placed,
                 described,
                 index,
@@ -740,6 +764,8 @@ impl<F: Family> InspectDocument for Collect<F> {
         ctx: &Context,
     ) -> PluginResult<()> {
         read_options(&*self.family, ctx.settings())?;
+        // Every build needs the extraction: start it now, on the first page.
+        self.extractor.start(ctx);
         for language in self.family.languages() {
             for placement in domain::placed(language, doc) {
                 out.add(&self.placed, placement)?;
@@ -786,23 +812,19 @@ impl<F: Family> RunProject for Generate<F> {
                 page: entry.source.clone().unwrap_or_default(),
             });
         }
-        let root = ctx
-            .project()
-            .root
-            .clone()
-            .map(PathBuf::from)
-            .unwrap_or_default();
         let names: Vec<&str> = languages.iter().map(|l| l.name()).collect();
-        let extracted = family
-            .extract(ctx.settings(), &root)
+        let extracted = self
+            .extractor
+            .refresh(ctx)
+            .await
             .map_err(|e| PluginError::new(format!("{}: {e}", names.join("/"))))?;
-        for diagnostic in extracted.diagnostics {
-            out.diagnostic(diagnostic);
+        for diagnostic in &extracted.diagnostics {
+            out.diagnostic(diagnostic.clone());
         }
-        for file in extracted.files {
-            out.depends_on(file);
+        for (file, _) in &extracted.files {
+            out.depends_on(file.clone());
         }
-        let mut items = extracted.items;
+        let mut items = extracted.items.clone();
         let first = languages.first().map(|l| l.domain().to_owned());
         let domains = family::domains(family);
         for item in &mut items {

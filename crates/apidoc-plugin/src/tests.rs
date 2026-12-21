@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod extraction;
+
 use std::path::Path;
 
 use lsdocs_apidoc::{Item, ItemKind};
@@ -9,7 +11,7 @@ use lsdocs_plugin_sdk::testing::{TestRun, context_with_parsers, run};
 use serde_json::{Value, json};
 
 use super::{
-    Alias, Construct, Extracted, Family, Language, RoleDecl, ScopeKind, Single, Vocabulary,
+    Alias, Construct, Extracted, Family, Language, RoleDecl, Run, ScopeKind, Single, Vocabulary,
     default_describe, default_signature, family, family_problems, family_syntax, object_type,
     plugin, syntax,
 };
@@ -56,7 +58,7 @@ impl Language for Fake {
             ..Vocabulary::default()
         }
     }
-    fn extract(&self, options: &Value, _root: &Path) -> Result<Extracted, String> {
+    fn extract(&self, options: &Value, _root: &Path, _run: &Run) -> Result<Extracted, String> {
         let items: Vec<Item> =
             serde_json::from_value(options["items"].clone()).map_err(|e| e.to_string())?;
         Ok(Extracted {
@@ -1095,8 +1097,8 @@ impl Language for Tl {
     fn code_language(&self) -> &str {
         "text"
     }
-    fn extract(&self, options: &Value, _root: &Path) -> Result<Extracted, String> {
-        Fake.extract(options, _root)
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Fake.extract(options, root, run)
     }
     fn vocabulary(&self) -> Vocabulary {
         Vocabulary {
@@ -1488,8 +1490,8 @@ impl Language for Tf {
     fn code_language(&self) -> &str {
         "text"
     }
-    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
-        Fake.extract(options, root)
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Fake.extract(options, root, run)
     }
     fn vocabulary(&self) -> Vocabulary {
         match self {
@@ -1527,8 +1529,8 @@ impl Family for TestFamily {
             _ => Vec::new(),
         }
     }
-    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
-        Fake.extract(options, root)
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Fake.extract(options, root, run)
     }
 }
 
@@ -1882,8 +1884,8 @@ impl Language for Ts {
     fn code_language(&self) -> &str {
         "text"
     }
-    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
-        Fake.extract(options, root)
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Fake.extract(options, root, run)
     }
     fn vocabulary(&self) -> Vocabulary {
         Vocabulary {

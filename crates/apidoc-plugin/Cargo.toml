@@ -13,8 +13,10 @@ workspace = true
 [dependencies]
 lsdocs-apidoc.workspace = true
 lsdocs-plugin-sdk.workspace = true
+rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
 lsdocs-parser-markdown.workspace = true

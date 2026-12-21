@@ -9,7 +9,7 @@ use lsdocs_plugin_sdk::config::Kind;
 use lsdocs_plugin_sdk::protocol::Syntax;
 use serde_json::Value;
 
-use crate::{Extracted, Language, syntax};
+use crate::{Extracted, Language, Run, syntax};
 
 /// Several languages documented by one plugin, `apidoc-<name>`. One
 /// language is a family of one ([`Single`]), which [`crate::plugin`]
@@ -33,9 +33,21 @@ pub trait Family: Send + Sync + 'static {
 
     /// Extracts the API of every language at once: top-level items name
     /// their domain ([`lsdocs_apidoc::Item::domain`]). `options` are the
-    /// plugin's settings whole, the domain tables (`[c]`, `[cpp]`)
-    /// included: read only the keys the package declares.
-    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String>;
+    /// plugin's settings whole: read only the keys the package declares.
+    /// As [`Language::extract`]: on a blocking thread, reporting through
+    /// `run`.
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String>;
+
+    /// What the extraction depends on besides the plugin's version, its
+    /// settings and the files read: by default, every language's
+    /// [`Language::cache_key`].
+    fn cache_key(&self) -> String {
+        self.languages()
+            .iter()
+            .map(Language::cache_key)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     /// The other domains `item` is also indexed and linked under, each with
     /// its name there: a C++ function with C linkage is also `c`'s, by its
@@ -71,8 +83,8 @@ impl<L: Language> Family for Single<L> {
         self.0[0].settings()
     }
 
-    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String> {
-        self.0[0].extract(options, root)
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        self.0[0].extract(options, root, run)
     }
 }
 
