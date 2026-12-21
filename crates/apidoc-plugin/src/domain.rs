@@ -321,7 +321,14 @@ impl<L: Language> Expansion<'_, L> {
                             &self.state.index.0,
                             &self.parsed,
                         );
-                        self.showing.push(item.path.clone());
+                        // The item and the members it shows: one placed
+                        // inside its own doc comment is not shown again.
+                        let shown: Vec<Vec<String>> = crate::render::placed_items(item, members)
+                            .iter()
+                            .map(|i| i.path.clone())
+                            .collect();
+                        let depth = self.showing.len();
+                        self.showing.extend(shown);
                         let from = self.diagnostics.len();
                         let expanded = self.nodes(block, item.path.clone()).await;
                         // Spans of directives in a doc comment are its
@@ -329,7 +336,7 @@ impl<L: Language> Expansion<'_, L> {
                         for d in &mut self.diagnostics[from..] {
                             d.span = None;
                         }
-                        self.showing.pop();
+                        self.showing.truncate(depth);
                         rendered.push(expanded);
                     }
                 }
@@ -458,7 +465,8 @@ fn expand(
         let Node::Directive(c) = &mut node else {
             // A placed item's block: its doc comment is in its scope.
             let item_scope = match &node {
-                Node::Custom(c) if c.kind == "api-item" && of_domain(c, language.domain()) => c
+                // Of any domain: `generate` scopes them the same way.
+                Node::Custom(c) if c.kind == "api-item" => c
                     .attrs
                     .get("scope")
                     .and_then(|s| serde_json::from_value::<Vec<String>>(s.clone()).ok()),

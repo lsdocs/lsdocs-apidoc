@@ -126,7 +126,11 @@ fn holds(entry: &str, file: &str) -> bool {
 /// `path` with `/` separators, without `.` segments, empty segments or a
 /// trailing `/`, and with each `..` folded into the segment before it.
 pub(crate) fn normalise(path: &str) -> String {
-    let path = path.replace('\\', "/");
+    let mut path = path.replace('\\', "/");
+    // A Windows drive letter in either case is the same drive.
+    if path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic() {
+        path[..1].make_ascii_lowercase();
+    }
     let absolute = path.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {

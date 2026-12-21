@@ -98,11 +98,28 @@ impl<'a, L: Language> Renderer<'a, L> {
         self.push(warning(None, message));
     }
 
+    /// A diagnostic already pushed (a doc comment shown again) is not
+    /// pushed twice.
     fn push(&self, diagnostic: Diagnostic) {
-        self.diagnostics
+        let mut diagnostics = self
+            .diagnostics
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(diagnostic);
+            .unwrap_or_else(PoisonError::into_inner);
+        if !diagnostics.contains(&diagnostic) {
+            diagnostics.push(diagnostic);
+        }
+    }
+
+    /// The keys of `item`'s doc comment pieces, in document order.
+    pub fn piece_keys(&self, item: &Item) -> Vec<PieceKey> {
+        let Some(docs) = self.docs(item) else {
+            return Vec::new();
+        };
+        let format = self.syntax_of(item).format.clone();
+        pieces(&docs)
+            .into_iter()
+            .map(|text| key(&format, &text, self.origin(item, &text).as_ref()))
+            .collect()
     }
 
     /// Takes the problems found so far.
@@ -410,8 +427,6 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 }
 
-/// `item` and the members shown with it: not submodules, which have
-/// pages of their own (their doc comments parsed there, once).
 /// The path of an item's file for an origin: `file` if absolute, or else
 /// joined to the project `root` with `/`, as both are written (a `\\` from
 /// `Path::join` on Windows would mix separators).

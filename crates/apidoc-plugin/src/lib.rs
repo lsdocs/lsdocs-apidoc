@@ -942,7 +942,17 @@ impl<F: Family> RunProject for Generate<F> {
         // Each item's doc comment is walked once per page placing it.
         let mut walked: std::collections::BTreeSet<(String, String, Vec<String>)> =
             std::collections::BTreeSet::new();
-        let none = render::Parsed::new();
+        // One renderer and vocabulary per domain, for every placement.
+        let renderers: Vec<_> = languages
+            .iter()
+            .map(|l| {
+                let renderer = render::Renderer::new(l, &options, &syntax, ctx);
+                (l, l.vocabulary(), renderer)
+            })
+            .collect();
+        // Diagnostics of a doc comment parsed again for another page or
+        // placement are reported once.
+        let mut reported: Vec<lsdocs_plugin_sdk::protocol::Diagnostic> = Vec::new();
         let mut queue: std::collections::VecDeque<(Placement, String)> = ctx
             .entries(&self.placed)?
             .iter()
@@ -950,12 +960,14 @@ impl<F: Family> RunProject for Generate<F> {
             .collect();
         while let Some((placement, page)) = queue.pop_front() {
             let domain = placement.domain.clone();
-            let Some(language) = language_of(family, &domain) else {
+            let Some((_, vocabulary, renderer)) =
+                renderers.iter().find(|(l, _, _)| l.domain() == domain)
+            else {
                 continue;
             };
             let Ok(item) = domain::find_auto(
                 &state,
-                &language.vocabulary(),
+                vocabulary,
                 &domain,
                 &placement.name,
                 &placement.scope,
@@ -969,15 +981,25 @@ impl<F: Family> RunProject for Generate<F> {
                 .cloned()
                 .collect();
             let owner = owners.get(&(domain.clone(), item.path.clone())).cloned();
-            let renderer = render::Renderer::new(language, &options, &syntax, ctx);
+            // Placements found in the doc comments, placed next, before
+            // later pages' own: the first page in document order owns.
+            let mut nested = Vec::new();
             for one in &shown {
-                let known = parsed.get(&page).unwrap_or(&none);
-                let pieces = renderer.parse_docs(&[one], false, &page, known).await;
+                let page_parsed = parsed.entry(page.clone()).or_default();
+                let pieces = renderer.parse_docs(&[one], false, &page, page_parsed).await;
+                page_parsed.extend(pieces);
                 if walked.insert((page.clone(), domain.clone(), one.path.clone())) {
+                    // Its pieces in document order, as `apply` walks them.
+                    let nodes: Vec<Node> = renderer
+                        .piece_keys(one)
+                        .iter()
+                        .filter_map(|k| page_parsed.get(k))
+                        .flatten()
+                        .cloned()
+                        .collect();
                     // What the doc comment describes and places, in the
                     // scope of its item, for every domain of the family.
                     for language in languages {
-                        let nodes: Vec<Node> = pieces.values().flatten().cloned().collect();
                         let (described, placed) = domain::found_in(language, &nodes, &one.path);
                         for (path, kind, construct) in
                             described.into_iter().filter(|_| owner.is_none())
@@ -993,16 +1015,21 @@ impl<F: Family> RunProject for Generate<F> {
                             });
                         }
                         // Their spans are the doc comment's text's.
-                        queue.extend(placed.into_iter().map(|mut p| {
+                        nested.extend(placed.into_iter().map(|mut p| {
                             p.span = Opaque(None);
                             (p, page.clone())
                         }));
                     }
                 }
-                parsed.entry(page.clone()).or_default().extend(pieces);
+            }
+            for p in nested.into_iter().rev() {
+                queue.push_front(p);
             }
             for diagnostic in renderer.take_diagnostics() {
-                out.diagnostic(diagnostic);
+                if !reported.contains(&diagnostic) {
+                    reported.push(diagnostic.clone());
+                    out.diagnostic(diagnostic);
+                }
             }
             if let Some(owner) = owner {
                 let mut d = warning(

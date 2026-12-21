@@ -256,3 +256,11 @@ async fn item_without_location_takes_plugin_wide() {
     .await;
     assert_eq!(calls, ["rst"]);
 }
+
+#[test]
+fn drive_letter_case_does_not_matter() {
+    assert_eq!(
+        crate::syntax::file_key(Some("C:/proj"), "c:\\proj\\src\\a.fk"),
+        "src/a.fk"
+    );
+}

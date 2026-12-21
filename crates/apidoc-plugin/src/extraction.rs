@@ -252,12 +252,19 @@ impl<F: Family> Job<F> {
         };
         let family = Arc::clone(&self.family);
         let extracted = tokio::task::spawn_blocking(move || {
+            let started = std::time::SystemTime::now();
             let extracted = family.extract(&settings, &root, &run)?;
             let files = extracted
                 .files
                 .into_iter()
                 .map(|file| {
-                    let digest = digest(&root.join(&file));
+                    let path = root.join(&file);
+                    // A file written while it was extracted may hold what
+                    // the items do not: no digest, so it reads as changed.
+                    let edited = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|m| m >= started);
+                    let digest = if edited { None } else { digest(&path) };
                     (file, digest)
                 })
                 .collect();
