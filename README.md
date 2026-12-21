@@ -60,9 +60,9 @@ documentation (https://lsdocs.github.io, "API documentation").
   reflowed is not found. Elsewhere they are reported without a place,
   lint findings not at all. Findings in doc comments carry no fixes yet
   (#29).
-- Directives written inside a placed doc comment (a describe directive in
-  a module's docstring) are not expanded: the auto directives place doc
-  comments after the page's directives expand.
+- `generate` parses every placed doc comment and keeps the result in the
+  index for `apply`: every plugin process reading the index receives all
+  of it.
 - The language server does not rebuild when a source file is saved.
 - A newly added source file is not noticed until another file the
   extraction read changes, or the build is clean.
@@ -77,3 +77,5 @@ documentation (https://lsdocs.github.io, "API documentation").
 - [ ] Generated pages, summaries and grouping, built on the auto
   directives.
 - [ ] A directive to set the doc style within a page (#44).
+- [ ] A cache for parsed doc comments that keeps only the costly
+  results, in place of the index carrying all of them.

@@ -1,0 +1,94 @@
+//! The domain's directives written inside a placed doc comment.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use lsdocs_plugin_sdk::doctree::Node;
+use serde_json::{Value, json};
+
+use super::{block, build_run, codes, find, link_targets, links};
+
+/// The module `pkg`, its doc comment `docs`, with a function `helper`.
+fn pkg_with(docs: &str) -> Value {
+    json!([{
+        "kind": "module",
+        "path": ["pkg"],
+        "docs": docs,
+        "members": [{"kind": "function", "path": ["pkg", "helper"]}]
+    }])
+}
+
+const EXTRA: &str = "The package.\n\n```{fk:function} extra(x)\nMore.\n```\n";
+const PLACE_PKG: &str = "```{fk:auto-module} pkg\n:no-members:\n```\n";
+
+#[tokio::test]
+async fn directive_in_placed_doc_comment_expands() {
+    let out = build_run(
+        &[("guide.md", PLACE_PKG)],
+        json!({"items": pkg_with(EXTRA)}),
+    )
+    .await;
+    let (guide, diagnostics) = &out.documents[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(matches!(find(guide, "fk.pkg.extra"), Node::ObjectTarget(_)));
+    assert_eq!(codes(block(guide, "fk.pkg")), ["module pkg", "extra(x)"]);
+}
+
+#[tokio::test]
+async fn directive_in_doc_comment_is_a_link_target_elsewhere() {
+    let out = build_run(
+        &[
+            ("guide.md", PLACE_PKG),
+            ("other.md", "See {fk:func}`pkg.extra`.\n"),
+        ],
+        json!({"items": pkg_with(EXTRA)}),
+    )
+    .await;
+    let (other, _) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "other.md")
+        .unwrap();
+    assert_eq!(
+        links(&other.children),
+        ["pkg.extra() -> guide.md#fk.pkg.extra"]
+    );
+}
+
+#[tokio::test]
+async fn nested_auto_in_doc_comment_is_placed() {
+    let docs = "The package.\n\n```{fk:auto-function} helper\n```\n";
+    let out = build_run(&[("guide.md", PLACE_PKG)], json!({"items": pkg_with(docs)})).await;
+    let (guide, diagnostics) = &out.documents[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    block(guide, "fk.pkg.helper");
+    let targets: Vec<(String, String)> = link_targets(&out)
+        .into_iter()
+        .map(|(name, page, _)| (name, page))
+        .collect();
+    assert!(
+        targets.contains(&("pkg.helper".to_owned(), "guide.md".to_owned())),
+        "{targets:?}"
+    );
+}
+
+#[tokio::test]
+async fn doc_comment_placing_itself_warns_once() {
+    let docs = "Loops.\n\n```{fk:auto-module} pkg\n:no-members:\n```\n";
+    let out = build_run(&[("guide.md", PLACE_PKG)], json!({"items": pkg_with(docs)})).await;
+    let warnings: Vec<&str> = out
+        .project_diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        warnings,
+        ["`fk:auto-module`: `pkg` is already placed on `guide.md`"]
+    );
+    // Shown once, not inside itself.
+    let blocks = out.documents[0]
+        .0
+        .descendants()
+        .filter(|n| matches!(n, Node::ObjectTarget(t) if t.id == "fk.pkg"))
+        .count();
+    assert_eq!(blocks, 1);
+}

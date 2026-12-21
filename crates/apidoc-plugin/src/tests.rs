@@ -3,6 +3,7 @@
 mod doc_nodes;
 mod doc_syntax;
 mod extraction;
+mod placed_directives;
 
 use std::path::Path;
 
@@ -695,7 +696,7 @@ fn declares_hooks() {
     }});
     let index = json!({"collection": {
         "name": "apidoc-fk-index",
-        "shape": {"record": {"index": "any", "extracted": "any", "items": "any", "syntax": "any"}}
+        "shape": {"record": {"index": "any", "extracted": "any", "items": "any", "syntax": "any", "parsed": "any"}}
     }});
     let placed = json!({"collection": {
         "name": "apidoc-fk-placed",

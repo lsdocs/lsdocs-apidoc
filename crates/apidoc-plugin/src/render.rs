@@ -40,11 +40,11 @@ pub(crate) struct Renderer<'a, L: Language> {
 /// Parsed doc comment pieces, by their format, text and where they come
 /// from (the same text in two places is parsed for each, so findings point
 /// at both).
-type Parsed = BTreeMap<PieceKey, Vec<Node>>;
+pub(crate) type Parsed = BTreeMap<PieceKey, Vec<Node>>;
 
 /// A piece's format, text and origin (file and spans, each as
 /// `[text start, text end, source start, source end]`).
-type PieceKey = (String, String, Option<(String, Vec<[u32; 4]>)>);
+pub(crate) type PieceKey = (String, String, Option<(String, Vec<[u32; 4]>)>);
 
 fn key(format: &str, text: &str, origin: Option<&Origin>) -> PieceKey {
     (
@@ -158,7 +158,7 @@ impl<'a, L: Language> Renderer<'a, L> {
 
     /// Parses the doc comment pieces of `items` (and their members, if
     /// `members`), as part of `page`.
-    async fn parse_docs(&self, items: &[&Item], members: bool, page: &str) -> Parsed {
+    pub async fn parse_docs(&self, items: &[&Item], members: bool, page: &str) -> Parsed {
         let mut pieces_of = Vec::new();
         for item in items {
             for item in placed_items(item, members) {
@@ -216,9 +216,16 @@ impl<'a, L: Language> Renderer<'a, L> {
 
     /// `item` for a hand-written page (`<domain>:auto`): a block with its
     /// signature and documentation, members included if `members`.
-    pub async fn auto(&self, item: &Item, members: bool, page: &str, index: &Index) -> Vec<Node> {
-        let parsed = self.parse_docs(&[item], members, page).await;
-        vec![self.block(item, page, &parsed, members, index)]
+    /// The doc comments come parsed, as `generate` parsed them for `page`.
+    pub fn auto(
+        &self,
+        item: &Item,
+        members: bool,
+        page: &str,
+        index: &Index,
+        parsed: &Parsed,
+    ) -> Vec<Node> {
+        vec![self.block(item, page, parsed, members, index)]
     }
 
     /// A block for `item` (no heading): an anchor, the signature, the

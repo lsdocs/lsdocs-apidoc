@@ -129,7 +129,7 @@ pub use family::{Family, Single, family_problems, family_syntax};
 pub use lsdocs_apidoc;
 use lsdocs_apidoc::index::Entry;
 use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind, Param, ParamKind, Signature, Visibility};
-use lsdocs_plugin_sdk::doctree::{Document, LinkTarget};
+use lsdocs_plugin_sdk::doctree::{Document, LinkTarget, Node};
 use lsdocs_plugin_sdk::hooks::{
     Collection, DocumentOutput, Hook, InspectDocument, Priority, ProjectOutput, Rewrite,
     RewriteDocument, RunProject,
@@ -293,9 +293,24 @@ pub(crate) struct State {
     /// The doc comment syntax of each file an extracted item is in, keyed
     /// by [`syntax::file_key`].
     pub syntax: Opaque<BTreeMap<String, syntax::FileSyntax>>,
+    /// The placed doc comments, parsed once by `generate` for each page
+    /// placing them, by page: what `apply` shows.
+    pub parsed: Opaque<BTreeMap<String, Vec<ParsedPiece>>>,
 }
 
+/// A parsed doc comment piece: its key and nodes.
+pub(crate) type ParsedPiece = (render::PieceKey, Vec<Node>);
+
 impl State {
+    /// The doc comments parsed for `page`.
+    pub fn parsed_for(&self, page: &str) -> render::Parsed {
+        self.parsed
+            .0
+            .get(page)
+            .map(|pieces| pieces.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// The extracted item of `domain` at `path` (the last one, if two
     /// have it).
     pub fn item(&self, domain: &str, path: &[String]) -> Option<&Item> {
@@ -917,26 +932,68 @@ impl<F: Family> RunProject for Generate<F> {
         }
         state.items = Opaque(items);
         // Each placed item, at the first page placing it; a misplaced or
-        // missing one is `apply`'s to report.
+        // missing one is `apply`'s to report. Its doc comment is parsed
+        // here, once per page placing it, for `apply` to show; what it
+        // describes is indexed at that page, and what it places is placed
+        // there in turn.
+        let syntax = state.syntax.0.clone();
         let mut owners: BTreeMap<(String, Vec<String>), String> = BTreeMap::new();
-        for entry in ctx.entries(&self.placed)?.iter() {
-            let placement = &entry.value;
-            let page = entry.source.clone().unwrap_or_default();
-            let domain = placement.domain.as_str();
-            let Some(language) = language_of(family, domain) else {
+        let mut parsed: BTreeMap<String, render::Parsed> = BTreeMap::new();
+        let mut queue: std::collections::VecDeque<(Placement, String)> = ctx
+            .entries(&self.placed)?
+            .iter()
+            .map(|e| (e.value.clone(), e.source.clone().unwrap_or_default()))
+            .collect();
+        while let Some((placement, page)) = queue.pop_front() {
+            let domain = placement.domain.clone();
+            let Some(language) = language_of(family, &domain) else {
                 continue;
             };
             let Ok(item) = domain::find_auto(
                 &state,
                 &language.vocabulary(),
-                domain,
+                &domain,
                 &placement.name,
                 &placement.scope,
                 &placement.construct,
             ) else {
                 continue;
             };
-            if let Some(owner) = owners.get(&(domain.to_owned(), item.path.clone())) {
+            let item = item.clone();
+            let shown: Vec<Item> = render::placed_items(&item, placement.members)
+                .into_iter()
+                .cloned()
+                .collect();
+            let owner = owners.get(&(domain.clone(), item.path.clone())).cloned();
+            let renderer = render::Renderer::new(language, &options, &syntax, ctx);
+            for one in &shown {
+                let pieces = renderer.parse_docs(&[one], false, &page).await;
+                if owner.is_none() {
+                    // What the doc comment describes and places, in the
+                    // scope of its item, for every domain of the family.
+                    for language in languages {
+                        let nodes: Vec<Node> = pieces.values().flatten().cloned().collect();
+                        let (described, placed) = domain::found_in(language, &nodes, &one.path);
+                        for (path, kind, construct) in described {
+                            let domain = language.domain();
+                            state.index.0.add(Entry {
+                                domain: domain.to_owned(),
+                                anchor: lsdocs_apidoc::anchor(domain, &path),
+                                object_type: object_type(domain, &kind, construct.as_deref()),
+                                path,
+                                kind,
+                                page: page.clone(),
+                            });
+                        }
+                        queue.extend(placed.into_iter().map(|p| (p, page.clone())));
+                    }
+                }
+                parsed.entry(page.clone()).or_default().extend(pieces);
+            }
+            for diagnostic in renderer.take_diagnostics() {
+                out.diagnostic(diagnostic);
+            }
+            if let Some(owner) = owner {
                 let mut d = warning(
                     placement.span.0,
                     format!(
@@ -948,17 +1005,13 @@ impl<F: Family> RunProject for Generate<F> {
                 out.diagnostic(d);
                 continue;
             }
-            let shown: Vec<Item> = render::placed_items(item, placement.members)
-                .into_iter()
-                .cloned()
-                .collect();
             for item in &shown {
-                let key = (domain.to_owned(), item.path.clone());
+                let key = (domain.clone(), item.path.clone());
                 if owners.contains_key(&key) {
                     continue;
                 }
                 owners.insert(key, page.clone());
-                let anchor = lsdocs_apidoc::anchor(domain, &item.path);
+                let anchor = lsdocs_apidoc::anchor(&domain, &item.path);
                 // Also another domain's, by its name there (C linkage), at
                 // the same place.
                 for (other, path) in family.also_in(item) {
@@ -972,15 +1025,21 @@ impl<F: Family> RunProject for Generate<F> {
                     });
                 }
                 state.index.0.add(Entry {
-                    domain: domain.to_owned(),
+                    domain: domain.clone(),
                     path: item.path.clone(),
-                    object_type: object_type(domain, &item.kind, item.construct.as_deref()),
+                    object_type: object_type(&domain, &item.kind, item.construct.as_deref()),
                     kind: item.kind.clone(),
                     page: page.clone(),
                     anchor,
                 });
             }
         }
+        state.parsed = Opaque(
+            parsed
+                .into_iter()
+                .map(|(page, pieces)| (page, pieces.into_iter().collect()))
+                .collect(),
+        );
         for entry in state.index.0.entries() {
             if let Some(language) = language_of(family, &entry.domain) {
                 out.add(&LINK_TARGETS, link_target(language, entry))?;
