@@ -1,6 +1,6 @@
 [package]
 name = "lsdocs-apidoc-plugin"
-description = "The lsdocs plugin side of API documentation: generated pages, domain directives and roles, for language packages to build on."
+description = "The lsdocs plugin side of API documentation: extraction, domain directives and roles, for language packages to build on."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

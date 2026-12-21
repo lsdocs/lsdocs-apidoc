@@ -9,7 +9,7 @@ The API documentation framework:
 | Path | What |
 |---|---|
 | `crates/apidoc` | `lsdocs-apidoc`: a standalone model of API documentation (items, signatures, docstring sections and styles, name resolution). Depends on nothing of lsdocs; keep it that way. |
-| `crates/apidoc-plugin` | `lsdocs-apidoc-plugin`: the lsdocs side. A language package implements its `Language` trait (or `Family`, for languages that live together in source, such as C and C++, in one plugin); it generates pages, declares the domains' directives and roles, and resolves references. |
+| `crates/apidoc-plugin` | `lsdocs-apidoc-plugin`: the lsdocs side. A language package implements its `Language` trait (or `Family`, for languages that live together in source, such as C and C++, in one plugin); it extracts the items in the background (cached in the plugin's stash), places them in hand-written pages with the auto directives, declares the domains' directives and roles, and resolves references. No page is generated. |
 
 The language packages are lsdocs-apidoc-python, -typescript, -rust and
 -clang.
@@ -23,7 +23,6 @@ documentation (https://lsdocs.github.io, "API documentation").
   roles (`option`, `envvar`, `productionlist`, `rst:directive`, ...) are
   sphinx-addons', as Sphinx adds them to every build (`py`, `c`, `cpp`,
   `ts`, `rs` come with their language packages).
-- One page per module; no page per item.
 - Hook declarations (`apidoc-plugin`): `apply` writes every node kind
   (`{"node": "*"}`), since the auto directives insert doc comments parsed by the project's parsers, which
   can hold any node kind.
@@ -42,24 +41,39 @@ documentation (https://lsdocs.github.io, "API documentation").
   generators listed before it).
 - Two configured instances of one language plugin clash at startup:
   their directive and role definitions clash, and the collections
-  `apidoc-<domain>-described` and `apidoc-<domain>-index`, named by
-  domain, mix both instances' entries. The node kinds `custom:api-item` and
-  `custom:api-kind` are shared by every language plugin, so each defines
-  them as an override (the host logs which one wins at `info`).
+  `apidoc-<domain>-described`, `apidoc-<domain>-placed` and
+  `apidoc-<domain>-index`, named by domain, mix both instances' entries.
+  The node kind `custom:api-item` is shared by every language plugin, so
+  each defines it as an override (the host logs which one wins at
+  `info`).
 - Roles resolve in `apply` against the plugin's own index (scoped, then
   as the end of a qualified name); only what it does not find becomes a
   `pending_reference` for transform-links' `link-targets` lookup, which
   matches whole names only. `generate` writes a `link-targets` entry for
-  every item (kind: `ItemKind::objtype`), so other plugins' references
-  find them.
+  every item a page describes or places (kind: `ItemKind::objtype`), so
+  other plugins' references find them; an item no page shows is no link
+  target.
 - Problems the parser finds in a doc comment (lint findings among them)
   point into the source file only for the parts of it
   `docstring::locate` finds there line by line: an extractor must record
-  `Item::docs_lines`, and a parameter description the docstring parser
+  `Item::docs_map`, and a parameter description the docstring parser
   reflowed is not found. Elsewhere they are reported without a place,
   lint findings not at all. Findings in doc comments carry no fixes yet
   (#29).
+- Directives written inside a placed doc comment (a describe directive in
+  a module's docstring) are not expanded: the auto directives place doc
+  comments after the page's directives expand.
+- The language server does not rebuild when a source file is saved.
+- A newly added source file is not noticed until another file the
+  extraction read changes, or the build is clean.
+- Any change to the index re-runs `apply` on every page with the
+  plugin's directives or roles.
+- An in-process builtin is not sent `shutdown`, so an extraction running
+  at exit is not cancelled.
+- Progress is logged at debug only.
 
 ## TODO
 
-- [ ] A page per item, for large APIs (the user's choice).
+- [ ] Generated pages, summaries and grouping, built on the auto
+  directives.
+- [ ] A directive to set the doc style within a page (#44).

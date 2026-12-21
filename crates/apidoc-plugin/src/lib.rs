@@ -61,8 +61,19 @@
 //! of the package's entries setting ([`Language::entries_option`], such as
 //! `paths = [{ path = "src/legacy", doc_style = "numpy" }]`): a doc comment
 //! takes each from the longest entry path holding its file, else the
-//! plugin-wide setting, else the language's default. Styles are explicit:
-//! there is no detection.
+//! plugin-wide setting, else the language's default.
+//!
+//! The extraction runs in the background: the first hook of a session
+//! (`collect`, or `generate` if no page has a directive) starts
+//! [`Family::extract`] on a blocking thread, and the hooks wait for it.
+//! It is kept for the session, and `generate` extracts again when a file
+//! it read has changed. The plugin caches it in its stash
+//! (`extract.msgpack`), keyed by the plugin's version, its settings and
+//! [`Family::cache_key`], with a digest of every file read: the next
+//! session loads it while all of those are the same. An extractor
+//! reports progress through [`Run::progress`] (the host logs it at debug)
+//! and stops once [`Run::cancelled`]: `shutdown` cancels it, and nothing
+//! a cancelled extraction returns is kept.
 //!
 //! Its hooks, referenced as `apidoc-<name>/<id>` (`<name>` is the domain
 //! for one language):
