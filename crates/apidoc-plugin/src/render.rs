@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use lsdocs_apidoc::docstring::{self, Docs, Entry};
-use lsdocs_apidoc::{Index, Item};
+use lsdocs_apidoc::{DocNode, Index, Item, RecordedNode};
 use lsdocs_plugin_sdk::doctree::{
     Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Emphasis,
     InlineCode, Link, LinkTarget, Node, Paragraph, Role, Span, Strong, text,
@@ -274,7 +274,15 @@ impl<'a, L: Language> Renderer<'a, L> {
                 text,
                 self.origin(item, text).as_ref(),
             );
-            parsed.get(&key).cloned().unwrap_or_default()
+            let nodes = parsed.get(&key).cloned().unwrap_or_default();
+            if item.docs_nodes.is_empty() {
+                return nodes;
+            }
+            let (nodes, diagnostics) = put_nodes(nodes, &item.docs_nodes);
+            for d in diagnostics {
+                self.push(d);
+            }
+            nodes
         };
         let mut out = Vec::new();
         if let Some(reason) = &docs.deprecated {
@@ -418,6 +426,169 @@ pub(crate) fn placed_items(item: &Item, members: bool) -> Vec<&Item> {
         }
     }
     out
+}
+
+/// `nodes`, a parsed piece of a doc comment, with each placeholder token
+/// ([`lsdocs_apidoc::placeholder`]) in its text replaced by the node
+/// `docs_nodes` records for it: a reference becomes the role node a
+/// written role is (resolved later as one), and the others their doctree
+/// nodes. A block alone in a paragraph replaces the paragraph; one inside
+/// a sentence is shown as written, with a warning. A token whose index has
+/// no node stays as it is.
+pub(crate) fn put_nodes(
+    nodes: Vec<Node>,
+    docs_nodes: &[RecordedNode],
+) -> (Vec<Node>, Vec<Diagnostic>) {
+    let mut diagnostics = Vec::new();
+    let nodes = put(nodes, docs_nodes, &mut diagnostics);
+    (nodes, diagnostics)
+}
+
+fn put(nodes: Vec<Node>, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>) -> Vec<Node> {
+    let mut put_down = Vec::with_capacity(nodes.len());
+    for mut node in nodes {
+        if let Node::Paragraph(p) = &node
+            && let Some(recorded) = lone_block(&p.children, docs_nodes)
+        {
+            put_down.push(block_node(&recorded.node));
+            continue;
+        }
+        if let Node::Text(t) = &node {
+            put_down.extend(split_text(&t.value, docs_nodes, out));
+            continue;
+        }
+        if let Some(children) = node.children_mut() {
+            let taken = std::mem::take(children);
+            *children = put(taken, docs_nodes, out);
+        }
+        put_down.push(node);
+    }
+    put_down
+}
+
+/// The index of the token at the start of `text`, and its length.
+fn token_at(text: &str) -> Option<(usize, usize)> {
+    let rest = text.strip_prefix('\u{E000}')?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    if digits == 0 || !rest[digits..].starts_with('\u{E001}') {
+        return None;
+    }
+    let index = rest[..digits].parse().ok()?;
+    Some((
+        index,
+        '\u{E000}'.len_utf8() + digits + '\u{E001}'.len_utf8(),
+    ))
+}
+
+/// The recorded block node a paragraph holding only its token stands for.
+fn lone_block<'n>(children: &[Node], docs_nodes: &'n [RecordedNode]) -> Option<&'n RecordedNode> {
+    let mut texts = children.iter().filter(|n| match n {
+        Node::Text(t) => !t.value.trim().is_empty(),
+        _ => true,
+    });
+    let (Some(Node::Text(t)), None) = (texts.next(), texts.next()) else {
+        return None;
+    };
+    let value = t.value.trim();
+    let (index, len) = token_at(value)?;
+    let recorded = docs_nodes.get(index)?;
+    (len == value.len() && recorded.node.is_block()).then_some(recorded)
+}
+
+/// `text` with its tokens replaced by their inline nodes.
+fn split_text(text: &str, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('\u{E000}') {
+        plain.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let found = token_at(rest).and_then(|(i, len)| docs_nodes.get(i).map(|r| (r, len)));
+        let Some((recorded, len)) = found else {
+            // Not a token of this doc comment: kept as written.
+            let c = '\u{E000}'.len_utf8();
+            plain.push_str(&rest[..c]);
+            rest = &rest[c..];
+            continue;
+        };
+        rest = &rest[len..];
+        if recorded.node.is_block() {
+            out.push(warning(
+                None,
+                format!(
+                    "in a doc comment: `{}` is a block inside a sentence; shown as written",
+                    recorded.original
+                ),
+            ));
+            plain.push_str(&recorded.original);
+            continue;
+        }
+        if !plain.is_empty() {
+            nodes.push(text_node(&std::mem::take(&mut plain)));
+        }
+        nodes.push(inline_node(&recorded.node));
+    }
+    plain.push_str(rest);
+    if !plain.is_empty() {
+        nodes.push(text_node(&plain));
+    }
+    nodes
+}
+
+/// The doctree form of an inline doc node.
+fn inline_node(node: &DocNode) -> Node {
+    match node {
+        DocNode::Role {
+            domain,
+            role,
+            target,
+            title,
+        } => Node::Role(Role {
+            name: format!("{domain}:{role}"),
+            text: title
+                .as_ref()
+                .map_or_else(|| target.clone(), |t| format!("{t} <{target}>")),
+            children: vec![text_node(title.as_deref().unwrap_or(target))],
+            ..Role::default()
+        }),
+        DocNode::Link { url, title } => Node::Link(Link {
+            url: url.clone(),
+            children: vec![text_node(title.as_deref().unwrap_or(url))],
+            ..Link::default()
+        }),
+        DocNode::Strong { text } => Node::Strong(Strong {
+            children: vec![text_node(text)],
+            ..Strong::default()
+        }),
+        DocNode::Emphasis { text } => Node::Emphasis(Emphasis {
+            children: vec![text_node(text)],
+            ..Emphasis::default()
+        }),
+        DocNode::InlineCode { text } => Node::InlineCode(InlineCode {
+            value: text.clone(),
+            ..InlineCode::default()
+        }),
+        DocNode::CodeBlock { .. } | DocNode::Paragraph { .. } => block_node(node),
+    }
+}
+
+/// The doctree form of a block doc node.
+fn block_node(node: &DocNode) -> Node {
+    match node {
+        DocNode::CodeBlock { language, code } => Node::CodeBlock(CodeBlock {
+            language: language.clone(),
+            value: code.clone(),
+            ..CodeBlock::default()
+        }),
+        DocNode::Paragraph { text } => Node::Paragraph(Paragraph {
+            span: None,
+            children: vec![text_node(text)],
+        }),
+        inline => Node::Paragraph(Paragraph {
+            span: None,
+            children: vec![inline_node(inline)],
+        }),
+    }
 }
 
 /// A located doc comment diagnostic as reported: a parser error is a

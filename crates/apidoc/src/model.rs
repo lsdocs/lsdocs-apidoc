@@ -316,20 +316,32 @@ pub enum DocNode {
         code: String,
     },
     /// Strong text.
-    Strong(String),
+    Strong {
+        /// The text.
+        text: String,
+    },
     /// Emphasized text.
-    Emphasis(String),
+    Emphasis {
+        /// The text.
+        text: String,
+    },
     /// Inline code.
-    InlineCode(String),
+    InlineCode {
+        /// The code.
+        text: String,
+    },
     /// A paragraph of plain text (a re-export note).
-    Paragraph(String),
+    Paragraph {
+        /// The text.
+        text: String,
+    },
 }
 
 impl DocNode {
     /// Whether it is a block (it replaces the paragraph its placeholder
     /// stands alone in) rather than inline.
     pub fn is_block(&self) -> bool {
-        matches!(self, Self::CodeBlock { .. } | Self::Paragraph(_))
+        matches!(self, Self::CodeBlock { .. } | Self::Paragraph { .. })
     }
 }
 
@@ -477,6 +489,27 @@ mod doc_node_tests {
             serde_json::json!({"kind": "role", "domain": "ts", "role": "obj", "target": "Foo"})
         );
         assert_eq!(serde_json::from_value::<DocNode>(json).unwrap(), node);
+        for node in [
+            DocNode::Link {
+                url: "https://x".into(),
+                title: Some("x".into()),
+            },
+            DocNode::CodeBlock {
+                language: Some("c".into()),
+                code: "int x;".into(),
+            },
+            DocNode::Strong { text: "s".into() },
+            DocNode::Emphasis { text: "e".into() },
+            DocNode::InlineCode { text: "c".into() },
+            DocNode::Paragraph { text: "p".into() },
+        ] {
+            let json = serde_json::to_value(&node).unwrap();
+            assert_eq!(serde_json::from_value::<DocNode>(json).unwrap(), node);
+        }
+        assert_eq!(
+            serde_json::to_value(DocNode::Strong { text: "s".into() }).unwrap(),
+            serde_json::json!({"kind": "strong", "text": "s"})
+        );
     }
 
     #[test]
@@ -486,8 +519,8 @@ mod doc_node_tests {
 
     #[test]
     fn block_nodes() {
-        assert!(DocNode::Paragraph("x".into()).is_block());
-        assert!(!DocNode::Strong("x".into()).is_block());
+        assert!(DocNode::Paragraph { text: "x".into() }.is_block());
+        assert!(!DocNode::Strong { text: "x".into() }.is_block());
     }
 
     #[test]
