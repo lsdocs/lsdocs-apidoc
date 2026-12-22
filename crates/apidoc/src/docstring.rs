@@ -871,7 +871,11 @@ pub fn locate(docs: &str, map: &[DocSpan], piece: &str) -> Vec<DocSpan> {
             continue;
         }
         let from = line_starts[k + i] + in_line;
-        let Some(mapped) = map_run(map, from, from + content.len(), in_piece) else {
+        // Trailing whitespace both have is mapped too: a finding on it
+        // (trailing-whitespace) needs a place.
+        let trailing = |l: &str| l.len() - l.trim_end().len();
+        let len = content.len() + trailing(want).min(trailing(line));
+        let Some(mapped) = map_run(map, from, from + len, in_piece) else {
             return Vec::new();
         };
         out.extend(mapped);
@@ -1115,6 +1119,16 @@ mod locate_tests {
         let docs = "Args:\n    a: The value, or None.\n    b: None.\n";
         let map = docs_map_of_lines(docs, &[0, 10, 40]);
         assert!(locate(docs, &map, "None.").is_empty());
+    }
+
+    #[test]
+    fn trailing_whitespace_is_located() {
+        // A lint finding on trailing spaces needs them mapped.
+        let docs = "Run it.  \n\nMore.\n";
+        let map = docs_map_of_lines(docs, &[100, 200, 300]);
+        let spans = locate(docs, &map, "Run it.  \n\nMore.\n");
+        assert_eq!(spans[0].text, [0, 9]);
+        assert_eq!(spans[0].source, [100, 109]);
     }
 
     #[test]
