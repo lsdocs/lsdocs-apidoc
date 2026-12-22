@@ -23,28 +23,30 @@ documentation (https://lsdocs.github.io, "API documentation").
   roles (`option`, `envvar`, `productionlist`, `rst:directive`, ...) are
   sphinx-addons', as Sphinx adds them to every build (`py`, `c`, `cpp`,
   `ts`, `rs` come with their language packages).
-- Hook declarations (`apidoc-plugin`): `apply` writes every node kind
-  (`{"node": "*"}`), since the auto directives insert doc comments parsed by the project's parsers, which
-  can hold any node kind.
-  It runs in `edit`, after every language plugin's `generate` (in the
-  `generate` stage), so a role may name an item another language plugin
-  documents. It writes the roles, directives, links, pending references
-  and object targets that sphinx-addons, transform-links and ext-ref read,
-  so it runs early in `edit` (priority 300), before them; a plugin at the
-  same priority (sphinx-addons' `apply`) runs in config order.
+- Hook declarations (`apidoc-plugin`): `place` writes every node kind
+  (`{"node": "*"}`), since the auto directives insert doc comments parsed
+  by the project's parsers, which can hold any. It runs in `draft`
+  (priority 500), so another plugin's hook that expands or collects what
+  pages hold sees doc comments only if it runs after: later in `draft`, or
+  in a later stage. A hook in `generate` does not.
+- `apply` runs early in `edit` (priority 300), after every language
+  plugin's `generate`, so a role may name an item another language plugin
+  documents, and before transform-links and ext-ref, which read the links
+  and pending references it writes.
 - `collect` (priority 300) and `generate` (500) run in the `generate`
-  stage, before every `draft` and `edit` hook: `collect` sees a page as
-  parsed, so an object directive another plugin would remove in `edit`
-  (inside a false sphinx `only`, say) is still indexed. Every `collect`
-  runs before any `generate`, so object directives in pages other
-  plugins generate are not indexed (the legacy plugin indexed those of
-  generators listed before it).
+  stage: `collect` sees a page as parsed, so an object directive another
+  plugin would remove later (inside a false sphinx `only`, say) is still
+  indexed. Every `collect` runs before any `generate`, so object
+  directives in pages other plugins generate are not indexed.
+- Directives of one language plugin inside a doc comment another one
+  places are not indexed, and are expanded only if their plugin is
+  configured after the other.
 - Two configured instances of one language plugin clash at startup:
   their directive and role definitions clash, and the collections
   `apidoc-<domain>-described`, `apidoc-<domain>-placed` and
   `apidoc-<domain>-index`, named by domain, mix both instances' entries.
-  The node kind `custom:api-item` is shared by every language plugin, so
-  each defines it as an override (the host logs which one wins at
+  The node kinds `custom:api-item` and `custom:api-scope` are shared by
+  every language plugin, so each defines them as an override (the host logs which one wins at
   `info`).
 - Roles resolve in `apply` against the plugin's own index (scoped, then
   as the end of a qualified name); only what it does not find becomes a
@@ -61,12 +63,12 @@ documentation (https://lsdocs.github.io, "API documentation").
   lint findings not at all. Findings in doc comments carry no fixes yet
   (#29).
 - `generate` parses every placed doc comment and keeps the result in the
-  index for `apply`: every plugin process reading the index receives all
+  index for `place`: every plugin process reading the index receives all
   of it.
 - The language server does not rebuild when a source file is saved.
 - A newly added source file is not noticed until another file the
   extraction read changes, or the build is clean.
-- Any change to the index re-runs `apply` on every page with the
+- Any change to the index re-runs `place` and `apply` on every page with the
   plugin's directives or roles.
 - An in-process builtin is not sent `shutdown`, so an extraction running
   at exit is not cancelled.
