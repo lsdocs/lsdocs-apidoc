@@ -1,4 +1,4 @@
-//! Items to document nodes: generated pages, and items placed in
+//! Items to document nodes, for the items auto directives place in
 //! hand-written pages.
 
 use std::collections::BTreeMap;
@@ -6,57 +6,19 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use lsdocs_apidoc::docstring::{self, Docs, Entry};
-use lsdocs_apidoc::{Index, Item, anchor};
+use lsdocs_apidoc::{DocNode, Index, Item, RecordedNode};
 use lsdocs_plugin_sdk::doctree::{
-    Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Document,
-    Emphasis, Heading, InlineCode, Link, LinkTarget, List, ListItem, Node, Paragraph, Role,
-    Section, Strong, text,
+    Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Emphasis,
+    InlineCode, Link, LinkTarget, Node, Paragraph, Role, Span, Strong, text,
 };
 use lsdocs_plugin_sdk::protocol::{
-    Diagnostic, Fragment, FragmentContext, HostParseParams, Origin, Severity,
+    Diagnostic, Fragment, FragmentContext, HostParseParams, Origin, OriginSpan, Severity,
 };
 use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
 
+use crate::syntax::{FileSyntax, file_key};
 use crate::{Language, Options, domain, warning};
-
-/// Where each item is documented.
-#[derive(Debug, Default)]
-pub(crate) struct Pages {
-    /// Every documented item and the page it is on.
-    pub placed: Vec<(String, Item)>,
-}
-
-/// The page of the module at `path`.
-pub(crate) fn module_page(output: &str, path: &[String]) -> String {
-    format!("{output}/{}.md", path.join("."))
-}
-
-/// The page listing the modules.
-pub(crate) fn index_page(output: &str) -> String {
-    format!("{output}/index.md")
-}
-
-/// Places every item: a module on its own page, anything else on its
-/// module's page (or the index page, outside any module).
-pub(crate) fn pages(items: &[Item], output: &str) -> Pages {
-    fn place(item: &Item, page: &str, output: &str, out: &mut Pages) {
-        let page = if item.kind.is_module() {
-            module_page(output, &item.path)
-        } else {
-            page.to_owned()
-        };
-        out.placed.push((page.clone(), item.clone()));
-        for member in &item.members {
-            place(member, &page, output, out);
-        }
-    }
-    let mut out = Pages::default();
-    for item in items {
-        place(item, &index_page(output), output, &mut out);
-    }
-    out
-}
 
 /// Renders items, parsing doc comments through the host.
 pub(crate) struct Renderer<'a, L: Language> {
@@ -65,22 +27,37 @@ pub(crate) struct Renderer<'a, L: Language> {
     vocabulary: crate::Vocabulary,
     /// Whether unprefixed roles are this domain's (`primary`).
     bare: bool,
-    format: String,
-    style: docstring::DocStyle,
-    /// The index page's title (`title`), else `<Language> API`.
-    title: Option<String>,
+    /// The doc comment syntax of each item's file, keyed by
+    /// [`crate::syntax::file_key`].
+    files: &'a BTreeMap<String, FileSyntax>,
+    /// The syntax of a doc comment whose file is unknown or not in `files`:
+    /// the plugin-wide settings, else the language's defaults.
+    fallback: FileSyntax,
     ctx: &'a Context,
     pub diagnostics: Mutex<Vec<Diagnostic>>,
 }
 
-/// Parsed doc comment pieces, by text and where it comes from (the same
-/// text in two places is parsed for each, so findings point at both).
-type Parsed = BTreeMap<(String, Option<(String, Vec<u32>)>), Vec<Node>>;
+/// Parsed doc comment pieces, by their format, text and where they come
+/// from (the same text in two places is parsed for each, so findings point
+/// at both).
+pub(crate) type Parsed = BTreeMap<PieceKey, Vec<Node>>;
 
-fn key(text: &str, origin: Option<&Origin>) -> (String, Option<(String, Vec<u32>)>) {
+/// A piece's format, text and origin (file and spans, each as
+/// `[text start, text end, source start, source end]`).
+pub(crate) type PieceKey = (String, String, Option<(String, Vec<[u32; 4]>)>);
+
+fn key(format: &str, text: &str, origin: Option<&Origin>) -> PieceKey {
     (
+        format.to_owned(),
         text.to_owned(),
-        origin.map(|o| (o.source.clone(), o.lines.clone())),
+        origin.map(|o| {
+            let spans = o
+                .spans
+                .iter()
+                .map(|s| [s.text.start, s.text.end, s.source.start, s.source.end])
+                .collect();
+            (o.source.clone(), spans)
+        }),
     )
 }
 
@@ -92,14 +69,23 @@ impl<'a, L: Language> Renderer<'a, L> {
         self
     }
 
-    pub fn new(language: &'a L, options: &Options, ctx: &'a Context) -> Self {
+    /// A renderer for `language`'s items, their doc comments in the syntax
+    /// `files` gives their files.
+    pub fn new(
+        language: &'a L,
+        options: &Options,
+        files: &'a BTreeMap<String, FileSyntax>,
+        ctx: &'a Context,
+    ) -> Self {
         Self {
-            format: options
-                .doc_format
-                .clone()
-                .unwrap_or_else(|| language.doc_format().to_owned()),
-            style: options.doc_style.unwrap_or_else(|| language.doc_style()),
-            title: options.title.clone(),
+            files,
+            fallback: FileSyntax {
+                format: options
+                    .doc_format
+                    .clone()
+                    .unwrap_or_else(|| language.doc_format().to_owned()),
+                style: options.doc_style.unwrap_or_else(|| language.doc_style()),
+            },
             vocabulary: language.vocabulary(),
             bare: true,
             language,
@@ -112,11 +98,28 @@ impl<'a, L: Language> Renderer<'a, L> {
         self.push(warning(None, message));
     }
 
+    /// A diagnostic already pushed (a doc comment shown again) is not
+    /// pushed twice.
     fn push(&self, diagnostic: Diagnostic) {
-        self.diagnostics
+        let mut diagnostics = self
+            .diagnostics
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(diagnostic);
+            .unwrap_or_else(PoisonError::into_inner);
+        if !diagnostics.contains(&diagnostic) {
+            diagnostics.push(diagnostic);
+        }
+    }
+
+    /// The keys of `item`'s doc comment pieces, in document order.
+    pub fn piece_keys(&self, item: &Item) -> Vec<PieceKey> {
+        let Some(docs) = self.docs(item) else {
+            return Vec::new();
+        };
+        let format = self.syntax_of(item).format.clone();
+        pieces(&docs)
+            .into_iter()
+            .map(|text| key(&format, &text, self.origin(item, &text).as_ref()))
+            .collect()
     }
 
     /// Takes the problems found so far.
@@ -129,58 +132,78 @@ impl<'a, L: Language> Renderer<'a, L> {
         )
     }
 
+    /// The doc comment syntax of `item`'s file.
+    fn syntax_of(&self, item: &Item) -> &FileSyntax {
+        item.location
+            .as_ref()
+            .and_then(|l| {
+                self.files
+                    .get(&file_key(self.ctx.project().root.as_deref(), &l.file))
+            })
+            .unwrap_or(&self.fallback)
+    }
+
     fn docs(&self, item: &Item) -> Option<Docs> {
         item.docs
             .as_deref()
             .filter(|d| !d.trim().is_empty())
-            .map(|d| docstring::parse(d, self.style))
+            .map(|d| docstring::parse(d, self.syntax_of(item).style))
     }
 
     /// Where `piece`, a part of `item`'s doc comment, comes from: its file
-    /// and the line map [`docstring::locate`] finds. `None` if unknown.
+    /// and the spans [`docstring::locate`] finds. `None` if unknown.
     fn origin(&self, item: &Item, piece: &str) -> Option<Origin> {
         let docs = item.docs.as_deref()?;
         let location = item.location.as_ref()?;
-        let lines = docstring::locate(docs, &item.docs_lines, piece);
-        if lines.is_empty() {
+        let spans: Vec<OriginSpan> = docstring::locate(docs, &item.docs_map, piece)
+            .into_iter()
+            .map(|s| OriginSpan {
+                text: Span::new(s.text[0], s.text[1]),
+                source: Span::new(s.source[0], s.source[1]),
+            })
+            .collect();
+        if spans.is_empty() {
             return None;
         }
         let source = origin_path(self.ctx.project().root.as_deref(), &location.file);
         Some(Origin {
             source,
-            offset: lines[0],
-            lines,
+            offset: 0,
+            spans,
         })
     }
 
     /// Parses the doc comment pieces of `items` (and their members, if
     /// `members`), as part of `page`.
-    async fn parse_docs(&self, items: &[&Item], members: bool, page: &str) -> Parsed {
+    /// Pieces already in `known` are not parsed again.
+    pub async fn parse_docs(
+        &self,
+        items: &[&Item],
+        members: bool,
+        page: &str,
+        known: &Parsed,
+    ) -> Parsed {
         let mut pieces_of = Vec::new();
         for item in items {
-            let all = if members {
-                page_items(item)
-            } else {
-                vec![*item]
-            };
-            for item in all {
+            for item in placed_items(item, members) {
                 if let Some(docs) = self.docs(item) {
                     for text in pieces(&docs) {
                         let origin = self.origin(item, &text);
-                        pieces_of.push((text, origin));
+                        let format = self.syntax_of(item).format.clone();
+                        pieces_of.push((format, text, origin));
                     }
                 }
             }
         }
         let mut parsed = Parsed::new();
-        for (text, origin) in pieces_of {
-            let key = key(&text, origin.as_ref());
-            if text.trim().is_empty() || parsed.contains_key(&key) {
+        for (format, text, origin) in pieces_of {
+            let key = key(&format, &text, origin.as_ref());
+            if text.trim().is_empty() || parsed.contains_key(&key) || known.contains_key(&key) {
                 continue;
             }
             let has_origin = origin.is_some();
             let params = HostParseParams {
-                extension: self.format.clone(),
+                extension: format,
                 source: page.to_owned(),
                 text: text.clone(),
                 fragment: Some(Fragment {
@@ -215,78 +238,18 @@ impl<'a, L: Language> Renderer<'a, L> {
         parsed
     }
 
-    /// The generated pages: one per module, and the index page.
-    pub async fn documents(&self, items: &[Item], output: &str, index: &Index) -> Vec<Document> {
-        let mut documents = Vec::new();
-        let modules: Vec<&Item> = items
-            .iter()
-            .flat_map(Item::walk)
-            .filter(|i| i.kind.is_module())
-            .collect();
-        let loose: Vec<&Item> = items.iter().filter(|i| !i.kind.is_module()).collect();
-        let sep = self.language.separator();
-        for module in &modules {
-            let page = module_page(output, &module.path);
-            let parsed = self.parse_docs(&[module], true, &page).await;
-            let mut doc = Document::new(&page);
-            doc.metadata
-                .insert("title".into(), json!(module.qualified(sep)));
-            let mut node = self.item(module, 1, &page, &parsed, true, output, index);
-            if let Node::Section(s) = &mut node
-                && let Some(Node::Heading(h)) = s.children.first_mut()
-            {
-                h.children = vec![text(module.qualified(sep))];
-            }
-            doc.children = vec![node];
-            documents.push(doc);
-        }
-        // The index page: the modules, then items outside any module.
-        let page = index_page(output);
-        let parsed = self.parse_docs(&loose, true, &page).await;
-        let title = self
-            .title
-            .clone()
-            .unwrap_or_else(|| format!("{} API", self.language.name()));
-        let mut children = vec![Node::Heading(Heading {
-            span: None,
-            level: 1,
-            id: None,
-            children: vec![text(&title)],
-        })];
-        if !modules.is_empty() {
-            let entries = modules
-                .iter()
-                .map(|m| {
-                    let target = module_page(output, &m.path);
-                    list_item(vec![link(
-                        &page,
-                        &target,
-                        None,
-                        vec![code(&m.qualified(sep))],
-                    )])
-                })
-                .collect();
-            children.push(list(entries));
-        }
-        for item in loose {
-            children.push(self.item(item, 2, &page, &parsed, true, output, index));
-        }
-        let mut doc = Document::new(&page);
-        doc.metadata.insert("title".into(), json!(title));
-        doc.children = vec![Node::Section(Section {
-            span: None,
-            id: None,
-            children,
-        })];
-        documents.insert(0, doc);
-        documents
-    }
-
     /// `item` for a hand-written page (`<domain>:auto`): a block with its
     /// signature and documentation, members included if `members`.
-    pub async fn auto(&self, item: &Item, members: bool, page: &str, index: &Index) -> Vec<Node> {
-        let parsed = self.parse_docs(&[item], members, page).await;
-        vec![self.block(item, page, &parsed, members, index)]
+    /// The doc comments come parsed, as `generate` parsed them for `page`.
+    pub fn auto(
+        &self,
+        item: &Item,
+        members: bool,
+        page: &str,
+        index: &Index,
+        parsed: &Parsed,
+    ) -> Vec<Node> {
+        vec![self.block(item, page, parsed, members, index)]
     }
 
     /// A block for `item` (no heading): an anchor, the signature, the
@@ -314,104 +277,11 @@ impl<'a, L: Language> Renderer<'a, L> {
         ];
         children.extend(self.documentation(item, page, parsed, index));
         if members {
-            for member in &item.members {
-                if member.kind.is_module() {
-                    continue;
-                }
+            for member in shown_members(item) {
                 children.push(self.block(member, page, parsed, true, index));
             }
         }
         api_item(self.language.domain(), item, children)
-    }
-
-    /// A section for `item` at heading `level`, with its members' sections
-    /// (modules among them as links to their pages).
-    #[allow(clippy::too_many_arguments)]
-    fn item(
-        &self,
-        item: &Item,
-        level: u8,
-        page: &str,
-        parsed: &Parsed,
-        members: bool,
-        output: &str,
-        index: &Index,
-    ) -> Node {
-        let mut heading = vec![
-            Node::Custom(Custom {
-                span: None,
-                kind: "api-kind".into(),
-                attrs: [
-                    ("inline".to_owned(), json!(true)),
-                    ("html_tag".to_owned(), json!("em")),
-                ]
-                .into(),
-                children: vec![text(item.kind.label())],
-            }),
-            text(" "),
-            code(item.name()),
-        ];
-        if item.kind.is_module() {
-            heading = vec![text(item.qualified(self.language.separator()))];
-        }
-        let mut children = vec![Node::Heading(Heading {
-            span: None,
-            level: level.min(6),
-            id: None,
-            children: heading,
-        })];
-        // The section's id, as an object (for inventories).
-        children.push(crate::object_target(
-            self.language,
-            &self.vocabulary.object_type(
-                self.language.domain(),
-                &item.kind,
-                item.construct.as_deref(),
-            ),
-            &item.path,
-            None,
-        ));
-        if !item.kind.is_module() {
-            children.push(self.signature(item));
-        }
-        children.extend(self.documentation(item, page, parsed, index));
-        if members {
-            let submodules: Vec<&Item> =
-                item.members.iter().filter(|m| m.kind.is_module()).collect();
-            if !submodules.is_empty() {
-                children.push(field_title("Submodules"));
-                children.push(list(
-                    submodules
-                        .iter()
-                        .map(|m| {
-                            let target = module_page(output, &m.path);
-                            list_item(vec![link(
-                                page,
-                                &target,
-                                None,
-                                vec![code(&m.qualified(self.language.separator()))],
-                            )])
-                        })
-                        .collect(),
-                ));
-            }
-            for member in item.members.iter().filter(|m| !m.kind.is_module()) {
-                children.push(self.item(
-                    member,
-                    level.saturating_add(1),
-                    page,
-                    parsed,
-                    true,
-                    output,
-                    index,
-                ));
-            }
-        }
-        Node::Section(Section {
-            span: None,
-            id: Some(anchor(self.language.domain(), &item.path)),
-            children,
-        })
     }
 
     fn signature(&self, item: &Item) -> Node {
@@ -430,8 +300,20 @@ impl<'a, L: Language> Renderer<'a, L> {
             return Vec::new();
         };
         let get = |text: &str| {
-            let key = key(text, self.origin(item, text).as_ref());
-            parsed.get(&key).cloned().unwrap_or_default()
+            let key = key(
+                &self.syntax_of(item).format,
+                text,
+                self.origin(item, text).as_ref(),
+            );
+            let nodes = parsed.get(&key).cloned().unwrap_or_default();
+            if item.docs_nodes.is_empty() {
+                return nodes;
+            }
+            let (nodes, diagnostics) = put_nodes(nodes, &item.docs_nodes);
+            for d in diagnostics {
+                self.push(d);
+            }
+            nodes
         };
         let mut out = Vec::new();
         if let Some(reason) = &docs.deprecated {
@@ -545,8 +427,6 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 }
 
-/// `item` and the members shown with it: not submodules, which have
-/// pages of their own (their doc comments parsed there, once).
 /// The path of an item's file for an origin: `file` if absolute, or else
 /// joined to the project `root` with `/`, as both are written (a `\\` from
 /// `Path::join` on Windows would mix separators).
@@ -559,12 +439,185 @@ pub(crate) fn origin_path(root: Option<&str>, file: &str) -> String {
     }
 }
 
-fn page_items(item: &Item) -> Vec<&Item> {
+/// The members an auto directive shows with `item`: all but modules,
+/// which have their own.
+fn shown_members(item: &Item) -> impl Iterator<Item = &Item> {
+    item.members.iter().filter(|m| !m.kind.is_module())
+}
+
+/// The items an auto directive of `item` shows, and so places: the item,
+/// and if `members`, its shown members and theirs.
+pub(crate) fn placed_items(item: &Item, members: bool) -> Vec<&Item> {
     let mut out = vec![item];
-    for member in item.members.iter().filter(|m| !m.kind.is_module()) {
-        out.extend(page_items(member));
+    if members {
+        for member in shown_members(item) {
+            out.extend(placed_items(member, true));
+        }
     }
     out
+}
+
+/// `nodes`, a parsed piece of a doc comment, with each placeholder token
+/// ([`lsdocs_apidoc::placeholder`]) in its text replaced by the node
+/// `docs_nodes` records for it: a reference becomes the role node a
+/// written role is (resolved later as one), and the others their doctree
+/// nodes. A block alone in a paragraph replaces the paragraph; one inside
+/// a sentence is shown as written, with a warning. A token whose index has
+/// no node stays as it is.
+pub(crate) fn put_nodes(
+    nodes: Vec<Node>,
+    docs_nodes: &[RecordedNode],
+) -> (Vec<Node>, Vec<Diagnostic>) {
+    let mut diagnostics = Vec::new();
+    let nodes = put(nodes, docs_nodes, &mut diagnostics);
+    (nodes, diagnostics)
+}
+
+fn put(nodes: Vec<Node>, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>) -> Vec<Node> {
+    let mut put_down = Vec::with_capacity(nodes.len());
+    for mut node in nodes {
+        if let Node::Paragraph(p) = &node
+            && let Some(recorded) = lone_block(&p.children, docs_nodes)
+        {
+            put_down.push(block_node(&recorded.node));
+            continue;
+        }
+        if let Node::Text(t) = &node {
+            put_down.extend(split_text(&t.value, docs_nodes, out));
+            continue;
+        }
+        if let Some(children) = node.children_mut() {
+            let taken = std::mem::take(children);
+            *children = put(taken, docs_nodes, out);
+        }
+        put_down.push(node);
+    }
+    put_down
+}
+
+/// The index of the token at the start of `text`, and its length.
+fn token_at(text: &str) -> Option<(usize, usize)> {
+    let rest = text.strip_prefix('\u{E000}')?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    if digits == 0 || !rest[digits..].starts_with('\u{E001}') {
+        return None;
+    }
+    let index = rest[..digits].parse().ok()?;
+    Some((
+        index,
+        '\u{E000}'.len_utf8() + digits + '\u{E001}'.len_utf8(),
+    ))
+}
+
+/// The recorded block node a paragraph holding only its token stands for.
+fn lone_block<'n>(children: &[Node], docs_nodes: &'n [RecordedNode]) -> Option<&'n RecordedNode> {
+    let mut texts = children.iter().filter(|n| match n {
+        Node::Text(t) => !t.value.trim().is_empty(),
+        _ => true,
+    });
+    let (Some(Node::Text(t)), None) = (texts.next(), texts.next()) else {
+        return None;
+    };
+    let value = t.value.trim();
+    let (index, len) = token_at(value)?;
+    let recorded = docs_nodes.get(index)?;
+    (len == value.len() && recorded.node.is_block()).then_some(recorded)
+}
+
+/// `text` with its tokens replaced by their inline nodes.
+fn split_text(text: &str, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('\u{E000}') {
+        plain.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let found = token_at(rest).and_then(|(i, len)| docs_nodes.get(i).map(|r| (r, len)));
+        let Some((recorded, len)) = found else {
+            // Not a token of this doc comment: kept as written.
+            let c = '\u{E000}'.len_utf8();
+            plain.push_str(&rest[..c]);
+            rest = &rest[c..];
+            continue;
+        };
+        rest = &rest[len..];
+        if recorded.node.is_block() {
+            out.push(warning(
+                None,
+                format!(
+                    "in a doc comment: `{}` is a block inside a sentence; shown as written",
+                    recorded.original
+                ),
+            ));
+            plain.push_str(&recorded.original);
+            continue;
+        }
+        if !plain.is_empty() {
+            nodes.push(text_node(&std::mem::take(&mut plain)));
+        }
+        nodes.push(inline_node(&recorded.node));
+    }
+    plain.push_str(rest);
+    if !plain.is_empty() {
+        nodes.push(text_node(&plain));
+    }
+    nodes
+}
+
+/// The doctree form of an inline doc node.
+fn inline_node(node: &DocNode) -> Node {
+    match node {
+        DocNode::Role {
+            domain,
+            role,
+            target,
+            title,
+        } => Node::Role(Role {
+            name: format!("{domain}:{role}"),
+            text: title
+                .as_ref()
+                .map_or_else(|| target.clone(), |t| format!("{t} <{target}>")),
+            children: vec![text_node(title.as_deref().unwrap_or(target))],
+            ..Role::default()
+        }),
+        DocNode::Link { url, title } => Node::Link(Link {
+            url: url.clone(),
+            children: vec![text_node(title.as_deref().unwrap_or(url))],
+            ..Link::default()
+        }),
+        DocNode::Strong { text } => Node::Strong(Strong {
+            children: vec![text_node(text)],
+            ..Strong::default()
+        }),
+        DocNode::Emphasis { text } => Node::Emphasis(Emphasis {
+            children: vec![text_node(text)],
+            ..Emphasis::default()
+        }),
+        DocNode::InlineCode { text } => Node::InlineCode(InlineCode {
+            value: text.clone(),
+            ..InlineCode::default()
+        }),
+        DocNode::CodeBlock { .. } | DocNode::Paragraph { .. } => block_node(node),
+    }
+}
+
+/// The doctree form of a block doc node.
+fn block_node(node: &DocNode) -> Node {
+    match node {
+        DocNode::CodeBlock { language, code } => Node::CodeBlock(CodeBlock {
+            language: language.clone(),
+            value: code.clone(),
+            ..CodeBlock::default()
+        }),
+        DocNode::Paragraph { text } => Node::Paragraph(Paragraph {
+            span: None,
+            children: vec![text_node(text)],
+        }),
+        inline => Node::Paragraph(Paragraph {
+            span: None,
+            children: vec![inline_node(inline)],
+        }),
+    }
 }
 
 /// A located doc comment diagnostic as reported: a parser error is a
@@ -679,26 +732,6 @@ pub(crate) fn code(value: &str) -> Node {
 
 fn text_node(value: &str) -> Node {
     text(value)
-}
-
-fn list(items: Vec<Node>) -> Node {
-    Node::List(List {
-        span: None,
-        ordered: false,
-        start: None,
-        children: items,
-    })
-}
-
-fn list_item(inlines: Vec<Node>) -> Node {
-    Node::ListItem(ListItem {
-        span: None,
-        checked: None,
-        children: vec![Node::Paragraph(Paragraph {
-            span: None,
-            children: inlines,
-        })],
-    })
 }
 
 /// A link from the page `from` to `anchor` on the page `to`.

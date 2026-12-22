@@ -20,4 +20,7 @@ pub mod model;
 
 pub use docstring::{DocStyle, Docs};
 pub use index::{Index, Resolved, anchor};
-pub use model::{Item, ItemKind, Location, Param, ParamKind, Signature, Visibility};
+pub use model::{
+    DocNode, DocSpan, Item, ItemKind, Location, Param, ParamKind, RecordedNode, Signature,
+    Visibility, docs_map_of_lines, placeholder,
+};

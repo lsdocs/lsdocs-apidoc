@@ -11,13 +11,13 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::render::{Renderer, api_item, code, link};
-use crate::{Construct, Language, ScopeKind, State, Vocabulary, warning};
+use crate::{Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, warning};
 
 /// What a directive node of the domain is.
 enum Directive {
     /// Describes a construct by hand.
     Describe(Construct),
-    /// Places a construct's generated documentation.
+    /// Places a construct's extracted documentation.
     Auto(Construct),
     /// Sets the current scope.
     SetScope,
@@ -65,9 +65,43 @@ fn object_scope(c: &DirectiveNode, scope: &[String]) -> Vec<String> {
     }
 }
 
+/// What a page's walk finds: the items it describes and those it places.
+#[derive(Default)]
+struct Found {
+    described: Vec<Described>,
+    placed: Vec<Placement>,
+}
+
 /// The items `document` describes by hand (object directives without
 /// `:noindex:`), with their kinds.
 pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<Described> {
+    walk_page(language, document).described
+}
+
+/// The items `document`'s auto directives place, in page order, each with
+/// the scope it is written in.
+pub(crate) fn placed(language: &impl Language, document: &Document) -> Vec<Placement> {
+    walk_page(language, document).placed
+}
+
+/// Walks `document`'s directives of `language`'s domain, tracking scope.
+fn walk_page(language: &impl Language, document: &Document) -> Found {
+    walk_nodes(language, &document.children, &[])
+}
+
+/// The items a placed doc comment's `nodes` describe and place, its
+/// directives written in the scope of its item, `scope`.
+pub(crate) fn found_in(
+    language: &impl Language,
+    nodes: &[Node],
+    scope: &[String],
+) -> (Vec<Described>, Vec<Placement>) {
+    let found = walk_nodes(language, nodes, scope);
+    (found.described, found.placed)
+}
+
+/// Walks `nodes`, in `scope`, for `language`'s directives.
+fn walk_nodes(language: &impl Language, nodes: &[Node], scope: &[String]) -> Found {
     /// `enclosing` is the item whose content `nodes` are (empty on the
     /// page itself): a scope construct in it is named inside it.
     fn walk(
@@ -76,7 +110,7 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
         nodes: &[Node],
         scope: &mut Vec<String>,
         enclosing: &[String],
-        out: &mut Vec<Described>,
+        out: &mut Found,
     ) {
         for node in nodes {
             let Node::Directive(c) = node else {
@@ -90,7 +124,8 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                 Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
                     let named = nested_name(enclosing, argument(c));
                     if !flag(c, "noindex") {
-                        out.push((named.clone(), construct.kind, Some(construct.name)));
+                        out.described
+                            .push((named.clone(), construct.kind, Some(construct.name)));
                     }
                     if c.children.is_empty() {
                         *scope = named;
@@ -107,7 +142,7 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                 }
                 Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Page => {
                     if !flag(c, "noindex") {
-                        out.push((
+                        out.described.push((
                             vec![argument(c).to_owned()],
                             construct.kind,
                             Some(construct.name),
@@ -120,7 +155,7 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                     match language.describe(&construct, argument(c), &outer) {
                         Some(item) => {
                             if !flag(c, "noindex") {
-                                out.push((
+                                out.described.push((
                                     item.path.clone(),
                                     item.kind.clone(),
                                     item.construct.clone(),
@@ -139,19 +174,28 @@ pub(crate) fn described(language: &impl Language, document: &Document) -> Vec<De
                         None => walk(language, vocabulary, &c.children, scope, enclosing, out),
                     }
                 }
-                Some(Directive::Auto(_)) => {}
+                Some(Directive::Auto(construct)) => {
+                    out.placed.push(Placement {
+                        domain: language.domain().to_owned(),
+                        name: argument(c).to_owned(),
+                        construct: construct.name,
+                        scope: scope.clone(),
+                        members: !flag(c, "no-members"),
+                        span: Opaque(c.span),
+                    });
+                }
                 None => walk(language, vocabulary, &c.children, scope, enclosing, out),
             }
         }
     }
     let vocabulary = language.vocabulary();
-    let mut out = Vec::new();
+    let mut out = Found::default();
     walk(
         language,
         &vocabulary,
-        &document.children,
-        &mut Vec::new(),
-        &[],
+        nodes,
+        &mut scope.to_vec(),
+        scope,
         &mut out,
     );
     out
@@ -168,7 +212,10 @@ fn nested_name(enclosing: &[String], argument: &str) -> Vec<String> {
         .collect()
 }
 
-/// Expands the domain's directives in `document` and resolves its roles.
+/// Expands the domain's directives in `document`: object and module
+/// directives, and each auto directive, rendered from the extracted items
+/// with the doc comments `generate` parsed for this page; the directives
+/// in those doc comments are expanded in turn.
 pub(crate) async fn expand_page<L: Language>(
     language: &L,
     state: &State,
@@ -177,87 +224,185 @@ pub(crate) async fn expand_page<L: Language>(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let page = document.source.clone();
-    // Object and module directives, with `auto` left as placeholders.
+    let parsed = state.parsed_for(&page);
     let children = std::mem::take(&mut document.children);
-    let vocabulary = language.vocabulary();
-    document.children = expand(
+    let mut walk = Expansion {
         language,
-        &vocabulary,
-        children,
-        &mut Vec::new(),
-        &[],
-        diagnostics,
-    );
-    // Each `auto`, rendered from the generated items.
-    let mut autos = Vec::new();
-    collect_autos(language.domain(), &document.children, &mut autos);
-    let mut rendered = Vec::new();
-    for (name, members, span, scope, construct) in autos {
-        let path = split_name(&name);
-        let found = state.item(language.domain(), &path).or_else(|| {
-            match state
-                .index
-                .0
-                .resolve(language.domain(), &name, &scope, &|_| true)
-            {
-                Resolved::Found(entry) => state.item(language.domain(), &entry.path),
-                _ => None,
-            }
-        });
-        let wanted = vocabulary.construct(&construct);
-        // The first construct of a kind is its generic one: it takes any
-        // item of that kind (`auto-method` a class method); a finer one
-        // takes only its own construct, or an item no finer than its kind.
-        let generic = |wanted: &Construct| {
-            vocabulary
-                .constructs
-                .iter()
-                .find(|c| c.kind == wanted.kind)
-                .is_some_and(|c| c.name == wanted.name)
-        };
-        let fits = |item: &Item| match (&item.construct, wanted) {
-            (_, None) => true,
-            (Some(made), Some(wanted)) => {
-                *made == wanted.name || (item.kind == wanted.kind && generic(wanted))
-            }
-            (None, Some(wanted)) => item.kind == wanted.kind,
-        };
-        match found {
-            Some(item) if !fits(item) => {
-                let is = item
-                    .construct
-                    .clone()
-                    .unwrap_or_else(|| item.kind.label().to_owned());
-                diagnostics.push(warning(
-                    span,
-                    format!(
-                        "{}:auto-{construct}: {name:?} is {} {is}, not {} {construct}",
-                        language.domain(),
-                        crate::article(&is),
-                        crate::article(&construct),
-                    ),
-                ));
-                rendered.push(Vec::new());
-            }
-            Some(item) => {
-                rendered.push(renderer.auto(item, members, &page, &state.index.0).await);
-            }
-            None => {
-                diagnostics.push(warning(
-                    span,
-                    format!(
-                        "{}:auto-{construct}: no item named {name:?}",
-                        language.domain()
-                    ),
-                ));
-                rendered.push(Vec::new());
-            }
-        }
-    }
+        vocabulary: language.vocabulary(),
+        state,
+        renderer,
+        parsed,
+        page: &page,
+        showing: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    document.children = walk.nodes(children, Vec::new()).await;
+    diagnostics.append(&mut walk.diagnostics);
     diagnostics.extend(renderer.take_diagnostics());
-    let mut rendered = rendered.into_iter();
-    let children = std::mem::take(&mut document.children);
-    document.children = replace_autos(language.domain(), children, &mut rendered);
+}
+
+/// One page's expansion.
+struct Expansion<'a, L: Language> {
+    language: &'a L,
+    vocabulary: Vocabulary,
+    state: &'a State,
+    renderer: &'a Renderer<'a, L>,
+    /// The doc comments parsed for the page: by `generate`, and here
+    /// what it did not parse.
+    parsed: crate::render::Parsed,
+    page: &'a str,
+    /// The items whose blocks are being expanded, outermost first: one a
+    /// doc comment places inside itself is not shown again.
+    showing: Vec<Vec<String>>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl<L: Language> Expansion<'_, L> {
+    /// `nodes`, in `scope`, expanded.
+    fn nodes(
+        &mut self,
+        nodes: Vec<Node>,
+        scope: Vec<String>,
+    ) -> lsdocs_plugin_sdk::BoxFuture<'_, Vec<Node>> {
+        Box::pin(async move {
+            let language = self.language;
+            let domain = language.domain();
+            let mut inner = scope.clone();
+            let nodes = expand(
+                language,
+                &self.vocabulary,
+                nodes,
+                &mut inner,
+                &scope,
+                &mut self.diagnostics,
+            );
+            let mut autos = Vec::new();
+            collect_autos(domain, &nodes, &mut autos);
+            let mut rendered = Vec::new();
+            for (name, members, span, scope, construct) in autos {
+                match find_auto(
+                    self.state,
+                    &self.vocabulary,
+                    domain,
+                    &name,
+                    &scope,
+                    &construct,
+                ) {
+                    Err(AutoMiss::WrongConstruct(is)) => {
+                        self.diagnostics.push(warning(
+                            span,
+                            format!(
+                                "{domain}:auto-{construct}: {name:?} is {} {is}, not {} {construct}",
+                                crate::article(&is),
+                                crate::article(&construct),
+                            ),
+                        ));
+                        rendered.push(Vec::new());
+                    }
+                    Err(AutoMiss::NoItem) => {
+                        self.diagnostics.push(warning(
+                            span,
+                            format!("{domain}:auto-{construct}: no item named {name:?}"),
+                        ));
+                        rendered.push(Vec::new());
+                    }
+                    // Placed inside its own doc comment: `generate` warned.
+                    Ok(item) if self.showing.contains(&item.path) => rendered.push(Vec::new()),
+                    Ok(item) => {
+                        let more = self
+                            .renderer
+                            .parse_docs(&[item], members, self.page, &self.parsed)
+                            .await;
+                        self.parsed.extend(more);
+                        let block = self.renderer.auto(
+                            item,
+                            members,
+                            self.page,
+                            &self.state.index.0,
+                            &self.parsed,
+                        );
+                        // The item and the members it shows: one placed
+                        // inside its own doc comment is not shown again.
+                        let shown: Vec<Vec<String>> = crate::render::placed_items(item, members)
+                            .iter()
+                            .map(|i| i.path.clone())
+                            .collect();
+                        let depth = self.showing.len();
+                        self.showing.extend(shown);
+                        let from = self.diagnostics.len();
+                        let expanded = self.nodes(block, item.path.clone()).await;
+                        // Spans of directives in a doc comment are its
+                        // text's, not the page's.
+                        for d in &mut self.diagnostics[from..] {
+                            d.span = None;
+                        }
+                        self.showing.truncate(depth);
+                        rendered.push(expanded);
+                    }
+                }
+            }
+            let mut rendered = rendered.into_iter();
+            replace_autos(domain, nodes, &mut rendered)
+        })
+    }
+}
+
+/// Why an auto directive places nothing.
+pub(crate) enum AutoMiss {
+    /// No extracted item has the name.
+    NoItem,
+    /// The item is another construct: this one (or its kind's label).
+    WrongConstruct(String),
+}
+
+/// The extracted item of `domain` an auto directive of `construct` names
+/// `name` in `scope`: at that path, else resolved in the scope. It must
+/// fit the construct: the first construct of a kind is its generic one
+/// and takes any item of that kind (`auto-method` a class method); a
+/// finer one takes only its own construct, or an item no finer than its
+/// kind.
+pub(crate) fn find_auto<'s>(
+    state: &'s State,
+    vocabulary: &Vocabulary,
+    domain: &str,
+    name: &str,
+    scope: &[String],
+    construct: &str,
+) -> Result<&'s Item, AutoMiss> {
+    let path = split_name(name);
+    let item = state
+        .item(domain, &path)
+        .or_else(
+            || match state.extracted.0.resolve(domain, name, scope, &|_| true) {
+                Resolved::Found(entry) => state.item(domain, &entry.path),
+                _ => None,
+            },
+        )
+        .ok_or(AutoMiss::NoItem)?;
+    let wanted = vocabulary.construct(construct);
+    let generic = |wanted: &Construct| {
+        vocabulary
+            .constructs
+            .iter()
+            .find(|c| c.kind == wanted.kind)
+            .is_some_and(|c| c.name == wanted.name)
+    };
+    let fits = match (&item.construct, wanted) {
+        (_, None) => true,
+        (Some(made), Some(wanted)) => {
+            *made == wanted.name || (item.kind == wanted.kind && generic(wanted))
+        }
+        (None, Some(wanted)) => item.kind == wanted.kind,
+    };
+    if fits {
+        Ok(item)
+    } else {
+        Err(AutoMiss::WrongConstruct(
+            item.construct
+                .clone()
+                .unwrap_or_else(|| item.kind.label().to_owned()),
+        ))
+    }
 }
 
 /// Resolves `language`'s references in `document`, each in the scope it
@@ -318,15 +463,34 @@ fn expand(
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
         let Node::Directive(c) = &mut node else {
+            // A placed item's block: its doc comment is in its scope.
+            let item_scope = match &node {
+                // Of any domain: `generate` scopes them the same way.
+                Node::Custom(c) if c.kind == "api-item" => c
+                    .attrs
+                    .get("scope")
+                    .and_then(|s| serde_json::from_value::<Vec<String>>(s.clone()).ok()),
+                _ => None,
+            };
             if let Some(children) = node.children_mut() {
-                let expanded = expand(
-                    language,
-                    vocabulary,
-                    std::mem::take(children),
-                    scope,
-                    enclosing,
-                    diagnostics,
-                );
+                let expanded = match item_scope {
+                    Some(item) => expand(
+                        language,
+                        vocabulary,
+                        std::mem::take(children),
+                        &mut item.clone(),
+                        &item,
+                        diagnostics,
+                    ),
+                    None => expand(
+                        language,
+                        vocabulary,
+                        std::mem::take(children),
+                        scope,
+                        enclosing,
+                        diagnostics,
+                    ),
+                };
                 *children = expanded;
             }
             out.push(node);

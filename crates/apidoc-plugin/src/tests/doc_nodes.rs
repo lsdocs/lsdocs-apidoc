@@ -1,0 +1,147 @@
+//! A language's own comment constructs, as nodes at their tokens.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use lsdocs_apidoc::placeholder;
+use lsdocs_plugin_sdk::doctree::{Node, plain_text};
+use serde_json::{Value, json};
+
+use super::{block, build, build_run, links, lint};
+
+/// The module `pkg` with `helper` and `f`, whose doc comment is `docs`
+/// with `nodes` at its tokens.
+fn items_with(docs: &str, nodes: Value) -> Value {
+    json!([{
+        "kind": "module",
+        "path": ["pkg"],
+        "members": [
+            {"kind": "function", "path": ["pkg", "helper"]},
+            {"kind": "function", "path": ["pkg", "f"], "docs": docs, "docs_nodes": nodes},
+        ]
+    }])
+}
+
+const PLACE: &str = "```{fk:auto-function} pkg.f\n```\n\n```{fk:auto-function} pkg.helper\n```\n";
+
+fn code_block(original: &str) -> Value {
+    json!([{
+        "node": {"kind": "code-block", "language": "c", "code": "int x;"},
+        "original": original,
+    }])
+}
+
+#[tokio::test]
+async fn role_token_resolves_like_a_written_role() {
+    let docs = format!("Calls {}.", placeholder(0));
+    let nodes = json!([{
+        "node": {"kind": "role", "domain": "fk", "role": "func", "target": "helper"},
+        "original": "{@link helper}",
+    }]);
+    let out = build(
+        &[("guide.md", PLACE)],
+        json!({"items": items_with(&docs, nodes)}),
+    )
+    .await;
+    let (guide, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let f = block(guide, "fk.pkg.f");
+    // Resolved from the item's scope, with `()` as a written role has.
+    assert_eq!(links(f.children()), ["helper() -> #fk.pkg.helper"]);
+}
+
+#[tokio::test]
+async fn code_block_token_replaces_its_paragraph() {
+    let docs = format!("Before.\n\n{}\n\nAfter.", placeholder(0));
+    let out = build(
+        &[("guide.md", PLACE)],
+        json!({"items": items_with(&docs, code_block("\\code int x; \\endcode"))}),
+    )
+    .await;
+    let (guide, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let f = block(guide, "fk.pkg.f");
+    let codes: Vec<(Option<&str>, &str)> = f
+        .descendants()
+        .filter_map(|n| match n {
+            Node::CodeBlock(c) if c.value == "int x;" => {
+                Some((c.language.as_deref(), c.value.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes, [(Some("c"), "int x;")]);
+    let paragraphs: Vec<String> = f
+        .descendants()
+        .filter_map(|n| match n {
+            Node::Paragraph(p) => Some(plain_text(&p.children)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paragraphs, ["Before.", "After."]);
+}
+
+#[tokio::test]
+async fn block_node_inside_a_sentence_keeps_its_text() {
+    let docs = format!("See {} here.", placeholder(0));
+    let out = build(
+        &[("guide.md", PLACE)],
+        json!({"items": items_with(&docs, code_block("\\code x\\endcode"))}),
+    )
+    .await;
+    let (guide, diagnostics) = &out[0];
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].message.contains("\\code x\\endcode"),
+        "{diagnostics:?}"
+    );
+    let text = plain_text(block(guide, "fk.pkg.f").children());
+    assert!(text.contains("See \\code x\\endcode here."), "{text}");
+}
+
+#[tokio::test]
+async fn token_with_unknown_index_stays_text() {
+    let docs = format!("Odd {} and \u{E000}x.", placeholder(5));
+    let out = build(
+        &[("guide.md", PLACE)],
+        json!({"items": items_with(&docs, json!([]))}),
+    )
+    .await;
+    let (guide, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let text = plain_text(block(guide, "fk.pkg.f").children());
+    assert!(
+        text.contains(&format!("Odd {} and \u{E000}x.", placeholder(5))),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn diagnostic_after_a_token_points_into_the_source() {
+    // Written `See {@link helper} and see:fk:func:`helper`.` at byte 100.
+    let token = placeholder(0);
+    let docs = format!("See {token} and see:fk:func:`helper`.");
+    let t = u32::try_from(token.len()).unwrap();
+    let after = u32::try_from(docs.len()).unwrap() - (4 + t);
+    let map = json!([
+        {"text": [0, 4], "source": [100, 104]},
+        {"text": [4, 4 + t], "source": [104, 118]},
+        {"text": [4 + t, 4 + t + after], "source": [118, 118 + after]},
+    ]);
+    let nodes = json!([{
+        "node": {"kind": "role", "domain": "fk", "role": "func", "target": "helper"},
+        "original": "{@link helper}",
+    }]);
+    let mut items = items_with(&docs, nodes);
+    items[0]["members"][1]["docs_map"] = map;
+    items[0]["members"][1]["location"] = json!({"file": "src/pkg.fk", "line": 1});
+    let out = build_run(
+        &[("guide.md", PLACE)],
+        json!({"items": items, "doc_format": "rst"}),
+    )
+    .await;
+    let found = lint(&out);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "role-glued-to-text");
+    // `:` after `see`, 8 bytes into ` and see:...`, which starts at 118.
+    assert_eq!(found[0].2, 118 + 8);
+}

@@ -1,6 +1,6 @@
 [package]
 name = "lsdocs-apidoc-plugin"
-description = "The lsdocs plugin side of API documentation: generated pages, domain directives and roles, for language packages to build on."
+description = "The lsdocs plugin side of API documentation: extraction, domain directives and roles, for language packages to build on."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,10 @@ workspace = true
 [dependencies]
 lsdocs-apidoc.workspace = true
 lsdocs-plugin-sdk.workspace = true
+rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
 lsdocs-parser-markdown.workspace = true

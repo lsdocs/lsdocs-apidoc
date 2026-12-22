@@ -244,6 +244,117 @@ pub struct Signature {
     pub text: Option<String>,
 }
 
+/// A run of doc comment text and the bytes of the source file it was
+/// taken from: `[start, end)` in each, end exclusive. Where the two runs
+/// have the same length, each byte maps to its own; else (a placeholder
+/// standing for a longer construct) the whole run maps to the whole
+/// construct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocSpan {
+    /// Byte offsets in the doc comment text.
+    pub text: [u32; 2],
+    /// Byte offsets in the source file.
+    pub source: [u32; 2],
+}
+
+/// A map for `docs` whose lines start at `line_starts` in the source, each
+/// line taken whole: one pair per line, of the line's length (a trailing
+/// `\r` left out). Lines past `line_starts` are not mapped.
+pub fn docs_map_of_lines(docs: &str, line_starts: &[u32]) -> Vec<DocSpan> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    for (line, &start) in docs.split('\n').zip(line_starts) {
+        let len = line.strip_suffix('\r').unwrap_or(line).len();
+        if let (Ok(t), Ok(n)) = (u32::try_from(at), u32::try_from(len)) {
+            out.push(DocSpan {
+                text: [t, t + n],
+                source: [start, start + n],
+            });
+        }
+        at += line.len() + 1;
+    }
+    out
+}
+
+/// The placeholder for node `i` in a doc comment: private-use characters
+/// every markup parser keeps as text.
+pub fn placeholder(i: usize) -> String {
+    format!("\u{E000}{i}\u{E001}")
+}
+
+/// A node a doc comment's placeholder stands for, in no markup: what the
+/// language's comment construct means.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum DocNode {
+    /// A reference to an item, resolved as a role written by hand.
+    Role {
+        /// The domain: `ts`, `rs`, `cpp`.
+        domain: String,
+        /// The role: `obj`.
+        role: String,
+        /// The target, as written.
+        target: String,
+        /// The text shown, if the construct gives one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// A link to a URL.
+    Link {
+        /// Where it goes.
+        url: String,
+        /// The text shown, if the construct gives one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// A block of code.
+    CodeBlock {
+        /// Its language, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        /// The code.
+        code: String,
+    },
+    /// Strong text.
+    Strong {
+        /// The text.
+        text: String,
+    },
+    /// Emphasized text.
+    Emphasis {
+        /// The text.
+        text: String,
+    },
+    /// Inline code.
+    InlineCode {
+        /// The code.
+        text: String,
+    },
+    /// A paragraph of plain text (a re-export note).
+    Paragraph {
+        /// The text.
+        text: String,
+    },
+}
+
+impl DocNode {
+    /// Whether it is a block (it replaces the paragraph its placeholder
+    /// stands alone in) rather than inline.
+    pub fn is_block(&self) -> bool {
+        matches!(self, Self::CodeBlock { .. } | Self::Paragraph { .. })
+    }
+}
+
+/// A [`DocNode`] and the construct's text as written (`{@link Foo}`),
+/// for where the node cannot go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedNode {
+    /// The node.
+    pub node: DocNode,
+    /// The construct as written in the comment.
+    pub original: String,
+}
+
 /// Something documented: a module, a type, a function, a field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
@@ -281,12 +392,18 @@ pub struct Item {
     /// markup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<String>,
-    /// Where each line of `docs` starts in `location`'s file: the byte
-    /// offset of the line's first kept character (after the comment
-    /// markers and indentation the extractor removed). Empty when unknown;
+    /// Where `docs` comes from in `location`'s file: pairs of a run of
+    /// `docs` and the bytes of the file it was taken from (see
+    /// [`DocSpan`]), sorted and not overlapping. Empty when unknown;
     /// findings in the doc comment are then not reported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub docs_lines: Vec<u32>,
+    pub docs_map: Vec<DocSpan>,
+    /// The nodes the placeholders in `docs` stand for: the language's own
+    /// comment constructs no markup parses (a `{@link}`, an intra-doc
+    /// link, a Doxygen `\code` block). Index `i` is the node of
+    /// [`placeholder`]`(i)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub docs_nodes: Vec<RecordedNode>,
     /// Where it is defined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<Location>,
@@ -316,7 +433,8 @@ impl Item {
             bases: Vec::new(),
             visibility: Visibility::Public,
             docs: None,
-            docs_lines: Vec::new(),
+            docs_map: Vec::new(),
+            docs_nodes: Vec::new(),
             location: None,
             reexport_of: None,
             extra: BTreeMap::new(),
@@ -349,6 +467,77 @@ impl Item {
         for member in &mut self.members {
             member.retain(keep);
         }
+    }
+}
+
+#[cfg(test)]
+mod doc_node_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn doc_node_round_trips_through_json() {
+        let node = DocNode::Role {
+            domain: "ts".into(),
+            role: "obj".into(),
+            target: "Foo".into(),
+            title: None,
+        };
+        let json = serde_json::to_value(&node).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "role", "domain": "ts", "role": "obj", "target": "Foo"})
+        );
+        assert_eq!(serde_json::from_value::<DocNode>(json).unwrap(), node);
+        for node in [
+            DocNode::Link {
+                url: "https://x".into(),
+                title: Some("x".into()),
+            },
+            DocNode::CodeBlock {
+                language: Some("c".into()),
+                code: "int x;".into(),
+            },
+            DocNode::Strong { text: "s".into() },
+            DocNode::Emphasis { text: "e".into() },
+            DocNode::InlineCode { text: "c".into() },
+            DocNode::Paragraph { text: "p".into() },
+        ] {
+            let json = serde_json::to_value(&node).unwrap();
+            assert_eq!(serde_json::from_value::<DocNode>(json).unwrap(), node);
+        }
+        assert_eq!(
+            serde_json::to_value(DocNode::Strong { text: "s".into() }).unwrap(),
+            serde_json::json!({"kind": "strong", "text": "s"})
+        );
+    }
+
+    #[test]
+    fn placeholder_names_its_index() {
+        assert_eq!(placeholder(12), "\u{E000}12\u{E001}");
+    }
+
+    #[test]
+    fn block_nodes() {
+        assert!(DocNode::Paragraph { text: "x".into() }.is_block());
+        assert!(!DocNode::Strong { text: "x".into() }.is_block());
+    }
+
+    #[test]
+    fn map_of_lines_pairs_each_line() {
+        assert_eq!(
+            docs_map_of_lines("ab\ncde", &[10, 20]),
+            [
+                DocSpan {
+                    text: [0, 2],
+                    source: [10, 12]
+                },
+                DocSpan {
+                    text: [3, 6],
+                    source: [20, 23]
+                },
+            ]
+        );
     }
 }
 

@@ -10,25 +10,25 @@
 //! top-level item names its domain), one set of hooks and one index. Each
 //! language keeps its own domain, directives, roles and pages; an item
 //! may also be another domain's by [`Family::also_in`] (a C++ function
-//! with C linkage is `c`'s too). The plugin:
+//! with C linkage is `c`'s too). The plugin generates no pages: API docs
+//! are written by hand, and the plugin:
 //!
-//! - **generates pages** (the hook `generate`): one per module,
-//!   under `output` (default `api/<domain>`), each item a section with its
-//!   signature and its doc comment, plus an index page listing the
-//!   modules. In a plugin of several languages, a domain without items
-//!   has no pages, not even an index page. Doc comments are split into sections by
-//!   [`lsdocs_apidoc::docstring`] and their text parsed by the project's
-//!   parser for the language's doc markup (`host/parse`), so Markdown or
-//!   reStructuredText in a docstring becomes real document nodes;
+//! - **extracts the items** and serves them to the pages that place them:
+//!   `.. <domain>:auto-<construct>:: name` shows an item's signature and
+//!   doc comment (and its members, unless `:no-members:`). Doc comments
+//!   are split into sections by [`lsdocs_apidoc::docstring`] and their
+//!   text parsed by the project's parser for the doc markup
+//!   (`host/parse`), so Markdown or reStructuredText in a docstring
+//!   becomes real document nodes;
 //! - **declares the domain's directives and roles** (syntax extensions),
 //!   all from the language's [`Vocabulary`] and nothing else: for each
 //!   construct, `.. <domain>:<construct>:: signature` describes one by
 //!   hand (`py:class-method`, `cpp:namespace`; its content may hold the
 //!   constructs inside it) and `.. <domain>:auto-<construct>:: name`
-//!   places a generated item of that construct in a hand-written page; the
+//!   places an extracted item of that construct in a page; the
 //!   scope directive (`current-module`) sets the current scope without
 //!   describing anything; `` :<domain>:<role>:`name` `` links to an item,
-//!   generated or described by hand (`~name` shows only the last part;
+//!   placed or described by hand (`~name` shows only the last part;
 //!   `text <name>` gives the text; an untitled reference to a function,
 //!   method or constructor shows `()` after its name if its role takes
 //!   one of those, whatever else it takes, so `obj` never does and a
@@ -39,45 +39,59 @@
 //!   content is the scope of that content only; without content, the
 //!   current scope until the next. A page construct (a header) is
 //!   documented but qualifies no name;
-//! - **resolves references** with an index of every item: names resolve
-//!   in the scope they are written in, then as the end of one qualified
+//! - **resolves references** with an index of the items pages describe or
+//!   place (an item no page shows is no link target): names resolve in
+//!   the scope they are written in, then as the end of one qualified
 //!   name; a role takes the object types its vocabulary says. A reference
 //!   this domain lacks tries the fallback domains in order (`cpp` falls
-//!   back to `c`), which are domains of the same plugin, on written and
-//!   generated pages alike. Item anchors are
+//!   back to `c`), which are domains of the same plugin, in pages and
+//!   placed doc comments alike. Item anchors are
 //!   `<domain>.<qualified name>`, so `ref` and links by anchor work too.
 //!
 //! Settings every language package takes (besides its own, e.g. paths):
 //!
 //! | Option | Default | Meaning |
 //! |---|---|---|
-//! | `output` | `"api/<domain>"` | Where generated pages go, under the source directory. |
 //! | `private` | `false` | Document private items too. |
-//! | `title` | `"<Language> API"` | The title of the index page. |
 //! | `doc_format` | the language's | The extension of the parser for doc comments (`md`, `rst`). |
-//! | `doc_style` | `"auto"` | Docstring sections: `auto`, `plain`, `google`, `numpy`, `sphinx`, `tags`, `headings`. |
-//! | `generate` | `true` | Generate pages (off: only the directives and roles). |
+//! | `doc_style` | the language's | Docstring sections: `plain`, `google`, `numpy`, `sphinx`, `tags`, `headings`. |
 //! | `primary` | `false` | Also take the domain's roles without their prefix (`:func:` for `:py:func:`), as Sphinx's `primary_domain` does. In a plugin of several languages, the domain whose roles they are (`"cpp"`). |
 //!
-//! In a plugin of several languages, `output` and `title` are set per
-//! domain, in a table named after it (`[cpp]` with `output = "api/cxx"`);
-//! each domain's pages default to `api/<domain>`.
+//! `doc_format` and `doc_style` may also be set per path, on a table entry
+//! of the package's entries setting ([`Language::entries_option`], such as
+//! `paths = [{ path = "src/legacy", doc_style = "numpy" }]`): a doc comment
+//! takes each from the longest entry path holding its file, else the
+//! plugin-wide setting, else the language's default.
+//!
+//! The extraction runs in the background: the first hook of a session
+//! (`collect`, or `generate` if no page has a directive) starts
+//! [`Family::extract`] on a blocking thread, and the hooks wait for it.
+//! It is kept for the session, and `generate` extracts again when a file
+//! it read has changed. The plugin caches it in its stash
+//! (`extract.msgpack`), keyed by the plugin's version, its settings and
+//! [`Family::cache_key`], with a digest of every file read: the next
+//! session loads it while all of those are the same. An extractor
+//! reports progress through [`Run::progress`] (the host logs it at debug)
+//! and stops once [`Run::cancelled`]: `shutdown` cancels it, and nothing
+//! a cancelled extraction returns is kept.
 //!
 //! Its hooks, referenced as `apidoc-<name>/<id>` (`<name>` is the domain
 //! for one language):
 //!
-//! - `collect` (document, `generate`, priority 300): the items each page describes by
-//!   hand (object and module directives), to the collection
-//!   `apidoc-<name>-described`. Sent only pages with one of those
-//!   directives.
-//! - `generate` (project, `generate`): the index of every item and the
-//!   generated items, to the collection `apidoc-<name>-index`; a
-//!   `link-targets` entry for every item, generated or described by hand
-//!   (domain, object type, qualified name, page and anchor), so the
-//!   site's resolver (transform-links) and inventories find them; a
-//!   `link-roles` entry for every role (the object types it takes and the
-//!   domains it searches, in order), so the resolver knows what the
-//!   domain's references mean; and the generated pages (`documents`).
+//! - `collect` (document, `generate`, priority 300): the items each page
+//!   describes by hand (object and module directives), to the collection
+//!   `apidoc-<name>-described`, and those its auto directives place, with
+//!   the scope each is written in, to `apidoc-<name>-placed`. Sent only
+//!   pages with one of the domains' directives.
+//! - `generate` (project, `generate`): the extracted items and the index
+//!   of the items pages describe or place, to the collection
+//!   `apidoc-<name>-index`. An item placed twice belongs to the first
+//!   page placing it (a warning on the later one). A `link-targets` entry
+//!   for every indexed item (domain, object type, qualified name, page
+//!   and anchor), so the site's resolver (transform-links) and
+//!   inventories find them; a `link-roles` entry for every role (the
+//!   object types it takes and the domains it searches, in order), so the
+//!   resolver knows what the domain's references mean.
 //! - `apply` (document, `edit`, priority 300): expands every domain's
 //!   directives, then resolves every domain's roles, each in the scopes
 //!   its own domain writes, so a doc comment any auto directive placed
@@ -88,30 +102,34 @@
 //!   `pending_reference` (domain, role, target, scope), for the site's
 //!   resolver to look up in `link-targets` (inventories of other sites).
 //!
-//! `collect` and `generate` run in `generate`: they bring in content, so
-//! every later hook sees the generated pages. Every language plugin's
-//! `collect` (at 300) runs before any `generate` (at 500), so none indexes
-//! another's generated pages. `apply` runs in `edit`, so every language
-//! plugin's pages exist before any plugin's `apply` (a Python docstring
-//! may name a C function); it writes the links, pending references and
-//! object targets that transform-links and ext-ref read later in that
-//! stage, so it runs early (at 300).
+//! `collect` and `generate` run in `generate`, `collect` (at 300) before
+//! `generate` (at 500). `apply` runs in `edit`, after every plugin's
+//! `generate`, so every language plugin's index is there (a Python
+//! docstring may name a C function); it writes the links, pending
+//! references and object targets that transform-links and ext-ref read
+//! later in that stage, so it runs early (at 300).
 
 mod domain;
+mod extraction;
 mod family;
 mod render;
+mod stash_cache;
+mod syntax;
 #[cfg(test)]
 mod tests;
 mod vocabulary;
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
+use extraction::Extractor;
+pub use extraction::Run;
 pub use family::{Family, Single, family_problems, family_syntax};
 pub use lsdocs_apidoc;
 use lsdocs_apidoc::index::Entry;
 use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind, Param, ParamKind, Signature, Visibility};
-use lsdocs_plugin_sdk::doctree::{Document, LinkTarget};
+use lsdocs_plugin_sdk::doctree::{Document, LinkTarget, Node};
 use lsdocs_plugin_sdk::hooks::{
     Collection, DocumentOutput, Hook, InspectDocument, Priority, ProjectOutput, Rewrite,
     RewriteDocument, RunProject,
@@ -149,9 +167,17 @@ pub trait Language: Send + Sync + 'static {
         "md"
     }
 
-    /// The docstring convention its comments usually follow.
+    /// The docstring convention its comments usually follow: `plain`
+    /// unless the language says otherwise.
     fn doc_style(&self) -> DocStyle {
-        DocStyle::Auto
+        DocStyle::Plain
+    }
+
+    /// The setting listing what to extract (`paths`, `crates`): its table
+    /// entries may set `doc_format` and `doc_style` for the files under
+    /// their `path`, over the plugin-wide settings.
+    fn entries_option(&self) -> &str {
+        "paths"
     }
 
     /// The settings the package reads itself (`paths`, ...), besides the
@@ -164,8 +190,19 @@ pub trait Language: Send + Sync + 'static {
     /// Extracts the API: the top-level items (usually modules), the files
     /// read, and problems found. `options` are the plugin's settings, as
     /// its settings file has them; `root` is the project directory, which
-    /// relative paths start from.
-    fn extract(&self, options: &Value, root: &Path) -> Result<Extracted, String>;
+    /// relative paths start from. It runs on a blocking thread, once per
+    /// session unless a file read changes, when the first hook needs it;
+    /// it reports progress through `run` and returns `Err` once
+    /// [`Run::cancelled`] is set (checked between files).
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String>;
+
+    /// What the extraction depends on besides the plugin's version, its
+    /// settings and the files read, such as a toolchain's version: the
+    /// extraction cached in the stash is used only while it is the same.
+    /// Empty by default.
+    fn cache_key(&self) -> String {
+        String::new()
+    }
 
     /// An item's signature, as shown above its documentation.
     fn signature(&self, item: &Item) -> String {
@@ -202,42 +239,22 @@ pub struct Extracted {
 pub const FRAMEWORK_SETTINGS: &[(&str, lsdocs_plugin_sdk::config::Kind)] = {
     use lsdocs_plugin_sdk::config::Kind;
     &[
-        ("output", Kind::String),
         ("private", Kind::Bool),
-        ("title", Kind::String),
         ("doc_format", Kind::String),
         ("doc_style", Kind::String),
-        ("generate", Kind::Bool),
         ("primary", Kind::Bool),
     ]
 };
 
 /// The options every language package takes.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Options {
-    pub output: Option<String>,
     pub private: bool,
-    pub title: Option<String>,
     pub doc_format: Option<String>,
     pub doc_style: Option<DocStyle>,
-    pub generate: bool,
     /// Read by [`family::primary`]: a flag, or a domain name.
     pub primary: Value,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            output: None,
-            private: false,
-            title: None,
-            doc_format: None,
-            doc_style: None,
-            generate: true,
-            primary: Value::Null,
-        }
-    }
 }
 
 impl Options {
@@ -261,18 +278,40 @@ impl<T> Shaped for Opaque<T> {
     }
 }
 
-/// What the plugin knows after generating, for `apply`: the one entry of
+/// What the plugin knows after `generate`, for `apply`: the one entry of
 /// the collection `apidoc-<name>-index`, written by `generate`.
 #[derive(Debug, Default, Serialize, Deserialize, Shape)]
 pub(crate) struct State {
-    /// Every item, generated or described by hand.
+    /// The items roles resolve to: those described by hand and those an
+    /// auto directive places, each at its page.
     pub index: Opaque<Index>,
-    /// The generated items (top-level, each with its members), for `auto`.
+    /// Every extracted item, with no page or anchor: where an auto
+    /// directive's name is looked up, in its scope.
+    pub extracted: Opaque<Index>,
+    /// The extracted items (top-level, each with its members), for `auto`.
     pub items: Opaque<Vec<Item>>,
+    /// The doc comment syntax of each file an extracted item is in, keyed
+    /// by [`syntax::file_key`].
+    pub syntax: Opaque<BTreeMap<String, syntax::FileSyntax>>,
+    /// The placed doc comments, parsed once by `generate` for each page
+    /// placing them, by page: what `apply` shows.
+    pub parsed: Opaque<BTreeMap<String, Vec<ParsedPiece>>>,
 }
 
+/// A parsed doc comment piece: its key and nodes.
+pub(crate) type ParsedPiece = (render::PieceKey, Vec<Node>);
+
 impl State {
-    /// The generated item of `domain` at `path` (the last one, if two
+    /// The doc comments parsed for `page`.
+    pub fn parsed_for(&self, page: &str) -> render::Parsed {
+        self.parsed
+            .0
+            .get(page)
+            .map(|pieces| pieces.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The extracted item of `domain` at `path` (the last one, if two
     /// have it).
     pub fn item(&self, domain: &str, path: &[String]) -> Option<&Item> {
         self.items
@@ -294,6 +333,25 @@ pub(crate) struct DescribedItem {
     pub path: Vec<String>,
     pub kind: Opaque<ItemKind>,
     pub construct: Option<String>,
+}
+
+/// An item an auto directive places: an entry of the collection
+/// `apidoc-<name>-placed`, written by `collect` for the page (the entry's
+/// source), in the order the page has them.
+#[derive(Debug, Clone, Serialize, Deserialize, Shape)]
+pub(crate) struct Placement {
+    /// The domain whose auto directive it is.
+    pub domain: String,
+    /// The name, as written.
+    pub name: String,
+    /// The construct of the directive: `function` for `auto-function`.
+    pub construct: String,
+    /// The scope it is written in.
+    pub scope: Vec<String>,
+    /// Whether its members are placed with it.
+    pub members: bool,
+    /// Where the directive is.
+    pub span: Opaque<Option<lsdocs_plugin_sdk::doctree::Span>>,
 }
 
 /// The `link-targets` collection, which the site's resolver
@@ -379,22 +437,25 @@ pub(crate) fn link_target(language: &impl Language, entry: &Entry) -> LinkTarget
 }
 
 /// The custom node kinds the plugin inserts that are not its directives'
-/// own: hand-placed items (`auto` and object directives) and the kind
-/// label in generated headings. Every apidoc plugin inserts them, so each
-/// defines them as an override: two language plugins in one project do
-/// not clash.
-const NODES: &[&str] = &["api-item", "api-kind"];
+/// own: hand-placed items (`auto` and object directives). Every apidoc
+/// plugin inserts them, so each defines them as an override: two language
+/// plugins in one project do not clash.
+const NODES: &[&str] = &["api-item"];
 
 /// The `collect` hook.
 struct Collect<F> {
     family: Arc<F>,
+    extractor: Arc<Extractor<F>>,
     described: Collection<DescribedItem>,
+    placed: Collection<Placement>,
 }
 
 /// The `generate` hook.
 struct Generate<F> {
     family: Arc<F>,
+    extractor: Arc<Extractor<F>>,
     described: Collection<DescribedItem>,
+    placed: Collection<Placement>,
     index: Collection<State>,
 }
 
@@ -422,21 +483,13 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
     let name = format!("apidoc-{}", family.name());
     let described = Collection::new(leak(format!("{name}-described")));
     let index = Collection::new(leak(format!("{name}-index")));
+    let placed = Collection::new(leak(format!("{name}-placed")));
     let directives: Vec<String> = family_syntax(&*family, None)
         .directives
         .into_iter()
         .map(|d| d.name)
         .collect();
     let directives: Vec<&str> = directives.iter().map(String::as_str).collect();
-    // The directives that describe items: all but the auto directives.
-    let describing: Vec<&str> = directives
-        .iter()
-        .copied()
-        .filter(|d| {
-            !d.split_once(':')
-                .is_some_and(|(_, n)| n.starts_with("auto-"))
-        })
-        .collect();
     // The roles, with and without the prefix (the unprefixed ones exist
     // only where declared, with `primary`).
     let mut roles: Vec<String> = Vec::new();
@@ -451,9 +504,14 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
             }
         }
     }
+    let extractor = Arc::new(Extractor::new(Arc::clone(&family), version));
     let for_defines = Arc::clone(&family);
     let for_settings = Arc::clone(&family);
     Plugin::new(name, version)
+        .on_shutdown({
+            let extractor = Arc::clone(&extractor);
+            move |_| extractor.cancel()
+        })
         .settings({
             let keys = family::settings_keys(&*family);
             move |c| {
@@ -471,32 +529,35 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
             defines(family_syntax(&*for_defines, primary.as_deref()))
         })
         .hook(
-            // In `generate`, with `generate`, so every later hook sees the
-            // generated pages. Early in the stage: every language
-            // plugin's `collect` runs before any `generate`, so none sees
-            // another's generated pages. Sent the pages with an object or
-            // module directive: a page without one describes nothing.
-            describing
+            // In `generate`, before `generate`. Sent the pages with one of
+            // the domains' directives: a page without one describes and
+            // places nothing.
+            directives
                 .iter()
                 .fold(
                     Hook::document("collect", Stage::Generate).priority(Priority::EARLY),
                     |h, d| h.reads_directive(d),
                 )
-                .writes(&described),
+                .writes(&described)
+                .writes(&placed),
             Collect {
                 family: Arc::clone(&family),
+                extractor: Arc::clone(&extractor),
                 described,
+                placed,
             },
         )
         .hook(
             Hook::project("generate", Stage::Generate)
                 .reads(&described)
+                .reads(&placed)
                 .writes(&index)
                 .writes(&LINK_TARGETS)
-                .writes(&LINK_ROLES)
-                .writes_documents(),
+                .writes(&LINK_ROLES),
             Generate {
                 family: Arc::clone(&family),
+                extractor: Arc::clone(&extractor),
+                placed,
                 described,
                 index,
             },
@@ -617,7 +678,7 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
                 format!("auto-{}", construct.name),
                 DirectiveSyntax {
                     description: Some(format!(
-                        "Inserts the generated documentation of {what}.\n\nArgument: its name."
+                        "Inserts the extracted documentation of {what}.\n\nArgument: its name."
                     )),
                     required_arguments: 1,
                     options: options(&[(
@@ -724,16 +785,6 @@ pub(crate) fn warning(
     }
 }
 
-/// Where generated pages go, under the source directory.
-pub(crate) fn output(language: &impl Language, options: &Options) -> String {
-    options
-        .output
-        .clone()
-        .unwrap_or_else(|| format!("api/{}", language.domain()))
-        .trim_matches('/')
-        .to_owned()
-}
-
 /// The family's language of `domain`.
 fn language_of<'a, F: Family>(family: &'a F, domain: &str) -> Option<&'a F::Language> {
     family.languages().iter().find(|l| l.domain() == domain)
@@ -749,15 +800,6 @@ fn read_options<F: Family>(
     Ok((options, primary))
 }
 
-/// The options of `language`'s domain.
-fn domain_options(
-    options: &Options,
-    settings: &Value,
-    language: &impl Language,
-) -> PluginResult<Options> {
-    family::for_domain(options, settings, language.domain()).map_err(PluginError::new)
-}
-
 impl<F: Family> InspectDocument for Collect<F> {
     async fn run(
         &self,
@@ -766,7 +808,12 @@ impl<F: Family> InspectDocument for Collect<F> {
         ctx: &Context,
     ) -> PluginResult<()> {
         read_options(&*self.family, ctx.settings())?;
+        // Every build needs the extraction: start it now, on the first page.
+        self.extractor.start(ctx);
         for language in self.family.languages() {
+            for placement in domain::placed(language, doc) {
+                out.add(&self.placed, placement)?;
+            }
             for (path, kind, construct) in domain::described(language, doc) {
                 out.add(
                     &self.described,
@@ -786,7 +833,7 @@ impl<F: Family> InspectDocument for Collect<F> {
 impl<F: Family> RunProject for Generate<F> {
     async fn run(&self, out: &mut ProjectOutput, ctx: &Context) -> PluginResult<()> {
         let family = &*self.family;
-        let (options, primary) = read_options(family, ctx.settings())?;
+        let (options, _) = read_options(family, ctx.settings())?;
         let languages = family.languages();
         let vocabularies: Vec<Vocabulary> = languages.iter().map(|l| l.vocabulary()).collect();
         let object_type = |domain: &str, kind: &ItemKind, construct: Option<&str>| {
@@ -809,108 +856,228 @@ impl<F: Family> RunProject for Generate<F> {
                 page: entry.source.clone().unwrap_or_default(),
             });
         }
-        if options.generate {
-            let root = ctx
-                .project()
-                .root
-                .clone()
-                .map(PathBuf::from)
-                .unwrap_or_default();
-            let names: Vec<&str> = languages.iter().map(|l| l.name()).collect();
-            let extracted = family
-                .extract(ctx.settings(), &root)
-                .map_err(|e| PluginError::new(format!("{}: {e}", names.join("/"))))?;
-            for diagnostic in extracted.diagnostics {
-                out.diagnostic(diagnostic);
+        let names: Vec<&str> = languages.iter().map(|l| l.name()).collect();
+        let extracted = self
+            .extractor
+            .refresh(ctx)
+            .await
+            .map_err(|e| PluginError::new(format!("{}: {e}", names.join("/"))))?;
+        for diagnostic in &extracted.diagnostics {
+            out.diagnostic(diagnostic.clone());
+        }
+        for (file, _) in &extracted.files {
+            out.depends_on(file.clone());
+        }
+        let mut items = extracted.items.clone();
+        let first = languages.first().map(|l| l.domain().to_owned());
+        let domains = family::domains(family);
+        for item in &mut items {
+            if item.domain.is_none() {
+                item.domain.clone_from(&first);
             }
-            for file in extracted.files {
-                out.depends_on(file);
+            if let Some(domain) = &item.domain
+                && !domains.contains(&domain.as_str())
+            {
+                out.diagnostic(warning(
+                    None,
+                    format!(
+                        "{}: its domain `{domain}` is not one of this plugin's ({}); not documented",
+                        item.path.join("."),
+                        domains
+                            .iter()
+                            .map(|d| format!("`{d}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
             }
-            let mut items = extracted.items;
-            let first = languages.first().map(|l| l.domain().to_owned());
-            let domains = family::domains(family);
+        }
+        if !options.private {
+            items.retain(|i| i.visibility == Visibility::Public);
             for item in &mut items {
-                if item.domain.is_none() {
-                    item.domain.clone_from(&first);
-                }
-                if let Some(domain) = &item.domain
-                    && !domains.contains(&domain.as_str())
-                {
-                    out.diagnostic(warning(
-                        None,
-                        format!(
-                            "{}: its domain `{domain}` is not one of this plugin's ({}); not documented",
-                            item.path.join("."),
-                            domains
-                                .iter()
-                                .map(|d| format!("`{d}`"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    ));
-                }
+                item.retain(&|i| i.visibility == Visibility::Public);
             }
-            if !options.private {
-                items.retain(|i| i.visibility == Visibility::Public);
-                for item in &mut items {
-                    item.retain(&|i| i.visibility == Visibility::Public);
+        }
+        // Every extracted item, where auto directives look names up, and
+        // the doc comment syntax of the files they are in.
+        let root = ctx.project().root.clone();
+        for top in &items {
+            let Some(domain) = top.domain.as_deref() else {
+                continue;
+            };
+            let Some(language) = language_of(family, domain) else {
+                continue;
+            };
+            let entries = syntax::read_entries(ctx.settings(), language.entries_option())
+                .map_err(PluginError::new)?;
+            for item in top.walk() {
+                if let Some(location) = &item.location {
+                    let key = syntax::file_key(root.as_deref(), &location.file);
+                    let found = entries.resolve(
+                        Some(&key),
+                        (options.doc_format.as_deref(), options.doc_style),
+                        (language.doc_format(), language.doc_style()),
+                    );
+                    state.syntax.0.insert(key, found);
                 }
+                state.extracted.0.add(Entry {
+                    domain: domain.to_owned(),
+                    path: item.path.clone(),
+                    object_type: object_type(domain, &item.kind, item.construct.as_deref()),
+                    kind: item.kind.clone(),
+                    page: String::new(),
+                    anchor: String::new(),
+                });
             }
-            // Every domain's items are indexed before any page renders, so
-            // a page's references reach the fallback domains.
-            let mut per_domain = Vec::new();
-            for language in languages {
-                let domain = language.domain();
-                let options = domain_options(&options, ctx.settings(), language)?;
-                let mine: Vec<Item> = items
-                    .iter()
-                    .filter(|i| i.domain.as_deref() == Some(domain))
-                    .cloned()
-                    .collect();
-                let output = output(language, &options);
-                let pages = render::pages(&mine, &output);
-                // In a family of several, a domain without items has no
-                // pages (no empty index page); one language keeps its own.
-                if languages.len() > 1 && pages.placed.is_empty() {
-                    continue;
-                }
-                for (page, item) in &pages.placed {
-                    let anchor = lsdocs_apidoc::anchor(domain, &item.path);
-                    // Also another domain's, by its name there (C linkage),
-                    // at the same place.
-                    for (other, path) in family.also_in(item) {
-                        state.index.0.add(Entry {
-                            object_type: object_type(&other, &item.kind, item.construct.as_deref()),
-                            domain: other,
-                            path,
-                            kind: item.kind.clone(),
-                            page: page.clone(),
-                            anchor: anchor.clone(),
-                        });
+        }
+        state.items = Opaque(items);
+        // Each placed item, at the first page placing it; a misplaced or
+        // missing one is `apply`'s to report. Its doc comment is parsed
+        // here, once per page placing it, for `apply` to show; what it
+        // describes is indexed at that page, and what it places is placed
+        // there in turn.
+        let syntax = state.syntax.0.clone();
+        let mut owners: BTreeMap<(String, Vec<String>), String> = BTreeMap::new();
+        let mut parsed: BTreeMap<String, render::Parsed> = BTreeMap::new();
+        // Each item's doc comment is walked once per page placing it.
+        let mut walked: std::collections::BTreeSet<(String, String, Vec<String>)> =
+            std::collections::BTreeSet::new();
+        // One renderer and vocabulary per domain, for every placement.
+        let renderers: Vec<_> = languages
+            .iter()
+            .map(|l| {
+                let renderer = render::Renderer::new(l, &options, &syntax, ctx);
+                (l, l.vocabulary(), renderer)
+            })
+            .collect();
+        // Diagnostics of a doc comment parsed again for another page or
+        // placement are reported once.
+        let mut reported: Vec<lsdocs_plugin_sdk::protocol::Diagnostic> = Vec::new();
+        let mut queue: std::collections::VecDeque<(Placement, String)> = ctx
+            .entries(&self.placed)?
+            .iter()
+            .map(|e| (e.value.clone(), e.source.clone().unwrap_or_default()))
+            .collect();
+        while let Some((placement, page)) = queue.pop_front() {
+            let domain = placement.domain.clone();
+            let Some((_, vocabulary, renderer)) =
+                renderers.iter().find(|(l, _, _)| l.domain() == domain)
+            else {
+                continue;
+            };
+            let Ok(item) = domain::find_auto(
+                &state,
+                vocabulary,
+                &domain,
+                &placement.name,
+                &placement.scope,
+                &placement.construct,
+            ) else {
+                continue;
+            };
+            let item = item.clone();
+            let shown: Vec<Item> = render::placed_items(&item, placement.members)
+                .into_iter()
+                .cloned()
+                .collect();
+            let owner = owners.get(&(domain.clone(), item.path.clone())).cloned();
+            // Placements found in the doc comments, placed next, before
+            // later pages' own: the first page in document order owns.
+            let mut nested = Vec::new();
+            for one in &shown {
+                let page_parsed = parsed.entry(page.clone()).or_default();
+                let pieces = renderer.parse_docs(&[one], false, &page, page_parsed).await;
+                page_parsed.extend(pieces);
+                if walked.insert((page.clone(), domain.clone(), one.path.clone())) {
+                    // Its pieces in document order, as `apply` walks them.
+                    let nodes: Vec<Node> = renderer
+                        .piece_keys(one)
+                        .iter()
+                        .filter_map(|k| page_parsed.get(k))
+                        .flatten()
+                        .cloned()
+                        .collect();
+                    // What the doc comment describes and places, in the
+                    // scope of its item, for every domain of the family.
+                    for language in languages {
+                        let (described, placed) = domain::found_in(language, &nodes, &one.path);
+                        for (path, kind, construct) in
+                            described.into_iter().filter(|_| owner.is_none())
+                        {
+                            let domain = language.domain();
+                            state.index.0.add(Entry {
+                                domain: domain.to_owned(),
+                                anchor: lsdocs_apidoc::anchor(domain, &path),
+                                object_type: object_type(domain, &kind, construct.as_deref()),
+                                path,
+                                kind,
+                                page: page.clone(),
+                            });
+                        }
+                        // Their spans are the doc comment's text's.
+                        nested.extend(placed.into_iter().map(|mut p| {
+                            p.span = Opaque(None);
+                            (p, page.clone())
+                        }));
                     }
-                    state.index.0.add(Entry {
-                        domain: domain.to_owned(),
-                        path: item.path.clone(),
-                        object_type: object_type(domain, &item.kind, item.construct.as_deref()),
-                        kind: item.kind.clone(),
-                        page: page.clone(),
-                        anchor,
-                    });
                 }
-                per_domain.push((language, options, mine, output));
             }
-            for (language, options, mine, output) in per_domain {
-                let renderer = render::Renderer::new(language, &options, ctx)
-                    .bare(primary.as_deref() == Some(language.domain()));
-                for document in renderer.documents(&mine, &output, &state.index.0).await {
-                    out.document(document);
-                }
-                for diagnostic in renderer.take_diagnostics() {
+            for p in nested.into_iter().rev() {
+                queue.push_front(p);
+            }
+            for diagnostic in renderer.take_diagnostics() {
+                if !reported.contains(&diagnostic) {
+                    reported.push(diagnostic.clone());
                     out.diagnostic(diagnostic);
                 }
             }
-            state.items = Opaque(items);
+            if let Some(owner) = owner {
+                let mut d = warning(
+                    placement.span.0,
+                    format!(
+                        "`{domain}:auto-{}`: `{}` is already placed on `{owner}`",
+                        placement.construct, placement.name
+                    ),
+                );
+                d.source = Some(page);
+                out.diagnostic(d);
+                continue;
+            }
+            for item in &shown {
+                let key = (domain.clone(), item.path.clone());
+                if owners.contains_key(&key) {
+                    continue;
+                }
+                owners.insert(key, page.clone());
+                let anchor = lsdocs_apidoc::anchor(&domain, &item.path);
+                // Also another domain's, by its name there (C linkage), at
+                // the same place.
+                for (other, path) in family.also_in(item) {
+                    state.index.0.add(Entry {
+                        object_type: object_type(&other, &item.kind, item.construct.as_deref()),
+                        domain: other,
+                        path,
+                        kind: item.kind.clone(),
+                        page: page.clone(),
+                        anchor: anchor.clone(),
+                    });
+                }
+                state.index.0.add(Entry {
+                    domain: domain.clone(),
+                    path: item.path.clone(),
+                    object_type: object_type(&domain, &item.kind, item.construct.as_deref()),
+                    kind: item.kind.clone(),
+                    page: page.clone(),
+                    anchor,
+                });
+            }
         }
+        state.parsed = Opaque(
+            parsed
+                .into_iter()
+                .map(|(page, pieces)| (page, pieces.into_iter().collect()))
+                .collect(),
+        );
         for entry in state.index.0.entries() {
             if let Some(language) = language_of(family, &entry.domain) {
                 out.add(&LINK_TARGETS, link_target(language, entry))?;
@@ -942,9 +1109,9 @@ impl<F: Family> RewriteDocument for Apply<F> {
         // directive places are there; then every domain's references,
         // each in its own scopes.
         for language in family.languages() {
-            let options = domain_options(&options, ctx.settings(), language)?;
             let bare = primary.as_deref() == Some(language.domain());
-            let renderer = render::Renderer::new(language, &options, ctx).bare(bare);
+            let renderer =
+                render::Renderer::new(language, &options, &state.syntax.0, ctx).bare(bare);
             domain::expand_page(language, state, &renderer, document, &mut diagnostics).await;
         }
         for language in family.languages() {
