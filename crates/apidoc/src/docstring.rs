@@ -445,6 +445,24 @@ fn numpy_entries(lines: &[&str]) -> Vec<Entry> {
 
 // -- Sphinx field lists ----------------------------------------------------
 
+/// The name and first line of a field (`:name: text`), its marker read as
+/// docutils does: it ends at a colon with a space or nothing after it, so
+/// a line starting with a role (`` :func:`x` ``) is no field.
+fn field(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix(':')?;
+    for (at, _) in rest.match_indices(':') {
+        let (name, after) = (&rest[..at], &rest[at + 1..]);
+        if after.starts_with('`') {
+            return None;
+        }
+        if after.is_empty() || after.starts_with(char::is_whitespace) {
+            let named = !name.is_empty() && name.trim() == name;
+            return named.then_some((name, after));
+        }
+    }
+    None
+}
+
 fn sphinx(text: &str) -> Docs {
     let mut docs = Docs::default();
     let mut body = Vec::new();
@@ -453,8 +471,7 @@ fn sphinx(text: &str) -> Docs {
     for line in text.lines() {
         let trimmed = line.trim_start();
         if indent_of(line) == 0
-            && let Some(rest) = trimmed.strip_prefix(':')
-            && let Some((name, value)) = rest.split_once(':')
+            && let Some((name, value)) = field(trimmed)
         {
             let words = name.split_whitespace().map(str::to_owned).collect();
             fields.push((words, vec![value.trim()]));
@@ -1003,6 +1020,22 @@ mod tests {
         );
         assert_eq!(docs.returns, Some(entry(None, Some("int"), "The sum.")));
         assert_eq!(docs.see_also, ["product"]);
+    }
+
+    #[test]
+    fn sphinx_line_starting_with_a_role_is_no_field() {
+        for line in [
+            ":index:`Widget`",
+            ":py:func:`run` does it.",
+            ":func:`a`: the first.",
+        ] {
+            let docs = parse(line, DocStyle::Sphinx);
+            assert_eq!(docs.body, line);
+            assert!(docs.sections.is_empty(), "{docs:?}");
+        }
+        // The marker's end is the colon before a space, or the line's end.
+        let docs = parse(":returns:\n    A :class:`Thing`.", DocStyle::Sphinx);
+        assert!(docs.returns.is_some(), "{docs:?}");
     }
 
     #[test]
