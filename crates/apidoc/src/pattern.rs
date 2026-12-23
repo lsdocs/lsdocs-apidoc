@@ -83,6 +83,7 @@ impl Pattern {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     fn fits(pattern: &str, separator: &str, path: &[&str]) -> bool {

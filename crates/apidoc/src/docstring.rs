@@ -156,7 +156,13 @@ fn group_tag(line: &str, style: DocStyle) -> Option<Vec<&str>> {
         let rest = line.strip_prefix(tag)?;
         (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
     };
-    let one = |name| if name == "" { Vec::new() } else { vec![name] };
+    let one = |name| {
+        if str::is_empty(name) {
+            Vec::new()
+        } else {
+            vec![name]
+        }
+    };
     if style != DocStyle::Tags {
         return value(":group:").map(one);
     }
