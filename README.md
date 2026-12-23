@@ -37,7 +37,11 @@ documentation (https://lsdocs.github.io, "API documentation").
   stage: `collect` sees a page as parsed, so an object directive another
   plugin would remove later (inside a false sphinx `only`, say) is still
   indexed. Every `collect` runs before any `generate`, so object
-  directives in pages other plugins generate are not indexed.
+  directives in pages other plugins generate are not indexed, nor expanded
+  in a page generated after `place` (a late page).
+- Every node a placed doc comment brings has the span of the directive
+  that placed it, so another plugin's warning about one points there, not
+  into the source file (#46).
 - Directives of one language plugin inside a doc comment another one
   places are not indexed, and are expanded only if their plugin is
   configured after the other.

@@ -134,7 +134,7 @@ use lsdocs_apidoc::index::Entry;
 use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind, Param, ParamKind, Signature, Visibility};
 use lsdocs_plugin_sdk::doctree::{Document, LinkTarget, Node};
 use lsdocs_plugin_sdk::hooks::{
-    Collection, DocumentOutput, Hook, InspectDocument, Priority, ProjectOutput, Rewrite,
+    Collection, DocumentOutput, Hook, InspectDocument, Kind, Priority, ProjectOutput, Rewrite,
     RewriteDocument, RunProject,
 };
 use lsdocs_plugin_sdk::protocol::{
@@ -604,7 +604,14 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
                 )
                 .reads_custom(NODES)
                 .reads(&index)
-                .writes_all_nodes(),
+                // Links and references for roles; scope markers it removes.
+                .writes_nodes([
+                    Kind::Link,
+                    Kind::PendingReference,
+                    Kind::InlineCode,
+                    Kind::Text,
+                ])
+                .writes_custom(&["api-scope"]),
             Apply { family, index },
         )
         .cacheable()

@@ -778,7 +778,13 @@ fn declares_hooks() {
                 "stage": "edit",
                 "priority": 300,
                 "reads": applying,
-                "writes": [{"node": "*"}]
+                "writes": [
+                    {"node": "link"},
+                    {"node": "pending_reference"},
+                    {"node": "inline_code"},
+                    {"node": "text"},
+                    {"node": "custom:api-scope"}
+                ]
             }
         ])
     );

@@ -330,7 +330,8 @@ impl<L: Language> Expansion<'_, L> {
                         let depth = self.showing.len();
                         self.showing.extend(shown);
                         let from = self.diagnostics.len();
-                        let expanded = self.nodes(block, item.path.clone()).await;
+                        let mut expanded = self.nodes(block, item.path.clone()).await;
+                        set_spans(&mut expanded, span);
                         // Spans of directives in a doc comment are its
                         // text's, not the page's.
                         for d in &mut self.diagnostics[from..] {
@@ -344,6 +345,17 @@ impl<L: Language> Expansion<'_, L> {
             let mut rendered = rendered.into_iter();
             replace_autos(domain, nodes, &mut rendered)
         })
+    }
+}
+
+/// Gives `nodes` and all below them the span of the directive that placed
+/// them: a doc comment's own offsets mean nothing on the page.
+fn set_spans(nodes: &mut [Node], span: Option<Span>) {
+    for node in nodes {
+        *node.span_mut() = span;
+        if let Some(children) = node.children_mut() {
+            set_spans(children, span);
+        }
     }
 }
 

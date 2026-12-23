@@ -127,3 +127,23 @@ async fn warning_in_a_doc_comment_has_no_page_span() {
     assert_eq!(miss.len(), 1, "{diagnostics:?}");
     assert_eq!(miss[0].span, None);
 }
+
+#[tokio::test]
+async fn placed_nodes_point_at_their_directive() {
+    // A later hook's warning about a doc comment's node is on the page
+    // where the item is placed, not at the doc comment's own offsets.
+    let docs = "The package, at some length.\n\nSee {fk:func}`missing` and [this](x.md).\n";
+    let guide = format!("# Guide\n\n{PLACE_PKG}");
+    let out = build_run(&[("guide.md", &guide)], json!({"items": pkg_with(docs)})).await;
+    let (guide_doc, _) = &out.documents[0];
+    let mut seen = 0;
+    for node in guide_doc.descendants() {
+        if matches!(node, Node::PendingReference(_) | Node::Link(_)) {
+            let span = node.span().unwrap();
+            let at = &guide[span.start as usize..span.end as usize];
+            assert!(at.starts_with("```{fk:auto-module} pkg"), "{at:?}");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 2, "{guide_doc:#?}");
+}
