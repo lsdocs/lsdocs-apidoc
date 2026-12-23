@@ -93,7 +93,7 @@ fn location_paths_are_normalised() {
 
 #[test]
 fn unknown_style_is_a_settings_error() {
-    for style in ["auto", "googel"] {
+    for style in ["auto", "googel", "headings"] {
         let err = read_entries(
             &json!({"paths": [{"path": "src/pkg", "doc_style": style}]}),
             "paths",
@@ -116,13 +116,14 @@ fn unknown_style_is_a_settings_error() {
     for text in [
         "doc_style = \"auto\"\n",
         "paths = [{ path = \"src\", doc_style = \"auto\" }]\n",
+        "doc_style = \"headings\"\n",
     ] {
         std::fs::write(&settings, text).unwrap();
         errors.push(plugin(PathsFake, "0.0.0").setup(&params).unwrap_err());
     }
     let _ = std::fs::remove_dir_all(&dir);
     for err in errors {
-        assert!(err.contains("auto"), "{err}");
+        assert!(err.contains("auto") || err.contains("headings"), "{err}");
     }
 }
 
