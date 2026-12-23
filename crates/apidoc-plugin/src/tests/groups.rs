@@ -663,3 +663,21 @@ async fn warnings_of_a_comment_are_given_once_a_page() {
         ["fk:auto-group: no item in group `none` among the members of `pkg.f`"]
     );
 }
+
+#[tokio::test]
+async fn a_later_overloads_tag_counts() {
+    let mut twice = function(&["pkg", "to_px"], "To.\n\n:group: units");
+    twice["overload_docs"] = json!(["To, of text.\n\n:group: text\n:group: units"]);
+    let out = build_run(
+        &[(
+            "guide.md",
+            &format!("{}\n{}", group("text"), group("units")),
+        )],
+        json!({"items": [module(&["pkg"], "", vec![twice])]}),
+    )
+    .await;
+    let doc = page(&out, "guide.md");
+    assert_eq!(shown(doc), ["pkg.to_px", "pkg.to_px"]);
+    // The comment itself is not shown.
+    assert!(!plain_text(&doc.children).contains("of text"));
+}
