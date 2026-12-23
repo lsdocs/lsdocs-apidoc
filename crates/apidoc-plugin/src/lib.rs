@@ -54,7 +54,7 @@
 //! |---|---|---|
 //! | `private` | `false` | Document private items too. |
 //! | `doc_format` | the language's | The extension of the parser for doc comments (`md`, `rst`). |
-//! | `doc_style` | the language's | Docstring sections: `plain`, `google`, `numpy`, `sphinx`, `tags`, `headings`. |
+//! | `doc_style` | the language's | Docstring sections: `plain`, `google`, `numpy`, `sphinx`, `tags`. |
 //! | `primary` | `false` | Also take the domain's roles without their prefix (`:func:` for `:py:func:`), as Sphinx's `primary_domain` does. In a plugin of several languages, the domain whose roles they are (`"cpp"`). |
 //!
 //! `doc_format` and `doc_style` may also be set per path, on a table entry
@@ -132,7 +132,7 @@ pub use family::{Family, Single, family_problems, family_syntax};
 pub use lsdocs_apidoc;
 use lsdocs_apidoc::index::Entry;
 use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind, Param, ParamKind, Signature, Visibility};
-use lsdocs_plugin_sdk::doctree::{Document, LinkTarget, Node};
+use lsdocs_plugin_sdk::doctree::{CodeBlock, Document, LinkTarget, Node};
 use lsdocs_plugin_sdk::hooks::{
     Collection, DocumentOutput, Hook, InspectDocument, Kind, Priority, ProjectOutput, Rewrite,
     RewriteDocument, RunProject,
@@ -175,6 +175,12 @@ pub trait Language: Send + Sync + 'static {
     fn doc_style(&self) -> DocStyle {
         DocStyle::Plain
     }
+
+    /// Adjusts a code block the markup parser made of a doc comment: its
+    /// language where the comment leaves it to the reader, say. A block the
+    /// extractor recorded as a node ([`lsdocs_apidoc::DocNode`]) is not
+    /// passed. Does nothing by default.
+    fn code_block(&self, _block: &mut CodeBlock) {}
 
     /// The setting listing what to extract (`paths`, `crates`): its table
     /// entries may set `doc_format` and `doc_style` for the files under

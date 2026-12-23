@@ -31,7 +31,7 @@ struct Entry {
 pub(crate) struct Entries(Vec<Entry>);
 
 /// The style names, for messages.
-const STYLES: &str = "`plain`, `google`, `numpy`, `sphinx`, `tags`, `headings`";
+const STYLES: &str = "`plain`, `google`, `numpy`, `sphinx`, `tags`";
 
 /// The entries of the setting `option` in `options`: a string entry is a
 /// path; a table entry gives `path`, and may give `doc_format` and

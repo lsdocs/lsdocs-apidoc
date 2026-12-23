@@ -343,7 +343,7 @@ impl<L: Language> Expansion<'_, L> {
                 }
             }
             let mut rendered = rendered.into_iter();
-            replace_autos(domain, nodes, &mut rendered)
+            replace_autos(domain, nodes, &mut rendered, 0)
         })
     }
 }
@@ -742,10 +742,14 @@ fn collect_autos(domain: &str, nodes: &[Node], out: &mut Vec<Auto>) {
     }
 }
 
+/// `nodes` with each of the domain's placeholders replaced by the next of
+/// `rendered`, its headings nested below `level`, that of the section
+/// `nodes` are in (0 outside any).
 fn replace_autos(
     domain: &str,
     nodes: Vec<Node>,
     rendered: &mut impl Iterator<Item = Vec<Node>>,
+    level: u8,
 ) -> Vec<Node> {
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
@@ -753,16 +757,54 @@ fn replace_autos(
             && c.kind == "api-auto"
             && of_domain(c, domain)
         {
-            out.extend(rendered.next().unwrap_or_default());
+            let mut placed = rendered.next().unwrap_or_default();
+            nest(&mut placed, level);
+            out.extend(placed);
             continue;
         }
+        let level = match &node {
+            Node::Section(s) => match s.children.first() {
+                Some(Node::Heading(title)) => title.level,
+                _ => level,
+            },
+            _ => level,
+        };
         if let Some(children) = node.children_mut() {
-            let replaced = replace_autos(domain, std::mem::take(children), rendered);
+            let replaced = replace_autos(domain, std::mem::take(children), rendered, level);
             *children = replaced;
         }
         out.push(node);
     }
     out
+}
+
+/// The deepest heading level there is.
+const DEEPEST: u8 = 6;
+
+/// Gives the headings in `nodes` the levels they have in a section of
+/// `level` (0: in none): each section one deeper than the one it is in.
+fn nest(nodes: &mut [Node], level: u8) {
+    let inner = level.saturating_add(1).min(DEEPEST);
+    for node in nodes {
+        match node {
+            Node::Section(section) => {
+                let rest = match section.children.split_first_mut() {
+                    Some((Node::Heading(title), rest)) => {
+                        title.level = inner;
+                        rest
+                    }
+                    _ => &mut section.children[..],
+                };
+                nest(rest, inner);
+            }
+            Node::Heading(heading) => heading.level = inner,
+            _ => {
+                if let Some(children) = node.children_mut() {
+                    nest(children, level);
+                }
+            }
+        }
+    }
 }
 
 /// Resolves references, tracking scope: an `api-scope` marker sets it for
