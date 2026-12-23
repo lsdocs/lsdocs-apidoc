@@ -376,3 +376,88 @@ fn presets() {
     assert_eq!(DocStyle::Google.dialect_preset(), None);
     assert!(serde_json::from_str::<DocStyle>("\"tags\"").is_err());
 }
+
+#[test]
+fn group_tags_after_a_tag_that_opens_code() {
+    for (text, style, group) in [
+        (
+            "@example ```ts\nf();\n// @group no\n```\n@group things",
+            DocStyle::Jsdoc,
+            "things",
+        ),
+        (
+            "\\note ```\n\\ingroup no\n```\n\\ingroup io",
+            DocStyle::Doxygen,
+            "io",
+        ),
+        (
+            "\\note \\code\n\\ingroup no\n\\endcode\n\\ingroup io",
+            DocStyle::Doxygen,
+            "io",
+        ),
+    ] {
+        assert_eq!(take_groups(text, style, true).1, [group], "{text}");
+    }
+}
+
+#[test]
+fn directions() {
+    for (written, direction) in [
+        ("[in]", "in"),
+        ("[ out ]", "out"),
+        ("[in, out]", "in, out"),
+        ("[out,in]", "in, out"),
+        ("[inout]", "in, out"),
+        ("[in out]", "in, out"),
+        ("[in/out]", "in, out"),
+        ("[IN]", "in"),
+    ] {
+        let docs = doxygen(&format!("\\param{written} buf The buffer."));
+        assert_eq!(
+            docs.params[0].direction.as_deref(),
+            Some(direction),
+            "{written}"
+        );
+        assert_eq!(docs.params[0].name.as_deref(), Some("buf"));
+        assert_eq!(docs.params[0].text, "The buffer.");
+    }
+}
+
+#[test]
+fn repeated_tags_keep_every_text() {
+    let docs = doxygen(
+        "\\return True.\n\\return False.\n\\deprecated Old.\n\\deprecated\n\\deprecated Slow.",
+    );
+    assert_eq!(docs.returns, Some(entry(None, None, "True.\n\nFalse.")));
+    assert_eq!(docs.deprecated.as_deref(), Some("Old.\n\nSlow."));
+    let docs = jsdoc("@returns {A} One.\n@returns {B} Two.\n@yields {C} x\n@yields {C}");
+    assert_eq!(
+        docs.returns,
+        Some(entry(None, Some("A | B"), "One.\n\nTwo."))
+    );
+    assert_eq!(docs.yields, Some(entry(None, Some("C"), "x")));
+}
+
+#[test]
+fn code_in_numbered_items() {
+    let docs = doxygen("-# \\code\n   @param x in code\n   \\endcode\n-# b");
+    assert!(docs.params.is_empty(), "{docs:?}");
+    assert!(docs.body.ends_with("-# b"));
+}
+
+#[test]
+fn several_type_parameters() {
+    for (written, name, text) in [
+        ("T, U", "T, U", ""),
+        ("T,U The two.", "T, U", "The two."),
+        ("T , U , V - The three.", "T, U, V", "The three."),
+        ("T The, one.", "T", "The, one."),
+    ] {
+        let docs = jsdoc(&format!("@template {written}"));
+        assert_eq!(
+            docs.type_params,
+            [entry(Some(name), None, text)],
+            "{written}"
+        );
+    }
+}
