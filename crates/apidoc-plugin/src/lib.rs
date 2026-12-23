@@ -92,22 +92,25 @@
 //!   inventories find them; a `link-roles` entry for every role (the
 //!   object types it takes and the domains it searches, in order), so the
 //!   resolver knows what the domain's references mean.
-//! - `apply` (document, `edit`, priority 300): expands every domain's
-//!   directives, then resolves every domain's roles, each in the scopes
-//!   its own domain writes, so a doc comment any auto directive placed
-//!   has its references resolved. It writes every node kind (`{"node": "*"}`): the auto directives
-//!   insert doc comments parsed by the project's parsers. Sent only
-//!   pages with one of the domain's directives, a role or an `api-item`.
-//!   A role whose target is not in the index becomes a
+//! - `place` (document, `draft`): expands every domain's directives: the
+//!   object directives, and the auto directives, whose items' doc comments
+//!   it inserts as `generate` parsed them. It writes every node kind
+//!   (`{"node": "*"}`), as doc comments hold any. Sent only pages with one
+//!   of the domains' directives.
+//! - `apply` (document, `edit`, priority 300): resolves every domain's
+//!   roles, each in the scopes its own domain writes. Sent only pages with
+//!   a role, an `api-item` or an `api-scope` (the marker of a scope, which
+//!   it removes). A role whose target is not in the index becomes a
 //!   `pending_reference` (domain, role, target, scope), for the site's
 //!   resolver to look up in `link-targets` (inventories of other sites).
 //!
 //! `collect` and `generate` run in `generate`, `collect` (at 300) before
-//! `generate` (at 500). `apply` runs in `edit`, after every plugin's
-//! `generate`, so every language plugin's index is there (a Python
-//! docstring may name a C function); it writes the links, pending
-//! references and object targets that transform-links and ext-ref read
-//! later in that stage, so it runs early (at 300).
+//! `generate` (at 500). `place` runs in `draft` (at 500), so every plugin
+//! reads a doc comment as if it were written on the page: a hook that
+//! expands or collects what pages hold runs after it, in `draft` at a
+//! higher priority or in a later stage. `apply` runs in `edit`, early (at
+//! 300): it writes the links and pending references that transform-links
+//! and ext-ref read later in that stage.
 
 mod domain;
 mod extraction;
@@ -131,7 +134,7 @@ use lsdocs_apidoc::index::Entry;
 use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind, Param, ParamKind, Signature, Visibility};
 use lsdocs_plugin_sdk::doctree::{Document, LinkTarget, Node};
 use lsdocs_plugin_sdk::hooks::{
-    Collection, DocumentOutput, Hook, InspectDocument, Priority, ProjectOutput, Rewrite,
+    Collection, DocumentOutput, Hook, InspectDocument, Kind, Priority, ProjectOutput, Rewrite,
     RewriteDocument, RunProject,
 };
 use lsdocs_plugin_sdk::protocol::{
@@ -278,7 +281,7 @@ impl<T> Shaped for Opaque<T> {
     }
 }
 
-/// What the plugin knows after `generate`, for `apply`: the one entry of
+/// What the plugin knows after `generate`, for `place` and `apply`: the one entry of
 /// the collection `apidoc-<name>-index`, written by `generate`.
 #[derive(Debug, Default, Serialize, Deserialize, Shape)]
 pub(crate) struct State {
@@ -294,7 +297,7 @@ pub(crate) struct State {
     /// by [`syntax::file_key`].
     pub syntax: Opaque<BTreeMap<String, syntax::FileSyntax>>,
     /// The placed doc comments, parsed once by `generate` for each page
-    /// placing them, by page: what `apply` shows.
+    /// placing them, by page: what `place` shows.
     pub parsed: Opaque<BTreeMap<String, Vec<ParsedPiece>>>,
 }
 
@@ -437,10 +440,11 @@ pub(crate) fn link_target(language: &impl Language, entry: &Entry) -> LinkTarget
 }
 
 /// The custom node kinds the plugin inserts that are not its directives'
-/// own: hand-placed items (`auto` and object directives). Every apidoc
-/// plugin inserts them, so each defines them as an override: two language
-/// plugins in one project do not clash.
-const NODES: &[&str] = &["api-item"];
+/// own: hand-placed items (`auto` and object directives), and the markers
+/// of the scope later roles resolve in, from `place` to `apply`, which
+/// removes them. Every apidoc plugin inserts them, so each defines them as
+/// an override: two language plugins in one project do not clash.
+const NODES: &[&str] = &["api-item", "api-scope"];
 
 /// The `collect` hook.
 struct Collect<F> {
@@ -456,6 +460,12 @@ struct Generate<F> {
     extractor: Arc<Extractor<F>>,
     described: Collection<DescribedItem>,
     placed: Collection<Placement>,
+    index: Collection<State>,
+}
+
+/// The `place` hook.
+struct Place<F> {
+    family: Arc<F>,
     index: Collection<State>,
 }
 
@@ -563,24 +573,45 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
             },
         )
         .hook(
-            // Sent the pages with one of the domains' directives, a role
-            // or a hand-placed item (whose scope its roles resolve in).
-            // Writes every node kind: `auto` inserts doc comments parsed by
-            // the project's parsers, which may hold any. Early in `edit`,
-            // before the hooks that read the links, pending references and
-            // object targets it writes.
+            // Sent the pages with one of the domains' directives. Writes
+            // every node kind: `auto` inserts doc comments parsed by the
+            // project's parsers, which may hold any. In `draft`, so every
+            // plugin reads a doc comment as if written on the page: the
+            // hooks later in `draft` that expand or collect, and those of
+            // every later stage.
+            directives
+                .iter()
+                .fold(Hook::document("place", Stage::Draft), |h, d| {
+                    h.reads_directive(d)
+                })
+                .reads(&index)
+                .writes_all_nodes(),
+            Place {
+                family: Arc::clone(&family),
+                index,
+            },
+        )
+        .hook(
+            // Sent the pages with a role, a hand-placed item (whose scope
+            // its roles resolve in) or a scope marker (to remove). Early in
+            // `edit`, before the hooks that read the links and pending
+            // references it writes.
             roles
                 .iter()
                 .fold(
-                    directives.iter().fold(
-                        Hook::document("apply", Stage::Edit).priority(Priority::EARLY),
-                        |h, d| h.reads_directive(d),
-                    ),
+                    Hook::document("apply", Stage::Edit).priority(Priority::EARLY),
                     |h, r| h.reads_role(r),
                 )
-                .reads_custom(&["api-item"])
+                .reads_custom(NODES)
                 .reads(&index)
-                .writes_all_nodes(),
+                // Links and references for roles; scope markers it removes.
+                .writes_nodes([
+                    Kind::Link,
+                    Kind::PendingReference,
+                    Kind::InlineCode,
+                    Kind::Text,
+                ])
+                .writes_custom(&["api-scope"]),
             Apply { family, index },
         )
         .cacheable()
@@ -932,8 +963,8 @@ impl<F: Family> RunProject for Generate<F> {
         }
         state.items = Opaque(items);
         // Each placed item, at the first page placing it; a misplaced or
-        // missing one is `apply`'s to report. Its doc comment is parsed
-        // here, once per page placing it, for `apply` to show; what it
+        // missing one is `place`'s to report. Its doc comment is parsed
+        // here, once per page placing it, for `place` to show; what it
         // describes is indexed at that page, and what it places is placed
         // there in turn.
         let syntax = state.syntax.0.clone();
@@ -989,7 +1020,7 @@ impl<F: Family> RunProject for Generate<F> {
                 let pieces = renderer.parse_docs(&[one], false, &page, page_parsed).await;
                 page_parsed.extend(pieces);
                 if walked.insert((page.clone(), domain.clone(), one.path.clone())) {
-                    // Its pieces in document order, as `apply` walks them.
+                    // Its pieces in document order, as `place` walks them.
                     let nodes: Vec<Node> = renderer
                         .piece_keys(one)
                         .iter()
@@ -1092,7 +1123,7 @@ impl<F: Family> RunProject for Generate<F> {
     }
 }
 
-impl<F: Family> RewriteDocument for Apply<F> {
+impl<F: Family> RewriteDocument for Place<F> {
     async fn run(
         &self,
         document: &mut Document,
@@ -1105,22 +1136,40 @@ impl<F: Family> RewriteDocument for Apply<F> {
         let empty = State::default();
         let state = entries.first().map_or(&empty, |e| &e.value);
         let mut diagnostics = Vec::new();
-        // Every domain's directives first, so the doc comments any auto
-        // directive places are there; then every domain's references,
-        // each in its own scopes.
         for language in family.languages() {
             let bare = primary.as_deref() == Some(language.domain());
             let renderer =
                 render::Renderer::new(language, &options, &state.syntax.0, ctx).bare(bare);
             domain::expand_page(language, state, &renderer, document, &mut diagnostics).await;
         }
+        for diagnostic in diagnostics {
+            out.diagnostic(diagnostic);
+        }
+        Ok(())
+    }
+}
+
+impl<F: Family> RewriteDocument for Apply<F> {
+    async fn run(
+        &self,
+        document: &mut Document,
+        out: &mut DocumentOutput<Rewrite>,
+        ctx: &Context,
+    ) -> PluginResult<()> {
+        let family = &*self.family;
+        let (_, primary) = read_options(family, ctx.settings())?;
+        let entries = ctx.entries(&self.index)?;
+        let empty = State::default();
+        let state = entries.first().map_or(&empty, |e| &e.value);
+        let mut diagnostics = Vec::new();
         for language in family.languages() {
             let bare = primary.as_deref() == Some(language.domain());
             let fallback = language.vocabulary().fallback;
             let lookup = domain::Lookup::new(&state.index.0, &fallback).bare(bare);
             domain::resolve_page(language, &lookup, document, &mut diagnostics);
         }
-        domain::strip_scope_markers(&mut document.children);
+        let domains: Vec<&str> = family.languages().iter().map(Language::domain).collect();
+        domain::strip_scope_markers(&mut document.children, &domains);
         for diagnostic in diagnostics {
             out.diagnostic(diagnostic);
         }

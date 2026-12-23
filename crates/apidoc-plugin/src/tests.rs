@@ -733,18 +733,20 @@ fn declares_hooks() {
             "domains": {"list": "string"}
         }}
     }});
-    let mut applying: Vec<Value> = all_directives
-        .iter()
-        .map(|d| json!({"directive": d}))
-        .collect();
-    applying.push(json!({"role": "fk:*"}));
+    let mut placing = reading.clone();
+    placing.push(index.clone());
+    let mut applying = vec![json!({"role": "fk:*"})];
     applying.extend(
         [
             "func", "meth", "class", "attr", "data", "mod", "type", "obj",
         ]
         .map(|r| json!({"role": r})),
     );
-    applying.extend([json!({"node": "custom:api-item"}), index.clone()]);
+    applying.extend([
+        json!({"node": "custom:api-item"}),
+        json!({"node": "custom:api-scope"}),
+        index.clone(),
+    ]);
     assert_eq!(
         serde_json::to_value(&capabilities.hooks).unwrap(),
         json!([
@@ -764,12 +766,25 @@ fn declares_hooks() {
                 "writes": [index, link_targets, link_roles]
             },
             {
+                "id": "place",
+                "scope": "document",
+                "stage": "draft",
+                "reads": placing,
+                "writes": [{"node": "*"}]
+            },
+            {
                 "id": "apply",
                 "scope": "document",
                 "stage": "edit",
                 "priority": 300,
                 "reads": applying,
-                "writes": [{"node": "*"}]
+                "writes": [
+                    {"node": "link"},
+                    {"node": "pending_reference"},
+                    {"node": "inline_code"},
+                    {"node": "text"},
+                    {"node": "custom:api-scope"}
+                ]
             }
         ])
     );
@@ -778,7 +793,8 @@ fn declares_hooks() {
     assert_eq!(
         defines["nodes"],
         json!([
-            {"name": "custom:api-item", "override": true}
+            {"name": "custom:api-item", "override": true},
+            {"name": "custom:api-scope", "override": true}
         ])
     );
     // The directives and roles are the syntax the legacy declaration gave
@@ -2038,5 +2054,37 @@ async fn dotted_name_parts_link() {
             "m.point.h -> api.md#ts.m.point.h",
             "point.h -> api.md#ts.m.point.h"
         ]
+    );
+}
+
+#[test]
+fn stripping_leaves_other_plugins_scope_markers() {
+    let marker = |domain: &str| {
+        Node::Custom(lsdocs_plugin_sdk::doctree::Custom {
+            kind: "api-scope".into(),
+            attrs: [("domain".to_owned(), json!(domain))].into(),
+            ..Default::default()
+        })
+    };
+    let mut nodes = vec![marker("fk"), marker("rs")];
+    crate::domain::strip_scope_markers(&mut nodes, &["fk"]);
+    assert_eq!(nodes, [marker("rs")]);
+}
+
+#[tokio::test]
+async fn no_scope_marker_is_left() {
+    // A page whose only directive sets the scope has no role to resolve.
+    let out = build(
+        &[("guide.md", "```{fk:current-module} pkg\n```\n")],
+        json!({"items": []}),
+    )
+    .await;
+    assert!(
+        !out[0]
+            .0
+            .descendants()
+            .any(|n| matches!(n, Node::Custom(c) if c.kind == "api-scope")),
+        "{:?}",
+        out[0].0
     );
 }
