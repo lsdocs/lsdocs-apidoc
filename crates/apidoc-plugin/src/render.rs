@@ -158,9 +158,14 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 
     /// The groups `item`'s doc comments (its overloads' included) tag it
-    /// with, each once.
+    /// with and those the source puts it in, each once.
     pub fn groups(&self, item: &Item) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
+        for group in &item.groups {
+            if !out.contains(group) {
+                out.push(group.clone());
+            }
+        }
         for docs in item.docs.iter().chain(&item.overload_docs) {
             for group in self.without_tags(item, docs).1 {
                 if !out.contains(&group) {
@@ -625,7 +630,7 @@ fn is_markup(related: &str) -> bool {
 const TOKEN: char = '\u{E000}';
 
 /// Whether the markup of a doc comment has fenced code blocks.
-fn has_fences(syntax: &FileSyntax) -> bool {
+pub(crate) fn has_fences(syntax: &FileSyntax) -> bool {
     syntax.format != "rst"
 }
 
@@ -730,7 +735,7 @@ fn as_written(text: &str, docs_nodes: &[RecordedNode]) -> String {
 }
 
 /// The index of the token at the start of `text`, and its length.
-fn token_at(text: &str) -> Option<(usize, usize)> {
+pub(crate) fn token_at(text: &str) -> Option<(usize, usize)> {
     let rest = text.strip_prefix(TOKEN)?;
     let digits = rest.find(|c: char| !c.is_ascii_digit())?;
     if digits == 0 || !rest[digits..].starts_with('\u{E001}') {

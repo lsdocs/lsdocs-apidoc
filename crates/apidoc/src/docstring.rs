@@ -13,7 +13,10 @@
 //! assert_eq!(docs.returns.unwrap().text, "The sum.");
 //! ```
 
+mod copies;
 mod tags;
+
+pub use copies::{CopyTag, Part, copied, copy_tags};
 
 use crate::model::DocSpan;
 use serde::{Deserialize, Serialize};
