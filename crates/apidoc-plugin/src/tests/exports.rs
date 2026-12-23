@@ -9,8 +9,8 @@ use crate::reexports::{Import, Module, Reexports, resolve};
 struct Lang;
 
 impl Reexports for Lang {
-    fn text(&self, name: &str, from: &[String], item: Option<&str>) -> String {
-        format!("{name} = {}:{}", from.join("."), item.unwrap_or("*"))
+    fn text(&self, name: &str, module: &str, item: Option<&str>) -> String {
+        format!("{name} = {module}:{}", item.unwrap_or("*"))
     }
     fn visibility(&self, item: &Item, name: &str) -> Visibility {
         if name.starts_with('_') || item.docs.as_deref() == Some("secret") {
@@ -57,6 +57,7 @@ fn module(name: &str, items: &[&str], imports: &[&str]) -> Module {
             Import {
                 name: Some(name.to_owned()).filter(|n| n != "*"),
                 from: path(from),
+                written: from.to_owned(),
                 item,
                 exported,
                 location: None,
@@ -86,7 +87,7 @@ fn members(modules: &[Module], name: &str) -> Vec<String> {
 }
 
 fn resolved(mut modules: Vec<Module>) -> Vec<Module> {
-    resolve(&mut modules, &Lang);
+    resolve(&mut modules, &Lang, &mut |_| None);
     modules
 }
 
@@ -227,4 +228,29 @@ fn an_import_for_when_another_fails() {
         ]);
         assert_eq!(members(&modules, "p"), ["p.f", "p.f.m"]);
     }
+}
+
+/// Only the modules something is exported of are read, once.
+#[test]
+fn modules_are_read_for_what_is_exported() {
+    let mut others = vec![
+        module("p._x", &["A"], &["B=p._y:B", "-C=p._z:C", "*=p._w"]),
+        module("p._y", &["B"], &[]),
+        module("p._z", &["C"], &[]),
+        module("p._w", &[], &["-D=p._v:D"]),
+        module("p._v", &["D"], &[]),
+    ];
+    let mut asked = Vec::new();
+    let mut modules = vec![module("p", &[], &["C=p._x:C", "D=p._x:D", "-U=p._u:U"])];
+    resolve(&mut modules, &Lang, &mut |wanted| {
+        asked.push(wanted.join("."));
+        let i = others.iter().position(|m| m.item.path == wanted)?;
+        Some(others.remove(i))
+    });
+    assert_eq!(members(&modules, "p"), ["p.C", "p.C.m", "p.D", "p.D.m"]);
+    assert_eq!(others.len(), 1, "{others:?}");
+    assert_eq!(others[0].item.path, path("p._y"));
+    assert!(!asked.contains(&"p._u".to_owned()), "{asked:?}");
+    let once: std::collections::BTreeSet<_> = asked.iter().collect();
+    assert_eq!(once.len(), asked.len());
 }

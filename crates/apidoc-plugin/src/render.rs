@@ -392,7 +392,8 @@ impl<'a, L: Language> Renderer<'a, L> {
         block
     }
 
-    /// What a re-export is a name of, for one that stands on its own.
+    /// A link to what a re-export that stands on its own is a name of, if
+    /// that is here.
     fn reexport(&self, item: &Item, page: &str, state: &State) -> Option<Node> {
         let domain = self.language.domain();
         let of = item
@@ -400,14 +401,13 @@ impl<'a, L: Language> Renderer<'a, L> {
             .as_ref()
             .filter(|_| self.language.reexports_are_names())?;
         let of = state.names.0.stands_for(domain, &item.path).unwrap_or(of);
-        let mut name = Node::InlineCode(InlineCode {
+        let mut entries = state.index.0.entries().iter();
+        let entry = entries.find(|e| e.domain == domain && e.path == of)?;
+        let name = Node::InlineCode(InlineCode {
             span: None,
             value: of.join(self.language.separator()),
         });
-        let entry = state.index.0.entries().iter();
-        if let Some(entry) = entry.clone().find(|e| e.domain == domain && e.path == of) {
-            name = link(page, &entry.page, Some(&entry.anchor), vec![name]);
-        }
+        let name = link(page, &entry.page, Some(&entry.anchor), vec![name]);
         Some(Node::Paragraph(Paragraph {
             span: None,
             children: vec![text("Re-export of "), name, text(".")],

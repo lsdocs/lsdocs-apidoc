@@ -214,9 +214,9 @@ async fn groups_and_copies_take_the_names() {
     );
 }
 
-/// Of something not extracted, there is only the note.
+/// Of something not extracted, there is only the signature.
 #[tokio::test]
-async fn a_reexport_from_elsewhere_is_a_note() {
+async fn a_reexport_from_elsewhere_has_no_link() {
     let top = module(
         &["geo"],
         vec![reexport(&["geo", "Path"], &["pathlib", "Path"])],
@@ -228,7 +228,7 @@ async fn a_reexport_from_elsewhere_is_a_note() {
         let out = run(json!([top]), &[("a.md", place)]).await;
         assert_eq!(warnings(&out), Vec::<String>::new());
         let text = plain_text(&page(&out, "a.md").children);
-        assert!(text.contains("Re-export of pathlib.Path."), "{text}");
+        assert!(!text.contains("Re-export of"), "{text}");
         assert!(link_targets(&out).iter().any(|(n, _, _)| n == "geo.Path"));
     }
 }

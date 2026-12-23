@@ -54,7 +54,16 @@
 //!   this domain lacks tries the fallback domains in order (`cpp` falls
 //!   back to `c`), which are domains of the same plugin, in pages and
 //!   placed doc comments alike. Item anchors are
-//!   `<domain>.<qualified name>`, so `ref` and links by anchor work too.
+//!   `<domain>.<qualified name>`, so `ref` and links by anchor work too;
+//! - **knows re-exports as names** of their items, for a language that says
+//!   so ([`Language::reexports_are_names`]): directives, roles, groups and
+//!   doc comments take an item by any name it is exported as, and all lead
+//!   to the one place it is documented in, under the name it has where it
+//!   is defined. A module that lists a re-export shows a link to that
+//!   place, or the item itself if nothing else places it. An extractor
+//!   finds the re-exports with [`reexports::resolve`], which also gives
+//!   what a module that is not documented defines (`_impl`) the public name
+//!   it is exported as.
 //!
 //! Settings every language package takes (besides its own, e.g. paths):
 //!

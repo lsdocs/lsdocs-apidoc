@@ -25,6 +25,8 @@ pub struct Import {
     pub name: Option<String>,
     /// The path of the other module.
     pub from: Vec<String>,
+    /// The other module, as a re-export names it: `./shapes`.
+    pub written: String,
     /// The item's name there; `None` for the module itself (or, without a
     /// name, everything in it).
     pub item: Option<String>,
@@ -36,13 +38,17 @@ pub struct Import {
 
 /// How a language names and shows what is re-exported.
 pub trait Reexports {
-    /// The re-export of `item` (of the whole module, if `None`) of the
-    /// module `from` as `name`, as the source would write it.
-    fn text(&self, name: &str, from: &[String], item: Option<&str>) -> String;
+    /// The re-export of `item` (of the whole module, if `None`) of `module`
+    /// ([`Import::written`]) as `name`, as the source would write it.
+    fn text(&self, name: &str, module: &str, item: Option<&str>) -> String;
 
-    /// Gives `item` the name `name` where its signature shows it.
-    /// [`Item::path`] is changed after it.
+    /// Gives `item` the name `name` where its signature shows it, before it
+    /// is moved to where it is exported so.
     fn rename(&self, _item: &mut Item, _name: &str) {}
+
+    /// Makes `item`, moved to where it is exported, with its new path, what
+    /// is shown there. It may be a module.
+    fn moved(&self, _item: &mut Item) {}
 
     /// The visibility `item`, not public where it is defined, has when a
     /// module exports it as `name`.
@@ -52,10 +58,6 @@ pub trait Reexports {
     fn in_all(&self, _name: &str) -> bool {
         true
     }
-
-    /// Makes `item`, a module that is not documented itself, what another
-    /// one that exports it whole shows.
-    fn nest(&self, _item: &mut Item) {}
 }
 
 /// What a name in a module is.
@@ -73,7 +75,17 @@ enum Found {
 /// defined, and otherwise the item itself, by the name it has here. An item
 /// several modules export so is in the one with the shortest path, and a
 /// re-export in the others.
-pub fn resolve(modules: &mut [Module], language: &impl Reexports) {
+///
+/// `read` reads the module at a path that is not one of `modules`, if there
+/// is one and it is not documented itself. It is asked for those that
+/// others export something of, and those they have it from; they are added
+/// to `modules`.
+pub fn resolve(
+    modules: &mut Vec<Module>,
+    language: &impl Reexports,
+    read: &mut dyn FnMut(&[String]) -> Option<Module>,
+) {
+    read_others(modules, read);
     let mut by_path = BTreeMap::new();
     for (i, module) in modules.iter().enumerate() {
         by_path.entry(module.item.path.clone()).or_insert(i);
@@ -81,7 +93,10 @@ pub fn resolve(modules: &mut [Module], language: &impl Reexports) {
     let mut order: Vec<usize> = (0..modules.len())
         .filter(|&i| modules[i].documented)
         .collect();
-    order.sort_by_key(|&i| modules[i].item.path.len());
+    order.sort_by_key(|&i| {
+        let path = &modules[i].item.path;
+        (path.len(), path.iter().map(String::len).sum::<usize>())
+    });
     let mut resolver = Resolver {
         modules,
         by_path,
@@ -95,6 +110,53 @@ pub fn resolve(modules: &mut [Module], language: &impl Reexports) {
     }
     for (i, items) in added {
         modules[i].item.members.extend(items);
+    }
+}
+
+/// Adds to `modules` those `read` has, for what is exported of them.
+fn read_others(modules: &mut Vec<Module>, read: &mut dyn FnMut(&[String]) -> Option<Module>) {
+    let mut numbers: BTreeMap<Vec<String>, Option<usize>> = BTreeMap::new();
+    for (i, module) in modules.iter().enumerate() {
+        numbers.entry(module.item.path.clone()).or_insert(Some(i));
+    }
+    // What is looked for in which module; all it exports, if nothing.
+    let of = |import: &Import| (import.from.clone(), import.item.clone());
+    let mut wanted: Vec<(Vec<String>, Option<String>)> = modules
+        .iter()
+        .flat_map(|m| m.imports.iter().filter(|i| i.exported).map(of))
+        .collect();
+    let mut seen = BTreeSet::new();
+    while let Some((path, name)) = wanted.pop() {
+        if !seen.insert((path.clone(), name.clone())) {
+            continue;
+        }
+        if let Some(name) = &name {
+            // `from . import _impl`: a module of the package.
+            let mut module = path.clone();
+            module.push(name.clone());
+            wanted.push((module, None));
+        }
+        let number = *numbers.entry(path.clone()).or_insert_with(|| {
+            let module = read(&path)?;
+            modules.push(module);
+            Some(modules.len() - 1)
+        });
+        let Some(module) = number.map(|i| &modules[i]) else {
+            continue;
+        };
+        match name {
+            Some(name) if module.item.members.iter().any(|m| m.name() == name) => {}
+            Some(name) => {
+                for import in &module.imports {
+                    match &import.name {
+                        Some(own) if *own == name => wanted.push(of(import)),
+                        Some(_) => {}
+                        None => wanted.push((import.from.clone(), Some(name.clone()))),
+                    }
+                }
+            }
+            None => wanted.extend(module.imports.iter().filter(|i| i.exported).map(of)),
+        }
     }
 }
 
@@ -126,7 +188,7 @@ impl<L: Reexports> Resolver<'_, L> {
                 item.signature = Some(Signature {
                     text: Some(self.language.text(
                         &name,
-                        &import.from,
+                        &import.written,
                         // Of everything, by its name.
                         match import.name {
                             Some(_) => import.item.as_deref(),
@@ -161,7 +223,7 @@ impl<L: Reexports> Resolver<'_, L> {
                         let members = self.exports(*m, &full, nesting);
                         nesting.pop();
                         item.members.extend(members);
-                        self.language.nest(&mut item);
+                        self.language.moved(&mut item);
                         out.push(item);
                     }
                 }
@@ -198,6 +260,7 @@ impl<L: Reexports> Resolver<'_, L> {
                             self.language.rename(&mut item, &name);
                         }
                         rebase(&mut item, depth, &full);
+                        self.language.moved(&mut item);
                         out.push(item);
                     }
                     if any {
