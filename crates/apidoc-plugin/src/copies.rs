@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use lsdocs_apidoc::docstring::{CopyTag, copied, copy_tags, without_parameters};
-use lsdocs_apidoc::index::Entry;
+use lsdocs_apidoc::index::{Entry, split_name};
 use lsdocs_apidoc::{
-    DocNode, DocSpan, Index, Item, RecordedNode, Resolved, Visibility, placeholder,
+    DocNode, DocSpan, Index, Item, ItemKind, RecordedNode, Resolved, Visibility, placeholder,
 };
 use lsdocs_plugin_sdk::doctree::Span;
 use lsdocs_plugin_sdk::protocol::Diagnostic;
@@ -22,6 +22,7 @@ use crate::{Family, Language, Options, language_of, warning};
 struct Source {
     domain: String,
     path: Vec<String>,
+    kind: ItemKind,
     bases: Vec<String>,
     docs: Option<String>,
     map: Vec<DocSpan>,
@@ -44,9 +45,10 @@ enum Progress {
 struct Sources<'f, F> {
     family: &'f F,
     all: Vec<Source>,
-    index: Index,
-    /// The item of a path: the first with documentation.
-    at: BTreeMap<(String, Vec<String>), usize>,
+    /// By the last part of their names, as a reference splits them.
+    indexes: BTreeMap<String, Index>,
+    /// The items of a path.
+    at: BTreeMap<(String, Vec<String>), Vec<usize>>,
     root: Option<String>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -57,6 +59,7 @@ enum Target {
     /// Something that is not extracted, so what it says is not known.
     Elsewhere,
     Missing,
+    Ambiguous,
 }
 
 /// Replaces the tags in the doc comments of `items` with what they stand
@@ -69,7 +72,9 @@ pub(crate) fn expand<F: Family>(
 ) -> PluginResult<Vec<Diagnostic>> {
     let has_tag = |docs: &str| {
         let docs = docs.to_ascii_lowercase();
-        docs.contains("copy") || docs.contains("@inheritdoc")
+        ["copydoc", "copybrief", "copydetails", "@inheritdoc"]
+            .iter()
+            .any(|tag| docs.contains(tag))
     };
     let any = items
         .iter()
@@ -81,7 +86,7 @@ pub(crate) fn expand<F: Family>(
     let mut sources = Sources {
         family,
         all: Vec::new(),
-        index: Index::new(),
+        indexes: BTreeMap::new(),
         at: BTreeMap::new(),
         root: ctx.project().root.clone(),
         diagnostics: Vec::new(),
@@ -140,22 +145,25 @@ impl<F: Family> Sources<'_, F> {
         let key = file
             .as_ref()
             .map(|f| syntax::file_key(self.root.as_deref(), f));
-        self.index.add(Entry {
-            domain: domain.to_owned(),
-            path: item.path.clone(),
-            kind: item.kind.clone(),
-            object_type: String::new(),
-            page: String::new(),
-            anchor: String::new(),
-        });
-        let at = (domain.to_owned(), item.path.clone());
-        let undocumented = |i: &usize| self.all[*i].docs.is_none();
-        if self.at.get(&at).is_none_or(undocumented) {
-            self.at.insert(at, self.all.len());
+        let last = item.path.last().map(|n| split_name(n));
+        if let Some(last) = last.and_then(|mut parts| parts.pop()) {
+            self.indexes.entry(last).or_default().add(Entry {
+                domain: domain.to_owned(),
+                path: item.path.clone(),
+                kind: item.kind.clone(),
+                object_type: String::new(),
+                page: String::new(),
+                anchor: String::new(),
+            });
         }
+        self.at
+            .entry((domain.to_owned(), item.path.clone()))
+            .or_default()
+            .push(self.all.len());
         self.all.push(Source {
             domain: domain.to_owned(),
             path: item.path.clone(),
+            kind: item.kind.clone(),
             bases: item.bases.clone(),
             docs: item.docs.clone(),
             map: item.docs_map.clone(),
@@ -170,20 +178,61 @@ impl<F: Family> Sources<'_, F> {
         }
     }
 
-    /// The item `name` is, seen from `scope`, in `domain` or those it falls
-    /// back to; never `not`.
-    fn find(&self, domain: &str, name: &str, scope: &[String], not: &[String]) -> Option<usize> {
-        let fallback = language_of(self.family, domain)
+    /// What `name` is, seen from `scope`, in `domain`; only an entry
+    /// `accept` takes.
+    fn resolve(
+        &self,
+        domain: &str,
+        name: &str,
+        scope: &[String],
+        accept: &dyn Fn(&Entry) -> bool,
+    ) -> Resolved<'_> {
+        split_name(name)
+            .last()
+            .and_then(|last| self.indexes.get(last))
+            .map_or(Resolved::Missing, |index| {
+                index.resolve(domain, name, scope, accept)
+            })
+    }
+
+    /// The item at `path` in `domain`, of `kind` if one is given: the first
+    /// with documentation, or else the first.
+    fn item_at(&self, domain: &str, path: &[String], kind: Option<&ItemKind>) -> Option<usize> {
+        let items = self.at.get(&(domain.to_owned(), path.to_vec()))?;
+        let fits = |i: &&usize| kind.is_none_or(|kind| self.all[**i].kind == *kind);
+        items
+            .iter()
+            .filter(fits)
+            .find(|i| self.has_docs(**i))
+            .or_else(|| items.iter().find(fits))
+            .copied()
+    }
+
+    fn has_docs(&self, i: usize) -> bool {
+        let docs = self.all[i].docs.as_deref();
+        docs.is_some_and(|d| !d.trim().is_empty())
+    }
+
+    /// The item `name` is, seen from `scope`, in the domain of the one at
+    /// `of` or those it falls back to; never that one itself.
+    fn find(&self, of: usize, name: &str, scope: &[String]) -> Target {
+        let of = &self.all[of];
+        let fallback = language_of(self.family, &of.domain)
             .map(|l| l.vocabulary().fallback)
             .unwrap_or_default();
-        std::iter::once(domain)
-            .chain(fallback.iter().map(String::as_str))
-            .find_map(
-                |d| match self.index.resolve(d, name, scope, &|e| e.path != not) {
-                    Resolved::Found(e) => self.at.get(&(e.domain.clone(), e.path.clone())).copied(),
-                    _ => None,
-                },
-            )
+        let accept = |e: &Entry| e.path != of.path || e.kind != of.kind;
+        for domain in std::iter::once(&of.domain).chain(&fallback) {
+            match self.resolve(domain, name, scope, &accept) {
+                Resolved::Found(e) => {
+                    return self
+                        .item_at(&e.domain, &e.path, Some(&e.kind))
+                        .map_or(Target::Missing, Target::Item);
+                }
+                Resolved::Ambiguous(_) => return Target::Ambiguous,
+                Resolved::Missing => {}
+            }
+        }
+        Target::Missing
     }
 
     /// The item that the one at `i` overrides, or for a type extends.
@@ -195,22 +244,21 @@ impl<F: Family> Sources<'_, F> {
         };
         // A member is its class's.
         let member_of = self
-            .at
-            .get(&(source.domain.clone(), scope.to_vec()))
-            .filter(|&&class| !self.all[class].bases.is_empty() && source.bases.is_empty());
-        let mut waiting = std::collections::VecDeque::from([member_of.copied().unwrap_or(i)]);
+            .item_at(&source.domain, scope, None)
+            .filter(|&class| !self.all[class].bases.is_empty() && source.bases.is_empty());
+        let mut waiting = std::collections::VecDeque::from([member_of.unwrap_or(i)]);
         let mut seen = BTreeSet::new();
         let mut elsewhere = false;
-        while let Some(class) = waiting.pop_front() {
-            if !seen.insert(class) {
+        while let Some(at) = waiting.pop_front() {
+            if !seen.insert(at) {
                 continue;
             }
-            let class = &self.all[class];
+            let class = &self.all[at];
             for base in &class.bases {
                 let base = base.split(['<', '(']).next().unwrap_or_default().trim();
                 let base = base.rsplit(char::is_whitespace).next().unwrap_or_default();
                 let scope = &class.path[..class.path.len().saturating_sub(1)];
-                let Some(base) = self.find(&class.domain, base, scope, &class.path) else {
+                let Target::Item(base) = self.find(at, base, scope) else {
                     elsewhere = true;
                     continue;
                 };
@@ -218,15 +266,11 @@ impl<F: Family> Sources<'_, F> {
                     let base = &self.all[base];
                     let mut path = base.path.clone();
                     path.push(name.clone());
-                    self.at.get(&(base.domain.clone(), path)).copied()
+                    self.item_at(&base.domain, &path, None)
                 } else {
                     Some(base)
                 };
-                let has_docs = |&i: &usize| {
-                    let docs = self.all[i].docs.as_deref();
-                    docs.is_some_and(|d| !d.trim().is_empty())
-                };
-                match found.filter(has_docs) {
+                match found.filter(|&i| self.has_docs(i)) {
                     Some(found) => return Target::Item(found),
                     None => waiting.push_back(base),
                 }
@@ -258,9 +302,7 @@ impl<F: Family> Sources<'_, F> {
                 None => self.overridden(i),
                 Some(name) => {
                     let source = &self.all[i];
-                    let name = name_of(name, &source.nodes);
-                    self.find(&source.domain, &name, &source.path, &source.path)
-                        .map_or(Target::Missing, Target::Item)
+                    self.find(i, &name_of(name, &source.nodes), &source.path)
                 }
             };
             let target = match target {
@@ -269,6 +311,16 @@ impl<F: Family> Sources<'_, F> {
                     target
                 }
                 Target::Elsewhere => {
+                    self.replace(i, tag.range.clone(), "", "");
+                    continue;
+                }
+                Target::Ambiguous => {
+                    let name = tag.target.as_deref().unwrap_or_default();
+                    let problem = format!(
+                        "several items are named `{}`, so the documentation of none is copied",
+                        name_of(name, &self.all[i].nodes)
+                    );
+                    self.report(i, tag, &problem);
                     self.replace(i, tag.range.clone(), "", "");
                     continue;
                 }
@@ -336,7 +388,7 @@ impl<F: Family> Sources<'_, F> {
                 continue;
             };
             let name = without_parameters(target);
-            let find = |scope: &[String]| match self.index.resolve(domain, name, scope, &|_| true) {
+            let find = |scope: &[String]| match self.resolve(domain, name, scope, &|_| true) {
                 Resolved::Found(e) => Some(&e.path),
                 _ => None,
             };
@@ -391,8 +443,9 @@ impl<F: Family> Sources<'_, F> {
     }
 }
 
-/// The name a tag gives: an extractor may have read it as a reference. In
-/// JSDoc, `#` names a member.
+/// The name a tag gives: an extractor may have read it as a reference. It
+/// is without parameters, template arguments and TSDoc's selectors
+/// (`(run:instance)`) and package. In JSDoc, `#` names a member.
 fn name_of(written: &str, nodes: &[RecordedNode]) -> String {
     let name = match token_at(written).and_then(|(i, _)| nodes.get(i)) {
         Some(RecordedNode {
@@ -401,9 +454,49 @@ fn name_of(written: &str, nodes: &[RecordedNode]) -> String {
         }) => target,
         _ => written,
     };
-    without_parameters(name)
-        .trim_start_matches('#')
-        .replace('#', ".")
+    // `@scope/package#name`, `package/path#name`.
+    let name = match name.split_once('#') {
+        Some((package, name)) if package.contains('/') => name,
+        _ => name,
+    };
+    let mut out = String::new();
+    let mut rest = name;
+    // `(name:selector)`, but not parameters (`(ns::T)`).
+    while let Some((before, after)) = rest.split_once('(')
+        && let Some((inside, after)) = after.split_once(')')
+        && let Some((name, selector)) = inside.split_once(':')
+        && !selector.contains([':', ',', ' '])
+    {
+        out.push_str(before);
+        out.push_str(name);
+        rest = after;
+    }
+    out.push_str(rest);
+    let name = without_parameters(&out);
+    let name = if name.contains("operator") {
+        name.to_owned()
+    } else {
+        without_arguments(name)
+    };
+    name.trim_start_matches('#').replace('#', ".")
+}
+
+/// `name` without what is in angle brackets (`Vec<int>::at`).
+fn without_arguments(name: &str) -> String {
+    let mut depth = 0usize;
+    name.chars()
+        .filter(|c| {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    return false;
+                }
+                _ => {}
+            }
+            depth == 0
+        })
+        .collect()
 }
 
 /// `text` with its placeholders `by` further on.

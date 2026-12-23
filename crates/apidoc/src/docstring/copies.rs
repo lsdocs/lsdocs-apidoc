@@ -32,7 +32,7 @@ pub struct CopyTag {
 /// order. `fences` is whether its markup has fenced code blocks.
 ///
 /// In the Doxygen style, `\copydoc name`, `\copybrief name` and
-/// `\copydetails name` start a line. In the JSDoc style, they are
+/// `\copydetails name` are anywhere in a line. In the JSDoc style, they are
 /// `{@inheritDoc name}` and, for what the item overrides, `{@inheritDoc}`
 /// or a line `@inheritDoc`. Tags in code are text.
 pub fn copy_tags(text: &str, style: DocStyle, fences: bool) -> Vec<CopyTag> {
@@ -52,24 +52,13 @@ pub fn copy_tags(text: &str, style: DocStyle, fences: bool) -> Vec<CopyTag> {
         if let Some(rest) = tags::text_after_tag(line, style) {
             code.holds(rest);
         }
+        if style == DocStyle::Doxygen {
+            out.extend(commands(line, start));
+            continue;
+        }
         let indent = line.len() - line.trim_start().len();
         let tag = &line[indent..];
-        if style == DocStyle::Doxygen {
-            let part = match command(tag) {
-                Some("copydoc") => Part::All,
-                Some("copybrief") => Part::Brief,
-                Some("copydetails") => Part::Details,
-                _ => continue,
-            };
-            let (target, len) = target(tag);
-            if let Some(target) = target {
-                out.push(CopyTag {
-                    range: start + indent..start + indent + len,
-                    part,
-                    target: Some(target.to_owned()),
-                });
-            }
-        } else if tag.eq_ignore_ascii_case("@inheritdoc") {
+        if tag.eq_ignore_ascii_case("@inheritdoc") {
             out.push(CopyTag {
                 range: start + indent..start + line.len(),
                 part: Part::All,
@@ -82,23 +71,82 @@ pub fn copy_tags(text: &str, style: DocStyle, fences: bool) -> Vec<CopyTag> {
     out
 }
 
+/// The `\copydoc` commands and the like in `line`, which starts at `start`.
+fn commands(line: &str, start: usize) -> Vec<CopyTag> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(found) = line[at..].find(['\\', '@']) {
+        let from = at + found;
+        at = from + 1;
+        let part = match command(&line[from..]) {
+            Some("copydoc") => Part::All,
+            Some("copybrief") => Part::Brief,
+            Some("copydetails") => Part::Details,
+            _ => continue,
+        };
+        let before = &line[..from];
+        if in_code(before) || !(before.is_empty() || before.ends_with(char::is_whitespace)) {
+            continue;
+        }
+        if let (Some(target), len) = target(&line[from..]) {
+            at = from + len;
+            out.push(CopyTag {
+                range: start + from..start + at,
+                part,
+                target: Some(target.to_owned()),
+            });
+        }
+    }
+    out
+}
+
+/// Whether what follows `before` on its line is in inline code.
+fn in_code(before: &str) -> bool {
+    before.matches('`').count() % 2 == 1
+}
+
 /// The name after the command `tag` starts with, and where it ends:
-/// parameters may hold spaces.
+/// parameters may hold spaces, `operator bool` does, and `const` may
+/// follow.
 fn target(tag: &str) -> (Option<&str>, usize) {
-    let name = tag.len() - tag.trim_start_matches(|c: char| !c.is_whitespace()).len();
-    let from = name + (tag[name..].len() - tag[name..].trim_start().len());
-    let mut depth = 0;
-    let end = tag[from..]
+    let name = tag.find(char::is_whitespace).unwrap_or(tag.len());
+    let from = tag.len() - tag[name..].trim_start().len();
+    let mut end = name_end(tag, from);
+    if tag[from..end].ends_with("operator") {
+        let next = tag.len() - tag[end..].trim_start().len();
+        end = name_end(tag, next);
+    }
+    if end == from {
+        return (None, end);
+    }
+    let target = &tag[from..end];
+    if target.ends_with(')')
+        && let Some(rest) = tag[end..].trim_start().strip_prefix("const")
+        && !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+    {
+        end = tag.len() - rest.len();
+    }
+    (Some(target), end)
+}
+
+/// Where the word at `from` in `text` ends, spaces in parentheses and
+/// angle brackets aside.
+fn name_end(text: &str, from: usize) -> usize {
+    // Not the brackets of `operator<`.
+    let angles = !text[from..].contains("operator");
+    let mut depth = 0i32;
+    text[from..]
         .find(|c: char| {
             match c {
                 '(' => depth += 1,
                 ')' => depth -= 1,
+                '<' if angles => depth += 1,
+                '>' if angles => depth -= 1,
                 _ => {}
             }
             depth <= 0 && c.is_whitespace()
         })
-        .map_or(tag.len(), |len| from + len);
-    ((end > from).then(|| &tag[from..end]), end)
+        .map_or(text.len(), |len| from + len)
 }
 
 /// The `{@inheritDoc}` tags in `line`, which starts at `start`.
@@ -111,8 +159,7 @@ fn inline_tags(line: &str, start: usize) -> Vec<CopyTag> {
             let rest = &line[at + TAG.len()..];
             let len = rest.find('}')?;
             let name = &rest[..len];
-            let in_code = line[..at].matches('`').count() % 2 == 1;
-            if in_code || !(name.is_empty() || name.starts_with(char::is_whitespace)) {
+            if in_code(&line[..at]) || !(name.is_empty() || name.starts_with(char::is_whitespace)) {
                 return None;
             }
             let name = name.trim();
@@ -148,7 +195,15 @@ pub fn copied(
         let first = parts.len() == 1;
         let new = match style {
             DocStyle::Jsdoc => after_tag.is_some(),
-            _ if in_code || !first || parts[0].trim().is_empty() => false,
+            // Nothing before its first section.
+            _ if first && parts[0].trim().is_empty() => {
+                after_tag.is_some()
+                    && !matches!(
+                        command(line.trim_start()),
+                        Some("brief" | "short" | "details")
+                    )
+            }
+            _ if in_code || !first => false,
             _ => line.trim().is_empty() || after_tag.is_some(),
         };
         if new {

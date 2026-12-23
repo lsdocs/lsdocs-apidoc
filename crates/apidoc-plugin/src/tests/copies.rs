@@ -266,3 +266,70 @@ async fn private_items_are_copied_from() {
     assert_eq!(warnings(&out), [""; 0]);
     assert_eq!(lines(&out, "fk.pkg.f"), ["Adds."]);
 }
+
+/// Each way to write a tag: what is shown for it.
+#[tokio::test]
+async fn tags_as_they_are_written() {
+    let method = |name: &str, docs: &str| json!({"kind": "method", "path": ["pkg", "V", name], "docs": docs});
+    for (style, docs, expected) in [
+        (
+            "doxygen",
+            "\\brief \\copybrief add\n\n\\details \\copydetails add",
+            &["Adds.", "Slowly."][..],
+        ),
+        (
+            "doxygen",
+            "Like: \\copydoc V::go and more.",
+            &["Like:", "Goes.", "and more."],
+        ),
+        (
+            "doxygen",
+            "The `\\copydoc add` command.",
+            &["The \\copydoc add command."],
+        ),
+        ("doxygen", "\\copydoc V::operator()(int) const", &["Calls."]),
+        ("doxygen", "\\copydoc V::operator bool", &["Is it."]),
+        (
+            "doxygen",
+            "\\copydoc V::operator bool() const\nMine.",
+            &["Is it.", "Mine."],
+        ),
+        ("doxygen", "\\copydoc V<int, T>::go(int)", &["Goes."]),
+        ("doxygen", "Mine.\n\\copybrief only_params", &["Mine."]),
+        // The struct of its own name.
+        ("doxygen", "\\copydoc f", &["A struct."]),
+        ("jsdoc", "{@inheritDoc V.(go:instance)}", &["Goes."]),
+        ("jsdoc", "{@inheritDoc (V:class).go}", &["Goes."]),
+        ("jsdoc", "{@inheritDoc @scope/lib#V.go}", &["Goes."]),
+        ("jsdoc", "{@inheritDoc V#go}", &["Goes."]),
+    ] {
+        let members = vec![
+            function(&["pkg", "add"], "Adds.\n\nSlowly."),
+            function(&["pkg", "only_params"], "\\param a One."),
+            json!({"kind": "class", "path": ["pkg", "V"], "docs": "A V.", "members": [
+                method("go", "Goes."),
+                method("operator()", "Calls."),
+                method("operator bool", "Is it."),
+            ]}),
+            json!({"kind": "class", "path": ["pkg", "f"], "docs": "A struct."}),
+            function(&["pkg", "f"], docs),
+        ];
+        let out = run(style, members, PLACE_F).await;
+        assert_eq!(warnings(&out), [""; 0], "{docs}");
+        assert_eq!(lines(&out, "fk.pkg.f"), expected, "{docs}");
+    }
+}
+
+#[tokio::test]
+async fn a_name_of_several_items() {
+    let members = vec![
+        class("A", &[], "", &[("run", "Runs.")]),
+        class("B", &[], "", &[("run", "Runs too.")]),
+        function(&["pkg", "f"], "\\copydoc run"),
+    ];
+    let out = run("doxygen", members, PLACE_F).await;
+    assert_eq!(
+        warnings(&out),
+        ["`pkg.f`: several items are named `run`, so the documentation of none is copied"]
+    );
+}
