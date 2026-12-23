@@ -321,7 +321,7 @@ fn parameters() {
     }
     assert_eq!(
         doxygen("\\param a,b Both.").params,
-        [entry(Some("a,b"), None, "Both.")]
+        [entry(Some("a, b"), None, "Both.")]
     );
     let one = |text: &str| jsdoc(&format!("@param {text}")).params.remove(0);
     let optional = |e: Entry, default: Option<&str>| Entry {
@@ -460,4 +460,112 @@ fn several_type_parameters() {
             "{written}"
         );
     }
+}
+
+#[test]
+fn a_titled_paragraph_may_start_after_a_blank_line() {
+    let docs = doxygen("Runs.\n\\par Usage\n\n\\code\nrun\n\\endcode\n\nMore.");
+    assert_eq!(docs.sections, [section("Usage", "\\code\nrun\n\\endcode")]);
+    assert_eq!(docs.body, "Runs.\n\nMore.");
+    // Another section's mark alone does not take what follows.
+    let docs = doxygen("Runs.\n\\todo\n\nMore.");
+    assert_eq!(docs.sections, [section("Todo", "")]);
+    assert_eq!(docs.body, "Runs.\n\nMore.");
+}
+
+#[test]
+fn related_items() {
+    for (text, expected) in [
+        ("a", &["a"][..]),
+        (
+            "a(), b::c(int, char), ~d",
+            &["a()", "b::c(int, char)", "~d"],
+        ),
+        (
+            "a, https://example.com/x,y",
+            &["a", "https://example.com/x", "y"],
+        ),
+        ("a.b.", &["a.b"]),
+        // Text, not a list of names.
+        ("a, b for details", &["a, b for details"]),
+        (
+            "[the docs](https://example.com)",
+            &["[the docs](https://example.com)"],
+        ),
+        ("", &[]),
+    ] {
+        assert_eq!(
+            doxygen(&format!("\\see {text}")).see_also,
+            expected,
+            "{text}"
+        );
+        assert_eq!(jsdoc(&format!("@see {text}")).see_also, expected, "{text}");
+    }
+}
+
+#[test]
+fn exceptions_without_a_type() {
+    for style in [DocStyle::Doxygen, DocStyle::Jsdoc] {
+        for (text, ty, rest) in [
+            ("If it fails.", None, "If it fails."),
+            ("when it fails.", None, "when it fails."),
+            ("An error.", None, "An error."),
+            ("Error If it fails.", Some("Error"), "If it fails."),
+            ("std::bad_alloc", Some("std::bad_alloc"), ""),
+            ("Oops when it fails.", Some("Oops"), "when it fails."),
+        ] {
+            assert_eq!(
+                parse(&format!("@throws {text}"), style).raises,
+                [entry(None, ty, rest)],
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hyphen_before_the_text_is_no_list() {
+    for style in [DocStyle::Doxygen, DocStyle::Jsdoc] {
+        let docs = parse(
+            "@returns - The sum.\n@todo - Later,\nmaybe.\n@deprecated - Old.",
+            style,
+        );
+        assert_eq!(docs.returns, Some(entry(None, None, "The sum.")));
+        assert_eq!(docs.sections, [section("Todo", "Later,\nmaybe.")]);
+        assert_eq!(docs.deprecated.as_deref(), Some("Old."));
+        // A list is.
+        let docs = parse("@returns - One.\n- Two.\n@todo\n- One.", style);
+        assert_eq!(docs.returns, Some(entry(None, None, "- One.\n- Two.")));
+        assert_eq!(docs.sections, [section("Todo", "- One.")]);
+    }
+    let docs = jsdoc("@returns {number} - The sum.");
+    assert_eq!(docs.returns, Some(entry(None, Some("number"), "The sum.")));
+}
+
+#[test]
+fn versions_and_joint_parameters() {
+    assert_eq!(
+        doxygen("\\since 1.0\n\\since 2.0 (Windows)")
+            .since
+            .as_deref(),
+        Some("1.0, 2.0 (Windows)")
+    );
+    assert_eq!(
+        doxygen("\\param[in] a,b Both.\n\\param c, the last.").params,
+        [
+            Entry {
+                direction: Some("in".into()),
+                ..entry(Some("a, b"), None, "Both.")
+            },
+            entry(Some("c"), None, "the last."),
+        ]
+    );
+}
+
+#[test]
+fn a_decorator_in_an_example_is_code() {
+    let docs = jsdoc("@example\n@Injectable\nclass A {}\n@returns A.");
+    assert_eq!(docs.examples[0].text, "@Injectable\nclass A {}");
+    assert!(docs.sections.is_empty());
+    assert_eq!(docs.returns, Some(entry(None, None, "A.")));
 }

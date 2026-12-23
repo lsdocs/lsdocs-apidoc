@@ -187,3 +187,52 @@ async fn tags_after_a_heading_in_restructuredtext() {
     let shown = lines(block(&out[0].0, "fk.pkg.f").children());
     assert!(shown.contains(&"Parameters".to_owned()), "{shown:?}");
 }
+
+#[tokio::test]
+async fn related_items_render() {
+    let token = placeholder(0);
+    let docs =
+        format!("@see helper(), https://example.com\n@see The *docs* of {token}.\n@see helper");
+    let nodes = shown(&docs, "jsdoc").await;
+    assert_eq!(
+        lines(&nodes),
+        [
+            "See also",
+            "helper(), https://example.com, The docs of helper()., helper"
+        ]
+    );
+    assert_eq!(
+        links(&nodes),
+        [
+            "helper() -> #fk.pkg.helper",
+            "https://example.com -> https://example.com",
+            "helper() -> #fk.pkg.helper",
+            "helper -> #fk.pkg.helper",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sections_of_one_title_are_one() {
+    let docs = "\\author Ann\n\\warning Hot.\n\\author Bo\n\\warning Wet.";
+    assert_eq!(
+        lines(&shown(docs, "doxygen").await),
+        ["Author", "Ann", "Bo", "Hot.", "Wet."]
+    );
+}
+
+/// The time to show a comment grows with its length, not its square.
+#[tokio::test]
+async fn a_long_comment_is_read_once() {
+    let docs: String = (0..2000)
+        .map(|i| format!("\\param p{i} The {i}.\n"))
+        .collect();
+    let mut options = options(&docs, "doxygen");
+    let at: Vec<u32> = (0..2000).map(|i| i * 100).collect();
+    let f = &mut options["items"][0]["members"][1];
+    f["docs_map"] = json!(lsdocs_apidoc::docs_map_of_lines(&docs, &at));
+    f["location"] = json!({"file": "src/pkg.fk", "line": 1});
+    let start = std::time::Instant::now();
+    build(&[("guide.md", PLACE)], options).await;
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
