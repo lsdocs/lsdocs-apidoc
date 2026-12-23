@@ -13,6 +13,65 @@ use crate::{Family, Language, language_of};
 /// give it any number.
 const MAX: usize = 64;
 
+/// Ends the path of a re-export set aside for the module it shares its
+/// name with: `geo.solve`, the function, beside the module `geo.solve`. No
+/// name of a language has it.
+const ASIDE: char = '\0';
+
+/// `path`, of a re-export beside a module of that name.
+pub(crate) fn aside(path: &[String]) -> Vec<String> {
+    let mut path = path.to_vec();
+    if let Some(last) = path.last_mut() {
+        last.push(ASIDE);
+    }
+    path
+}
+
+/// Whether `path` is that of a re-export beside another item: no link goes
+/// there.
+pub(crate) fn is_aside(path: &[String]) -> bool {
+    path.iter().any(|part| part.ends_with(ASIDE))
+}
+
+/// `path` as it is written.
+pub(crate) fn written(path: &[String]) -> Vec<String> {
+    path.iter()
+        .map(|part| part.trim_end_matches(ASIDE).to_owned())
+        .collect()
+}
+
+/// Sets the re-exports aside that share the path of another item, in the
+/// domains whose re-exports are names.
+pub(crate) fn set_aside<F: Family>(family: &F, items: &mut [Item]) {
+    fn mark(item: &mut Item, paths: &BTreeSet<Vec<String>>) {
+        if item.reexport_of.is_some() && paths.contains(&item.path) {
+            item.path = aside(&item.path);
+        }
+        for member in &mut item.members {
+            mark(member, paths);
+        }
+    }
+    for language in family.languages() {
+        if !language.reexports_are_names() {
+            continue;
+        }
+        let of = |top: &Item| {
+            language_of(family, top.domain.as_deref().unwrap_or_default()).map(Language::domain)
+                == Some(language.domain())
+        };
+        let paths = items
+            .iter()
+            .filter(|top| of(top))
+            .flat_map(Item::walk)
+            .filter(|item| item.reexport_of.is_none())
+            .map(|item| item.path.clone())
+            .collect();
+        for top in items.iter_mut().filter(|top| of(top)) {
+            mark(top, &paths);
+        }
+    }
+}
+
 /// The re-exports that are names of an extracted item.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Names {
@@ -98,13 +157,23 @@ impl Names {
         found.then_some(path)
     }
 
+    /// Like [`own`](Self::own), by a re-export beside a module or another
+    /// item of its name.
+    pub fn beside(&self, domain: &str, path: &[String]) -> Option<Vec<String>> {
+        (1..=path.len()).rev().find_map(|depth| {
+            let mut full = self.stands_for(domain, &aside(&path[..depth]))?.to_vec();
+            full.extend_from_slice(&path[depth..]);
+            Some(self.own(domain, &full).unwrap_or(full))
+        })
+    }
+
     /// The other names of the item at `path`.
     pub fn of(&self, domain: &str, path: &[String]) -> Vec<Vec<String>> {
         let mut out = Vec::new();
         if !self.names.0.is_empty() {
             self.collect(domain, path, &mut Vec::new(), &mut out);
         }
-        out
+        out.iter().map(|path| written(path)).collect()
     }
 
     /// Adds the names `path` has by the re-exports not in `used`, which led

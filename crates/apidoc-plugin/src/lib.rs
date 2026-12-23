@@ -147,6 +147,7 @@ mod domain;
 mod extraction;
 mod family;
 mod groups;
+mod items;
 mod names;
 pub mod reexports;
 mod render;
@@ -348,7 +349,7 @@ pub(crate) struct State {
     /// directive's name is looked up, in its scope.
     pub extracted: Opaque<Index>,
     /// The extracted items (top-level, each with its members), for `auto`.
-    pub items: Opaque<Vec<Item>>,
+    pub items: Opaque<items::Items>,
     /// The doc comment syntax of each file an extracted item is in, keyed
     /// by [`syntax::file_key`].
     pub syntax: Opaque<BTreeMap<String, syntax::FileSyntax>>,
@@ -363,6 +364,9 @@ pub(crate) struct State {
     pub owners: Opaque<showing::Owners>,
     /// The re-exports that are names of an item.
     pub names: Opaque<names::Names>,
+    /// The re-exports whose items are shown in their place, as no other
+    /// place has them.
+    pub in_place: Opaque<showing::ByItem<()>>,
 }
 
 /// A parsed doc comment piece: its key and nodes.
@@ -381,43 +385,46 @@ impl State {
     /// The extracted item of `domain` at `path` (the last one, if two
     /// have it).
     pub fn item(&self, domain: &str, path: &[String]) -> Option<&Item> {
-        self.items_of(domain).rfind(|item| item.path == path)
+        self.items.0.at(domain, path).next_back()
     }
 
-    /// The extracted item `path` is any name of.
-    pub fn find(&self, domain: &str, path: &[String]) -> Option<&Item> {
-        self.item(domain, path)
-            .or_else(|| self.item(domain, &self.names.0.own(domain, path)?))
-            .map(|item| self.named(domain, item))
-    }
-
-    /// The extracted item `item` is a name of, or itself.
-    pub fn named<'s>(&'s self, domain: &str, item: &'s Item) -> &'s Item {
-        self.names
-            .0
-            .stands_for(domain, &item.path)
-            .and_then(|path| self.item(domain, path))
-            .unwrap_or(item)
-    }
-
-    /// Shows the item at `of` in place of its re-export at `path`.
-    fn show_in_place(&mut self, domain: &str, path: &[String], of: &[String]) {
-        fn replace(item: &mut Item, path: &[String], shown: &Item) {
-            for member in &mut item.members {
-                if member.path == path && member.reexport_of.is_some() {
-                    *member = shown.clone();
-                } else if path.starts_with(&member.path) {
-                    replace(member, path, shown);
-                }
-            }
-        }
-        let Some(shown) = self.item(domain, of).cloned() else {
-            return;
+    /// The extracted items `path` is any name of, the last of each path
+    /// first.
+    pub fn find(&self, domain: &str, path: &[String]) -> Vec<&Item> {
+        let names = &self.names.0;
+        let at = |path: &[String]| -> Vec<&Item> {
+            let items = self.items.0.at(domain, path).rev();
+            items.flat_map(|item| self.named(domain, item)).collect()
         };
-        for top in &mut self.items.0 {
-            if top.domain.as_deref() == Some(domain) && path.starts_with(&top.path) {
-                replace(top, path, &shown);
-            }
+        let mut found = at(path);
+        if found.is_empty()
+            && let Some(own) = names.own(domain, path)
+        {
+            found = at(&own);
+        }
+        // One of another construct by the same name.
+        match names.beside(domain, path) {
+            Some(own) => found.extend(at(&own)),
+            None => found.extend(at(&names::aside(path))),
+        }
+        found
+    }
+
+    /// The extracted items `item` is a name of, or itself.
+    pub fn named<'s>(&'s self, domain: &str, item: &'s Item) -> Vec<&'s Item> {
+        match self.names.0.stands_for(domain, &item.path) {
+            Some(path) => self.items.0.at(domain, path).rev().collect(),
+            None => vec![item],
+        }
+    }
+
+    /// What an auto directive shows.
+    pub fn listing(&self) -> showing::Listing<'_, '_> {
+        showing::Listing {
+            items: &self.items.0,
+            names: &self.names.0,
+            laid_out: &self.laid_out.0,
+            in_place: &self.in_place.0,
         }
     }
 
@@ -425,6 +432,7 @@ impl State {
     pub fn items_of(&self, domain: &str) -> impl DoubleEndedIterator<Item = &Item> {
         self.items
             .0
+            .tops()
             .iter()
             .filter(move |top| top.domain.as_deref() == Some(domain))
             .flat_map(Item::walk)
@@ -1096,6 +1104,7 @@ impl<F: Family> RunProject for Generate<F> {
                 item.retain(&|i| i.visibility == Visibility::Public);
             }
         }
+        names::set_aside(family, &mut items);
         state.names = Opaque(names::Names::read(family, &items));
         // Every extracted item, where auto directives look names up, and
         // the doc comment syntax of the files they are in.
@@ -1121,6 +1130,9 @@ impl<F: Family> RunProject for Generate<F> {
                 if state.names.0.stands_for(domain, &item.path).is_some() {
                     continue; // A name of the item it stands for.
                 }
+                if names::is_aside(&item.path) {
+                    continue; // Found by the item beside it.
+                }
                 let names = state.names.0.of(domain, &item.path);
                 for path in std::iter::once(item.path.clone()).chain(names) {
                     state.extracted.0.add(Entry {
@@ -1134,7 +1146,7 @@ impl<F: Family> RunProject for Generate<F> {
                 }
             }
         }
-        state.items = Opaque(items);
+        state.items = Opaque(items.into());
         let syntax = state.syntax.0.clone();
         // One renderer and vocabulary per domain, for every placement.
         let renderers: Vec<_> = languages
@@ -1148,7 +1160,7 @@ impl<F: Family> RunProject for Generate<F> {
         let (found, diagnostics) = groups::resolve(
             family,
             &patterns,
-            &state.items.0,
+            state.items.0.tops(),
             &state.names.0,
             |domain, item| {
                 renderers
@@ -1197,7 +1209,6 @@ impl<F: Family> RunProject for Generate<F> {
             by_name.into_iter().chain(by_group).collect();
         // The re-exports listed so far, and those that show their item.
         let mut reexports: std::collections::VecDeque<Reexport> = std::collections::VecDeque::new();
-        let mut in_place: BTreeSet<showing::Key> = BTreeSet::new();
         loop {
             let Some(queued) = queue.pop_front() else {
                 // All else is placed.
@@ -1206,13 +1217,12 @@ impl<F: Family> RunProject for Generate<F> {
                 };
                 let domain = r.placement.domain.clone();
                 let key = (domain.clone(), r.path.clone());
-                if !in_place.contains(&key) {
-                    if owners.0.contains_key(&(domain.clone(), r.of.clone())) {
-                        continue;
-                    }
-                    state.show_in_place(&domain, &r.path, &r.of);
-                    in_place.insert(key);
+                if !state.in_place.0.0.contains_key(&key)
+                    && owners.0.contains_key(&(domain.clone(), r.of.clone()))
+                {
+                    continue;
                 }
+                state.in_place.0.0.insert(key, ());
                 queue.push_back(Queued {
                     placement: r.placement,
                     page: r.page,
@@ -1242,7 +1252,7 @@ impl<F: Family> RunProject for Generate<F> {
                 continue;
             };
             let found = match &known {
-                Some(path) => state.item(&domain, path).into_iter().collect(),
+                Some(path) => state.items.0.at(&domain, path).collect(),
                 None => match showing::resolve(&state, vocabulary, &placement) {
                     Ok(items) => items,
                     Err(_) => continue,
@@ -1285,7 +1295,7 @@ impl<F: Family> RunProject for Generate<F> {
                 let mut around: Vec<showing::Key> = Vec::new();
                 while let Some((one, depth)) = stack.pop() {
                     if let Some(of) = state.names.0.stands_for(&domain, &one.path)
-                        && state.item(&domain, of).is_some_and(|i| !i.kind.is_module())
+                        && state.items.0.at(&domain, of).any(|i| !i.kind.is_module())
                     {
                         reexports.push_back(Reexport {
                             path: one.path.clone(),
@@ -1370,8 +1380,13 @@ impl<F: Family> RunProject for Generate<F> {
                         }));
                     }
                     if placement.members {
-                        let members: Vec<&Item> =
-                            showing::listed(one, &domain, &laid_out).collect();
+                        let listing = showing::Listing {
+                            items: &state.items.0,
+                            names: &state.names.0,
+                            laid_out: &laid_out,
+                            in_place: &state.in_place.0,
+                        };
+                        let members = listing.listed(one, &domain);
                         stack.extend(members.into_iter().rev().map(|m| (m, depth + 1)));
                     }
                 }
@@ -1395,7 +1410,9 @@ impl<F: Family> RunProject for Generate<F> {
                             by_group,
                         },
                     );
-                    if state.names.0.stands_for(&domain, &item.path).is_some() {
+                    if state.names.0.stands_for(&domain, &item.path).is_some()
+                        || names::is_aside(&item.path)
+                    {
                         continue; // Links go to the item.
                     }
                     let anchor = lsdocs_apidoc::anchor(&domain, &item.path);

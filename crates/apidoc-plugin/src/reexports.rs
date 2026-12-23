@@ -10,6 +10,12 @@ use lsdocs_apidoc::{Item, ItemKind, Location, Signature, Visibility};
 pub struct Module {
     /// The module, with the items it defines itself as members.
     pub item: Item,
+    /// The item it is where it is imported whole (`export =`), if it is not
+    /// itself then.
+    pub whole: Option<String>,
+    /// The names `*` takes of it, if it lists them; else those
+    /// [`Reexports::in_all`] says.
+    pub all: Option<BTreeSet<String>>,
     /// Whether it is documented itself. Another one is only read for what
     /// documented ones export of it.
     pub documented: bool,
@@ -60,6 +66,9 @@ pub trait Reexports {
     }
 }
 
+/// The kind of a re-export ([`ItemKind::Other`]).
+pub(crate) const KIND: &str = "re-export";
+
 /// What a name in a module is.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Found {
@@ -102,12 +111,18 @@ pub fn resolve(
         by_path,
         language,
         moved: BTreeMap::new(),
+        private: BTreeSet::new(),
     };
-    let mut added = Vec::new();
+    // Whole modules last: what is exported by its own name too is there.
+    let mut slots = Vec::new();
     for i in order {
         let path = resolver.modules[i].item.path.clone();
-        added.push((i, resolver.exports(i, &path, &mut vec![i])));
+        slots.push((i, resolver.exports(i, &path)));
     }
+    let added: Vec<(usize, Vec<Item>)> = slots
+        .into_iter()
+        .map(|(i, slots)| (i, resolver.fill(slots, &mut vec![i])))
+        .collect();
     for (i, items) in added {
         modules[i].item.members.extend(items);
     }
@@ -155,7 +170,12 @@ fn read_others(modules: &mut Vec<Module>, read: &mut dyn FnMut(&[String]) -> Opt
                     }
                 }
             }
-            None => wanted.extend(module.imports.iter().filter(|i| i.exported).map(of)),
+            None => {
+                wanted.extend(module.imports.iter().filter(|i| i.exported).map(of));
+                if module.whole.is_some() {
+                    wanted.push((path, module.whole.clone()));
+                }
+            }
         }
     }
 }
@@ -166,12 +186,21 @@ struct Resolver<'m, L> {
     language: &'m L,
     /// Where the items that are not public where they are defined are.
     moved: BTreeMap<Found, Vec<String>>,
+    /// Those exported that are private all the same.
+    private: BTreeSet<Found>,
+}
+
+/// What a module exports by a name.
+enum Slot {
+    Item(Box<Item>),
+    /// A module that is not documented itself (its number), by its new
+    /// path, and the re-export it is if it is elsewhere already.
+    Module(usize, Vec<String>, Box<Item>),
 }
 
 impl<L: Reexports> Resolver<'_, L> {
-    /// What the module `i`, shown at `path`, exports of others. `nesting`
-    /// is the modules shown in each other around it.
-    fn exports(&mut self, i: usize, path: &[String], nesting: &mut Vec<usize>) -> Vec<Item> {
+    /// What the module `i`, shown at `path`, exports of others.
+    fn exports(&mut self, i: usize, path: &[String]) -> Vec<Slot> {
         let mut out = Vec::new();
         for (name, import) in self.names(i, &mut BTreeSet::new()) {
             let Some(import) = import else {
@@ -183,7 +212,7 @@ impl<L: Reexports> Resolver<'_, L> {
             let mut full = path.to_vec();
             full.push(name.clone());
             let reexport = |of: Vec<String>| {
-                let mut item = Item::new(ItemKind::Other("re-export".into()), full.clone());
+                let mut item = Item::new(ItemKind::Other(KIND.into()), full.clone());
                 item.location.clone_from(&import.location);
                 item.signature = Some(Signature {
                     text: Some(self.language.text(
@@ -200,31 +229,21 @@ impl<L: Reexports> Resolver<'_, L> {
                 item.reexport_of = Some(of);
                 item
             };
+            let mut push = |item: Item| out.push(Slot::Item(Box::new(item)));
             match &found {
                 // Not a name in a circle of them.
                 Found::Elsewhere(of) if *of == full => {}
-                Found::Elsewhere(of) => out.push(reexport(of.clone())),
+                Found::Elsewhere(of) => push(reexport(of.clone())),
                 Found::Module(m) => {
                     let module = &self.modules[*m];
                     if module.documented {
                         // A module in its package is there already.
                         if module.item.path != full {
-                            out.push(reexport(module.item.path.clone()));
+                            push(reexport(module.item.path.clone()));
                         }
-                    } else if let Some(at) = self.moved.get(&found) {
-                        out.push(reexport(at.clone()));
-                    } else if !nesting.contains(m) {
-                        self.moved.insert(found.clone(), full.clone());
-                        let mut item = module.item.clone();
-                        let depth = item.path.len();
-                        self.language.rename(&mut item, &name);
-                        rebase(&mut item, depth, &full);
-                        nesting.push(*m);
-                        let members = self.exports(*m, &full, nesting);
-                        nesting.pop();
-                        item.members.extend(members);
-                        self.language.moved(&mut item);
-                        out.push(item);
+                    } else {
+                        let other = reexport(Vec::new());
+                        out.push(Slot::Module(*m, full, Box::new(other)));
                     }
                 }
                 Found::Item(m, own) => {
@@ -238,35 +257,115 @@ impl<L: Reexports> Resolver<'_, L> {
                         .collect();
                     let public = items.iter().find(|i| i.visibility == Visibility::Public);
                     if let (true, Some(item)) = (module.documented, public) {
-                        out.push(reexport(item.path.clone()));
+                        push(reexport(item.path.clone()));
                         continue;
                     }
                     if let Some(at) = self.moved.get(&found) {
-                        out.push(reexport(at.clone()));
+                        push(reexport(at.clone()));
                         continue;
                     }
-                    let mut any = false;
+                    let visibility = |item: &Item| match item.visibility {
+                        Visibility::Public => Visibility::Public,
+                        _ => self.language.visibility(item, &name),
+                    };
+                    if items
+                        .iter()
+                        .any(|item| visibility(item) == Visibility::Public)
+                    {
+                        self.moved.insert(found.clone(), full.clone());
+                    } else if module.documented || !self.private.insert(found.clone()) {
+                        continue; // Where it is defined, or first exported.
+                    }
                     for item in items {
-                        let mut item = item.clone();
-                        if item.visibility != Visibility::Public {
-                            item.visibility = self.language.visibility(&item, &name);
-                            if module.documented && item.visibility != Visibility::Public {
-                                continue; // Where it is defined.
-                            }
+                        let visibility = visibility(item);
+                        if module.documented && visibility != Visibility::Public {
+                            continue;
                         }
-                        any = true;
+                        let mut item = item.clone();
+                        item.visibility = visibility;
                         let depth = item.path.len();
                         if *own != name {
                             self.language.rename(&mut item, &name);
                         }
                         rebase(&mut item, depth, &full);
                         self.language.moved(&mut item);
-                        out.push(item);
-                    }
-                    if any {
-                        self.moved.insert(found, full.clone());
+                        push(item);
                     }
                 }
+            }
+        }
+        out
+    }
+
+    /// The items of `slots`, with the modules among them. `nesting` is the
+    /// modules shown in each other around them.
+    fn fill(&mut self, slots: Vec<Slot>, nesting: &mut Vec<usize>) -> Vec<Item> {
+        let mut out = Vec::new();
+        for slot in slots {
+            let (m, full, mut reexport) = match slot {
+                Slot::Item(item) => {
+                    out.push(*item);
+                    continue;
+                }
+                Slot::Module(m, full, reexport) => (m, full, reexport),
+            };
+            if let Some(at) = self.moved.get(&Found::Module(m)) {
+                reexport.reexport_of = Some(at.clone());
+                out.push(*reexport);
+                continue;
+            }
+            if nesting.contains(&m) {
+                continue;
+            }
+            self.moved.insert(Found::Module(m), full.clone());
+            let mut item = self.modules[m].item.clone();
+            let depth = item.path.len();
+            if let Some(name) = full.last() {
+                self.language.rename(&mut item, name);
+            }
+            rebase(&mut item, depth, &full);
+            let own = std::mem::take(&mut item.members);
+            item.members = self.own(m, own);
+            nesting.push(m);
+            let slots = self.exports(m, &full);
+            item.members.extend(self.fill(slots, nesting));
+            nesting.pop();
+            self.language.moved(&mut item);
+            out.push(item);
+        }
+        out
+    }
+
+    /// `members`, of the module `m` by their new paths, with a re-export
+    /// for each that is elsewhere already.
+    fn own(&mut self, m: usize, members: Vec<Item>) -> Vec<Item> {
+        let mut out = Vec::new();
+        let mut here = BTreeSet::new();
+        let mut listed = BTreeSet::new();
+        for member in members {
+            let name = member.name().to_owned();
+            if member.visibility != Visibility::Public || here.contains(&name) {
+                out.push(member);
+                continue;
+            }
+            let found = Found::Item(m, name.clone());
+            let Some(at) = self.moved.get(&found) else {
+                self.moved.insert(found, member.path.clone());
+                here.insert(name);
+                out.push(member);
+                continue;
+            };
+            if let Some((other, module)) = at.split_last()
+                && listed.insert(name.clone())
+            {
+                let mut item = Item::new(ItemKind::Other(KIND.into()), member.path);
+                item.location = member.location;
+                item.signature = Some(Signature {
+                    text: Some(self.language.text(&name, &module.join("."), Some(other))),
+                    ..Signature::default()
+                });
+                item.reexport_of = Some(at.clone());
+                out.push(item);
             }
         }
         out
@@ -303,7 +402,11 @@ impl<L: Reexports> Resolver<'_, L> {
                 continue;
             };
             for (name, _) in self.names(from, seen) {
-                if self.language.in_all(&name) && known.insert(name.clone()) {
+                let taken = match &self.modules[from].all {
+                    Some(all) => all.contains(&name),
+                    None => self.language.in_all(&name),
+                };
+                if taken && known.insert(name.clone()) {
                     out.push((name, Some(import.clone())));
                 }
             }
@@ -316,7 +419,11 @@ impl<L: Reexports> Resolver<'_, L> {
         let from = self.by_path.get(&import.from);
         let Some(item) = &import.item else {
             return match from {
-                Some(&from) => Found::Module(from),
+                Some(&from) => self.modules[from]
+                    .whole
+                    .as_ref()
+                    .and_then(|name| self.find(from, name, seen))
+                    .unwrap_or(Found::Module(from)),
                 None => Found::Elsewhere(import.from.clone()),
             };
         };

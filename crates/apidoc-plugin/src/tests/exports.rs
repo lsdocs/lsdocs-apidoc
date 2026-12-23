@@ -66,6 +66,8 @@ fn module(name: &str, items: &[&str], imports: &[&str]) -> Module {
         .collect();
     Module {
         item,
+        all: None,
+        whole: None,
         documented: !name.split('.').any(|part| part.starts_with('_')),
         imports,
     }
@@ -253,4 +255,53 @@ fn modules_are_read_for_what_is_exported() {
     assert!(!asked.contains(&"p._u".to_owned()), "{asked:?}");
     let once: std::collections::BTreeSet<_> = asked.iter().collect();
     assert_eq!(once.len(), asked.len());
+}
+
+/// What a module exported whole defines is in one place too: rather where
+/// it is exported by its own name.
+#[test]
+fn modules_exported_whole_and_by_item() {
+    let modules = resolved(vec![
+        module("p", &[], &["ns=p._x", "f=p._x:f"]),
+        module("p.q", &[], &["f=p._x:f", "g=p._x:g", "h=p._x:h"]),
+        module("p._x", &["f", "g", "_i"], &["h=p._y:h", "k=p._y:k"]),
+        module("p._y", &["h", "k"], &[]),
+    ]);
+    assert_eq!(
+        members(&modules, "p"),
+        [
+            "p.ns",
+            "p.ns.f -> p.f",
+            "p.ns.g -> p.q.g",
+            "p.ns._i",
+            "p.ns._i.m",
+            "p.ns.h -> p.q.h",
+            "p.ns.k",
+            "p.ns.k.m",
+            "p.f",
+            "p.f.m"
+        ]
+    );
+    assert_eq!(
+        members(&modules, "p.q"),
+        ["p.q.f -> p.f", "p.q.g", "p.q.g.m", "p.q.h", "p.q.h.m"]
+    );
+    let f = modules[0].item.members[0].members[0].signature.clone();
+    assert_eq!(f.unwrap().text.unwrap(), "f = p:f");
+}
+
+/// One that stays private is not listed by those that export it later.
+#[test]
+fn private_items_are_not_listed() {
+    let mut hidden = module("p._x", &["s"], &[]);
+    hidden.item.members[0].docs = Some("secret".into());
+    hidden.item.members[0].visibility = Visibility::Private;
+    let modules = resolved(vec![
+        module("p", &[], &["s=p._x:s", "t=p._x:s"]),
+        module("p.q", &[], &["s=p._x:s"]),
+        hidden,
+    ]);
+    assert_eq!(members(&modules, "p"), ["p.s", "p.s.m"]);
+    assert_eq!(modules[0].item.members[0].visibility, Visibility::Private);
+    assert_eq!(members(&modules, "p.q"), Vec::<String>::new());
 }

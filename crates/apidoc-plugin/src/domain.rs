@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 
 use crate::render::{Renderer, api_item, code, link};
 use crate::showing::{self, Key};
-use crate::{Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, warning};
+use crate::{
+    Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, reexports, warning,
+};
 
 /// What a directive node of the domain is.
 enum Directive {
@@ -354,12 +356,10 @@ impl<L: Language> Expansion<'_, L> {
                         continue;
                     }
                     self.placed = true;
-                    let shown = showing::placed_items(
-                        item,
-                        domain,
-                        placement.members,
-                        &self.state.laid_out.0,
-                    );
+                    let shown = self
+                        .state
+                        .listing()
+                        .placed_items(item, domain, placement.members);
                     let more = self
                         .renderer
                         .parse_docs(&shown, self.page, &self.parsed)
@@ -430,17 +430,11 @@ pub(crate) fn find_auto<'s>(
     construct: &str,
 ) -> Result<&'s Item, AutoMiss> {
     let path = split_name(name);
-    let item = state
-        .find(domain, &path)
-        .or_else(
-            || match state.extracted.0.resolve(domain, name, scope, &|_| true) {
-                Resolved::Found(entry) => state.find(domain, &entry.path),
-                _ => None,
-            },
-        )
-        .ok_or(AutoMiss::NoItem)?;
-    if item.reexport_of.is_some() && item.construct.is_none() {
-        return Ok(item); // What it is is not known.
+    let mut found = state.find(domain, &path);
+    if found.is_empty()
+        && let Resolved::Found(entry) = state.extracted.0.resolve(domain, name, scope, &|_| true)
+    {
+        found = state.find(domain, &entry.path);
     }
     let wanted = vocabulary.construct(construct);
     let generic = |wanted: &Construct| {
@@ -450,22 +444,28 @@ pub(crate) fn find_auto<'s>(
             .find(|c| c.kind == wanted.kind)
             .is_some_and(|c| c.name == wanted.name)
     };
-    let fits = match (&item.construct, wanted) {
+    let fits = |item: &Item| match (&item.construct, wanted) {
+        // What it is is not known.
+        (None, _) if item.reexport_of.is_some() => true,
         (_, None) => true,
         (Some(made), Some(wanted)) => {
             *made == wanted.name || (item.kind == wanted.kind && generic(wanted))
         }
         (None, Some(wanted)) => item.kind == wanted.kind,
     };
-    if fits {
-        Ok(item)
-    } else {
-        Err(AutoMiss::WrongConstruct(
-            item.construct
-                .clone()
-                .unwrap_or_else(|| item.kind.label().to_owned()),
-        ))
-    }
+    let first = found.first().ok_or(AutoMiss::NoItem)?;
+    found
+        .iter()
+        .find(|item| fits(item))
+        .copied()
+        .ok_or_else(|| {
+            AutoMiss::WrongConstruct(
+                first
+                    .construct
+                    .clone()
+                    .unwrap_or_else(|| first.kind.label().to_owned()),
+            )
+        })
 }
 
 /// Resolves `language`'s references in `document`, each in the scope it
@@ -1030,6 +1030,19 @@ fn role(
             }
         }),
     };
+    // What is exported of a module that was not read may be anything.
+    let found = found.or_else(|| {
+        let unknown = |e: &lsdocs_apidoc::index::Entry| {
+            matches!(&e.kind, ItemKind::Other(kind) if kind == reexports::KIND)
+        };
+        match lookup
+            .index
+            .resolve(language.domain(), &target, scope, &unknown)
+        {
+            Resolved::Found(entry) => Some(entry),
+            _ => None,
+        }
+    });
     // `()` after a callable: for a role naming callables, the target's
     // own kind decides; a reference left unresolved, the role's (every
     // object type it takes callable).

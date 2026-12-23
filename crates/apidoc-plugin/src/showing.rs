@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::domain::{self, AutoMiss};
+use crate::items::Items;
+use crate::names::Names;
 use crate::{Placement, State, Vocabulary};
 
 /// An item: its domain and path.
@@ -57,38 +59,57 @@ pub(crate) struct Owner {
 
 pub(crate) type Owners = ByItem<Owner>;
 
-/// The members an auto directive shows with `item`: all but modules,
-/// which have their own directive, and those its doc comment places.
-pub(crate) fn listed<'i>(
-    item: &'i Item,
-    domain: &str,
-    laid_out: &LaidOut,
-) -> impl Iterator<Item = &'i Item> {
-    let out: BTreeSet<Vec<String>> = laid_out
-        .0
-        .get(&(domain.to_owned(), item.path.clone()))
-        .map(|paths| paths.iter().cloned().collect())
-        .unwrap_or_default();
-    item.members
-        .iter()
-        .filter(move |m| !m.kind.is_module() && !out.contains(&m.path))
+/// What it takes to tell which items an auto directive shows.
+#[derive(Clone, Copy)]
+pub(crate) struct Listing<'s, 'l> {
+    pub items: &'s Items,
+    pub names: &'s Names,
+    pub laid_out: &'l LaidOut,
+    /// The re-exports whose items are shown in their place.
+    pub in_place: &'l ByItem<()>,
 }
 
-/// The items an auto directive of `item` shows itself: the item, and if
-/// `members`, those it lists and theirs.
-pub(crate) fn placed_items<'i>(
-    item: &'i Item,
-    domain: &str,
-    members: bool,
-    laid_out: &LaidOut,
-) -> Vec<&'i Item> {
-    let mut out = vec![item];
-    if members {
-        for member in listed(item, domain, laid_out) {
-            out.extend(placed_items(member, domain, true, laid_out));
+impl<'s> Listing<'s, '_> {
+    /// The members shown with `item`: all but modules, which have their own
+    /// directive, and those its doc comment places. A re-export shown in
+    /// place is the items it stands for.
+    pub fn listed(self, item: &'s Item, domain: &str) -> Vec<&'s Item> {
+        let key = |path: &[String]| (domain.to_owned(), path.to_vec());
+        let out: BTreeSet<&[String]> = self
+            .laid_out
+            .0
+            .get(&key(&item.path))
+            .into_iter()
+            .flatten()
+            .map(Vec::as_slice)
+            .collect();
+        let mut listed = Vec::new();
+        for member in &item.members {
+            if out.contains(member.path.as_slice()) {
+                continue;
+            }
+            match self.names.stands_for(domain, &member.path) {
+                Some(of) if self.in_place.0.contains_key(&key(&member.path)) => {
+                    listed.extend(self.items.at(domain, of));
+                }
+                _ => listed.push(member),
+            }
         }
+        listed.retain(|m| !m.kind.is_module());
+        listed
     }
-    out
+
+    /// The items an auto directive of `item` shows itself: the item, and
+    /// if `members`, those it lists and theirs.
+    pub fn placed_items(self, item: &'s Item, domain: &str, members: bool) -> Vec<&'s Item> {
+        let mut out = vec![item];
+        if members {
+            for member in self.listed(item, domain) {
+                out.extend(self.placed_items(member, domain, true));
+            }
+        }
+        out
+    }
 }
 
 /// The items `placement` places, each as its own auto directive would.
@@ -120,7 +141,7 @@ pub(crate) fn resolve<'s>(
             .item(domain, within)
             .into_iter()
             .flat_map(|i| &i.members)
-            .map(|m| state.named(domain, m))
+            .flat_map(|m| state.named(domain, m))
             .map(|m| (m.path.as_slice(), m))
             .collect(),
         None => state
@@ -135,9 +156,13 @@ pub(crate) fn resolve<'s>(
     // An item another one of them shows is not placed again.
     let inside: BTreeSet<&[String]> = if placement.members {
         let whole = LaidOut::default();
+        let listing = Listing {
+            laid_out: &whole,
+            ..state.listing()
+        };
         items
             .iter()
-            .flat_map(|i| placed_items(i, domain, true, &whole).into_iter().skip(1))
+            .flat_map(|i| listing.placed_items(i, domain, true).into_iter().skip(1))
             .map(|i| i.path.as_slice())
             .collect()
     } else {

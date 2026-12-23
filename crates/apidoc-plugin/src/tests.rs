@@ -723,7 +723,7 @@ fn declares_hooks() {
     let index = json!({"collection": {
         "name": "apidoc-fk-index",
         "shape": {"record": {"index": "any", "extracted": "any", "items": "any", "syntax": "any", "parsed": "any",
-            "groups": "any", "laid_out": "any", "owners": "any", "names": "any"}}
+            "groups": "any", "laid_out": "any", "owners": "any", "names": "any", "in_place": "any"}}
     }});
     let placed = json!({"collection": {
         "name": "apidoc-fk-placed",

@@ -261,3 +261,109 @@ async fn reexports_in_circles() {
         ["#fk.a.f", "#fk.a.f"]
     );
 }
+
+/// `geo`, whose module `solve` has a function `solve` that `geo` exports.
+fn solve() -> Value {
+    module(
+        &["geo"],
+        vec![
+            reexport(&["geo", "solve"], &["geo", "solve", "solve"]),
+            module(
+                &["geo", "solve"],
+                vec![json!({
+                    "kind": "function", "path": ["geo", "solve", "solve"], "docs": "Solves it.",
+                })],
+            ),
+        ],
+    )
+}
+
+/// An item may be exported by the name of its module.
+#[tokio::test]
+async fn a_module_and_an_item_of_one_name() {
+    let refs = "{fk:mod}`geo.solve` {fk:func}`geo.solve`\n";
+    let place = "```{fk:auto-module} geo\n```\n";
+    let other = "```{fk:auto-module} geo.solve\n```\n";
+    let out = run(
+        json!([solve()]),
+        &[("a.md", place), ("b.md", refs), ("z.md", other)],
+    )
+    .await;
+    assert_eq!(warnings(&out), Vec::<String>::new());
+    assert_eq!(
+        links(&page(&out, "b.md").children),
+        ["z.md#fk.geo.solve", "z.md#fk.geo.solve.solve"]
+    );
+    assert_eq!(
+        links(&page(&out, "a.md").children),
+        ["z.md#fk.geo.solve.solve"]
+    );
+    assert!(
+        !serde_json::to_string(page(&out, "a.md"))
+            .unwrap()
+            .contains("\\u0000")
+    );
+
+    // Shown by the only module placed, or by name.
+    for place in [place, "```{fk:auto-function} geo.solve\n```\n"] {
+        let out = run(
+            json!([solve()]),
+            &[("a.md", place), ("b.md", "{fk:func}`geo.solve`\n")],
+        )
+        .await;
+        assert_eq!(warnings(&out), Vec::<String>::new());
+        let a = page(&out, "a.md");
+        assert!(plain_text(&a.children).contains("Solves it."), "{place}");
+        assert_eq!(
+            links(&page(&out, "b.md").children),
+            ["a.md#fk.geo.solve.solve"]
+        );
+    }
+}
+
+/// A type and a value of one name are both shown.
+#[tokio::test]
+async fn all_items_of_a_name_are_shown() {
+    let top = module(
+        &["geo"],
+        vec![
+            reexport(&["geo", "Foo"], &["geo", "foo", "Foo"]),
+            module(
+                &["geo", "foo"],
+                vec![
+                    json!({"kind": "function", "path": ["geo", "foo", "Foo"], "docs": "The value."}),
+                    json!({"kind": "class", "path": ["geo", "foo", "Foo"], "docs": "The type."}),
+                ],
+            ),
+        ],
+    );
+    let place = "```{fk:auto-module} geo\n```\n";
+    let out = run(json!([top.clone()]), &[("a.md", place)]).await;
+    assert_eq!(warnings(&out), Vec::<String>::new());
+    let text = plain_text(&page(&out, "a.md").children);
+    assert_eq!(text.matches("The value.").count(), 1, "{text}");
+    assert_eq!(text.matches("The type.").count(), 1, "{text}");
+    // A directive takes the one it names.
+    let place = "```{fk:auto-function} geo.Foo\n```\n";
+    let out = run(json!([top]), &[("a.md", place)]).await;
+    assert_eq!(warnings(&out), Vec::<String>::new());
+    assert!(plain_text(&page(&out, "a.md").children).contains("The value."));
+}
+
+/// What is not extracted may be of any type.
+#[tokio::test]
+async fn roles_of_reexports_from_elsewhere() {
+    let top = module(
+        &["geo"],
+        vec![reexport(&["geo", "fast"], &["geo", "_c", "fast"])],
+    );
+    let out = run(
+        json!([top]),
+        &[(
+            "a.md",
+            "```{fk:auto-module} geo\n```\n\n{fk:func}`geo.fast`\n",
+        )],
+    )
+    .await;
+    assert_eq!(links(&page(&out, "a.md").children), ["#fk.geo.fast"]);
+}
