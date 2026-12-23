@@ -127,7 +127,8 @@ pub struct Docs {
     /// Examples.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<Example>,
-    /// Names or links of related items.
+    /// Related items: each a name ([`is_name`]), a URL ([`is_url`]) or
+    /// text in the comment's markup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub see_also: Vec<String>,
     /// The default value of the item itself (`@defaultValue`), in the
@@ -346,7 +347,10 @@ fn add_section(docs: &mut Docs, kind: Section, title: &str, entries: Vec<Entry>,
         Section::SeeAlso => docs.see_also.extend(
             text.lines()
                 .flat_map(|l| l.split(','))
-                .map(|s| s.split(':').next().unwrap_or_default().trim().to_owned())
+                .map(|s| match s.trim() {
+                    url if is_url(url) => url.to_owned(),
+                    s => s.split(':').next().unwrap_or_default().trim().to_owned(),
+                })
                 .filter(|s| !s.is_empty()),
         ),
         Section::Other => docs.sections.push((title.trim().to_owned(), text)),
@@ -691,7 +695,7 @@ fn sphinx(text: &str) -> Docs {
             }
             ("deprecated", _) => docs.deprecated = Some(text),
             ("versionadded" | "since", _) => docs.since = Some(text),
-            ("seealso" | "see", _) => docs.see_also.push(text),
+            ("seealso" | "see", _) => docs.see_also.extend(tags::related(&text)),
             (other, _) => docs.sections.push((other.to_owned(), text)),
         }
     }
@@ -867,62 +871,142 @@ fn has_command(line: &str, name: &str) -> bool {
 /// rewrapped), when more than one place fits (the same text twice), or when
 /// `map` does not cover a line of the piece: its place is then unknown.
 ///
+/// For more than one piece of the same comment, use [`Locator`].
+///
 /// [`Item::docs_map`]: crate::model::Item::docs_map
 pub fn locate(docs: &str, map: &[DocSpan], piece: &str) -> Vec<DocSpan> {
-    let lines: Vec<&str> = docs.split('\n').collect();
-    let wanted: Vec<&str> = piece.lines().collect();
-    let Some(first) = wanted.first().map(|w| w.trim_end()) else {
-        return Vec::new();
-    };
-    if map.is_empty() || first.trim().is_empty() {
-        return Vec::new();
+    Locator::new(docs, map).locate(piece)
+}
+
+/// [`locate`] for the pieces of one doc comment.
+#[derive(Debug)]
+pub struct Locator<'a> {
+    map: &'a [DocSpan],
+    lines: Vec<&'a str>,
+    /// Where each line starts.
+    starts: Vec<usize>,
+}
+
+impl<'a> Locator<'a> {
+    /// For the pieces of `docs`, which comes from where `map` says.
+    pub fn new(docs: &'a str, map: &'a [DocSpan]) -> Self {
+        let lines: Vec<&str> = docs.split('\n').collect();
+        let starts = lines
+            .iter()
+            .scan(0, |at, line| {
+                let start = *at;
+                *at += line.len() + 1;
+                Some(start)
+            })
+            .collect();
+        Self { map, lines, starts }
     }
-    let fits = |k: usize| {
-        lines[k].trim_end().ends_with(first)
-            && wanted[1..]
-                .iter()
-                .enumerate()
-                .all(|(i, w)| lines.get(k + 1 + i).is_some_and(|l| l.trim() == w.trim()))
-    };
-    let mut places = (0..lines.len()).filter(|&k| fits(k));
-    let (Some(k), None) = (places.next(), places.next()) else {
-        return Vec::new();
-    };
-    let line_starts: Vec<usize> = lines
-        .iter()
-        .scan(0, |at, line| {
-            let start = *at;
-            *at += line.len() + 1;
-            Some(start)
-        })
-        .collect();
-    let mut out = Vec::new();
-    let mut piece_at = 0usize;
-    for (i, want) in wanted.iter().enumerate() {
-        let line = lines[k + i];
-        let content = if i == 0 { first } else { want.trim() };
-        // Where the content sits in `docs`, and in the piece.
-        let in_line = if i == 0 {
-            line.trim_end().len() - first.len()
-        } else {
-            line.len() - line.trim_start().len()
-        };
-        let in_piece = piece_at + (want.len() - want.trim_start().len()) * usize::from(i > 0);
-        piece_at += want.len() + 1;
-        if content.is_empty() {
-            continue;
-        }
-        let from = line_starts[k + i] + in_line;
-        // Trailing whitespace both have is mapped too: a finding on it
-        // (trailing-whitespace) needs a place.
-        let trailing = |l: &str| l.len() - l.trim_end().len();
-        let len = content.len() + trailing(want).min(trailing(line));
-        let Some(mapped) = map_run(map, from, from + len, in_piece) else {
+
+    /// Where `piece` comes from, as [`locate`] says.
+    pub fn locate(&self, piece: &str) -> Vec<DocSpan> {
+        let wanted: Vec<&str> = piece.lines().collect();
+        let Some(first) = wanted.first().map(|w| w.trim_end()) else {
             return Vec::new();
         };
-        out.extend(mapped);
+        if self.map.is_empty() || first.trim().is_empty() {
+            return Vec::new();
+        }
+        let fits = |k: usize| {
+            self.lines[k].trim_end().ends_with(first)
+                && wanted[1..].iter().enumerate().all(|(i, w)| {
+                    self.lines
+                        .get(k + 1 + i)
+                        .is_some_and(|l| l.trim() == w.trim())
+                })
+        };
+        let mut places = (0..self.lines.len()).filter(|&k| fits(k));
+        let (Some(k), None) = (places.next(), places.next()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut piece_at = 0usize;
+        for (i, want) in wanted.iter().enumerate() {
+            let line = self.lines[k + i];
+            let content = if i == 0 { first } else { want.trim() };
+            // Where the content sits in `docs`, and in the piece.
+            let in_line = if i == 0 {
+                line.trim_end().len() - first.len()
+            } else {
+                line.len() - line.trim_start().len()
+            };
+            let in_piece = piece_at + (want.len() - want.trim_start().len()) * usize::from(i > 0);
+            piece_at += want.len() + 1;
+            if content.is_empty() {
+                continue;
+            }
+            let from = self.starts[k + i] + in_line;
+            // Trailing whitespace both have is mapped too: a finding on it
+            // (trailing-whitespace) needs a place.
+            let trailing = |l: &str| l.len() - l.trim_end().len();
+            let len = content.len() + trailing(want).min(trailing(line));
+            let Some(mapped) = map_run(self.map, from, from + len, in_piece) else {
+                return Vec::new();
+            };
+            out.extend(mapped);
+        }
+        out
     }
-    out
+}
+
+/// Whether `text` is the name of an item, as code has it: one word, with
+/// or without the parameters of a function, or a C++ operator.
+pub fn is_name(text: &str) -> bool {
+    let name = without_parameters(text);
+    let name = match operator(name) {
+        Some(end) if end == name.len() => name.trim_end_matches(OPERATOR),
+        _ => name,
+    };
+    name.starts_with(|c: char| c.is_alphanumeric() || "_$~@#:.".contains(c))
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_$~@#:./<>-".contains(c))
+        && name.contains(|c: char| c.is_alphanumeric())
+        && !is_url(text)
+}
+
+/// `name` without the parameters after it (`f(int, char)`).
+pub fn without_parameters(name: &str) -> &str {
+    // `operator()` has parentheses of its own.
+    let from = operator(name).unwrap_or(0);
+    match name[from..].find('(') {
+        Some(at) if name.ends_with(')') => &name[..from + at],
+        _ => name,
+    }
+}
+
+/// The characters of C++'s operators.
+const OPERATOR: &[char] = &[
+    '=', '+', '-', '*', '/', '%', '&', '|', '^', '!', '<', '>', '[', ']', '~', '(', ')',
+];
+
+/// Where the C++ operator `name` names (`V::operator==`) ends in it.
+fn operator(name: &str) -> Option<usize> {
+    let at = name.find("operator")?;
+    if !(at == 0 || name[..at].ends_with([':', '.'])) {
+        return None;
+    }
+    let from = at + "operator".len();
+    let rest = &name[from..];
+    let len = if rest.starts_with("()") {
+        2
+    } else {
+        rest.find(|c| c == '(' || !OPERATOR.contains(&c))
+            .unwrap_or(rest.len())
+    };
+    (len > 0).then_some(from + len)
+}
+
+/// Whether `text` is a web address and nothing else.
+pub fn is_url(text: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        text.strip_prefix(scheme)
+            .is_some_and(|rest| !rest.is_empty())
+    }) && !text.contains(char::is_whitespace)
 }
 
 /// The pairs of `map` covering `docs` bytes `[from, to)`, moved to start

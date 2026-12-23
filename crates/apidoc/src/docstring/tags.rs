@@ -1,7 +1,9 @@
 //! The tag styles: Doxygen (`\param x`) and JSDoc or TSDoc (`@param x`).
 //! Each is a table of tags over one splitter.
 
-use super::{CodeBlocks, DocStyle, Docs, Entry, Example, block, fence, join_continued};
+use super::{
+    CodeBlocks, DocStyle, Docs, Entry, Example, block, fence, is_name, is_url, join_continued,
+};
 
 #[cfg(test)]
 #[path = "tags_tests.rs"]
@@ -192,7 +194,13 @@ pub(super) fn parse(text: &str, style: DocStyle, fences: bool) -> Docs {
     let mut into = Into::Body(false);
     for line in text.lines() {
         let in_code = code.holds(line);
-        if !in_code && let Some((tag, rest)) = tag(line, style) {
+        let tag = tag(line, style).filter(|_| {
+            // A decorator in an example's code; no tag starts so.
+            let in_example =
+                matches!(into, Into::Tag) && matches!(tagged.last(), Some((Tag::Example, _)));
+            !in_code && !(in_example && is_capitalized(line))
+        });
+        if let Some((tag, rest)) = tag {
             // The tag's own line may open a code block.
             code.holds(rest);
             into = match tag {
@@ -220,7 +228,12 @@ pub(super) fn parse(text: &str, style: DocStyle, fences: bool) -> Docs {
             continue;
         }
         match &mut into {
-            Into::Tag if doxygen_style && !in_code && line.trim().is_empty() => {
+            Into::Tag
+                if doxygen_style
+                    && !in_code
+                    && line.trim().is_empty()
+                    && !tagged.last().is_some_and(untold) =>
+            {
                 into = Into::Body(false);
             }
             Into::Tag => {
@@ -257,9 +270,31 @@ pub(super) fn parse(text: &str, style: DocStyle, fences: bool) -> Docs {
     docs
 }
 
+/// Whether the tag `line` starts with has a capital first letter.
+fn is_capitalized(line: &str) -> bool {
+    line.trim_start()
+        .chars()
+        .nth(1)
+        .is_some_and(|c| c.is_ascii_uppercase())
+}
+
+/// Whether a tag is a titled section with no text yet: it may start after
+/// a blank line.
+fn untold((tag, lines): &(Tag, Vec<&str>)) -> bool {
+    *tag == Tag::Titled && lines.iter().skip(1).all(|l| l.trim().is_empty())
+}
+
 /// Adds a tag's text to `docs`: `lines`, the first the rest of its own.
 fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
     let raw = join_continued(lines);
+    // `- text`, unless it is a list.
+    let is_item = |line: &str| undashed(line) != line.trim();
+    let is_list = lines.iter().skip(1).any(|l| is_item(l));
+    let raw = if is_list {
+        raw
+    } else {
+        without_dash(raw, lines)
+    };
     // Doxygen gives no types.
     let typed = |text: &str| {
         if style == DocStyle::Jsdoc {
@@ -270,6 +305,10 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
     };
     let value = |text: &str| {
         let (ty, text) = typed(text);
+        let text = match ty {
+            Some(_) if !is_list => undashed(&text).to_owned(),
+            _ => text,
+        };
         Entry {
             ty,
             text,
@@ -277,7 +316,7 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
         }
     };
     match tag {
-        Tag::Param if style == DocStyle::Doxygen => docs.params.push(directed(&raw)),
+        Tag::Param if style == DocStyle::Doxygen => docs.params.push(joint(directed(&raw))),
         Tag::Param => docs.params.push(jsdoc_entry(&raw)),
         Tag::TypeParam if style == DocStyle::Doxygen => docs.type_params.push(named(&raw)),
         Tag::TypeParam => docs.type_params.push(several(jsdoc_entry(&raw))),
@@ -291,6 +330,10 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
                 entry
             } else {
                 let Entry { name, text, .. } = named(&entry.text);
+                if name.as_deref().is_some_and(starts_a_sentence) {
+                    docs.raises.push(entry);
+                    return;
+                }
                 Entry {
                     ty: name.filter(|n| !n.is_empty()),
                     text,
@@ -300,9 +343,16 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
         }
         Tag::Example => docs.examples.extend(example(lines)),
         Tag::Default => docs.default = Some(raw).filter(|d| !d.is_empty()),
-        Tag::Since => docs.since = Some(raw),
+        Tag::Since => match &mut docs.since {
+            _ if raw.is_empty() => {}
+            Some(since) => {
+                since.push_str(", ");
+                since.push_str(&raw);
+            }
+            since => *since = Some(raw),
+        },
         Tag::Deprecated => add_text(docs.deprecated.get_or_insert_default(), &raw),
-        Tag::SeeAlso => docs.see_also.push(raw),
+        Tag::SeeAlso => docs.see_also.extend(related(&raw)),
         Tag::Section(title) => docs.sections.push((title, raw)),
         Tag::Titled => {
             let title = lines.first().map_or("", |t| t.trim()).to_owned();
@@ -310,6 +360,71 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
                 .push((title, block(lines.get(1..).unwrap_or_default())));
         }
         Tag::Body | Tag::Hidden | Tag::Modifier => {}
+    }
+}
+
+/// `raw`, a tag's text, without the hyphen on the tag's own line.
+fn without_dash(raw: String, lines: &[&str]) -> String {
+    let on_own_line = lines.first().is_some_and(|l| !l.trim().is_empty());
+    if on_own_line {
+        undashed(&raw).to_owned()
+    } else {
+        raw
+    }
+}
+
+/// Whether `word` starts a sentence about an exception (`@throws If ...`)
+/// and is not its type.
+fn starts_a_sentence(word: &str) -> bool {
+    const WORDS: [&str; 16] = [
+        "a", "an", "any", "as", "at", "by", "for", "if", "in", "on", "the", "this", "unless",
+        "when", "whenever", "will",
+    ];
+    WORDS.iter().any(|w| w.eq_ignore_ascii_case(word))
+}
+
+/// `entry`, whose name may be several without spaces (`\param a,b Both.`).
+fn joint(mut entry: Entry) -> Entry {
+    if let Some(name) = &mut entry.name {
+        let names: Vec<&str> = name.split(',').filter(|n| !n.is_empty()).collect();
+        *name = names.join(", ");
+    }
+    entry
+}
+
+/// What a "see also" names: each of a list of names and URLs, or else the
+/// whole text.
+pub(super) fn related(text: &str) -> Vec<String> {
+    let text = text.trim();
+    let mut parts = Vec::new();
+    let (mut depth, mut from) = (0usize, 0);
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            '<' if !text[..at].trim_end_matches('<').ends_with("operator") => depth += 1,
+            ')' | '>' => depth = depth.saturating_sub(1),
+            // A URL may hold one.
+            ',' if depth == 0
+                && !(text[from..at].contains("://")
+                    && text[at + 1..].starts_with(|c: char| !c.is_whitespace())) =>
+            {
+                parts.push(&text[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[from..]);
+    let parts: Vec<&str> = parts
+        .into_iter()
+        .map(|p| p.trim().trim_end_matches('.'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let is_token = |p: &str| p.contains('\u{E000}') && !p.contains(char::is_whitespace);
+    if parts.iter().all(|p| is_name(p) || is_url(p) || is_token(p)) {
+        parts.into_iter().map(str::to_owned).collect()
+    } else {
+        vec![text.to_owned()]
     }
 }
 

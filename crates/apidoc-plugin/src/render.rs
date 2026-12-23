@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use lsdocs_apidoc::docstring::{self, Docs, Entry};
+use lsdocs_apidoc::docstring::{self, Docs, Entry, Locator};
 use lsdocs_apidoc::{DocNode, Index, Item, RecordedNode};
 use lsdocs_plugin_sdk::doctree::{
     Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Emphasis,
@@ -122,9 +122,17 @@ impl<'a, L: Language> Renderer<'a, L> {
             return Vec::new();
         };
         let syntax = self.syntax_of(item);
+        let written = self.text(item).unwrap_or_default().0;
+        let locator = Locator::new(&written, &item.docs_map);
         pieces(&docs)
             .into_iter()
-            .map(|text| key(syntax, &text, self.origin(item, &docs, &text).as_ref()))
+            .map(|text| {
+                key(
+                    syntax,
+                    &text,
+                    self.origin(item, &locator, &docs, &text).as_ref(),
+                )
+            })
             .collect()
     }
 
@@ -210,12 +218,16 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 
     /// Where `piece`, a part of `docs` (what `item`'s doc comment says),
-    /// comes from: its file and the spans [`docstring::locate`] finds.
-    /// `None` if unknown.
-    fn origin(&self, item: &Item, docs: &Docs, piece: &str) -> Option<Origin> {
+    /// comes from: its file and the spans `locator`, of the comment
+    /// without its group tags, finds. `None` if unknown.
+    fn origin(
+        &self,
+        item: &Item,
+        locator: &Locator<'_>,
+        docs: &Docs,
+        piece: &str,
+    ) -> Option<Origin> {
         let location = item.location.as_ref()?;
-        // The text without its tags keeps its offsets.
-        let (written, _) = self.text(item)?;
         // Sections may stand between the body's parts.
         let whole = [piece.to_owned()];
         let parts = if docs.body_parts.is_empty() || piece != docs.body {
@@ -226,7 +238,7 @@ impl<'a, L: Language> Renderer<'a, L> {
         let mut spans = Vec::new();
         let mut at = 0;
         for part in parts {
-            let found = docstring::locate(&written, &item.docs_map, part);
+            let found = locator.locate(part);
             if found.is_empty() {
                 return None;
             }
@@ -251,8 +263,11 @@ impl<'a, L: Language> Renderer<'a, L> {
         let mut pieces_of = Vec::new();
         for item in items {
             if let Some(docs) = self.docs(item) {
+                // The text without its tags keeps its offsets.
+                let written = self.text(item).unwrap_or_default().0;
+                let locator = Locator::new(&written, &item.docs_map);
                 for text in pieces(&docs) {
-                    let origin = self.origin(item, &docs, &text);
+                    let origin = self.origin(item, &locator, &docs, &text);
                     pieces_of.push((self.syntax_of(item), text, origin));
                 }
             }
@@ -386,11 +401,13 @@ impl<'a, L: Language> Renderer<'a, L> {
         let Some(docs) = self.docs(item) else {
             return Vec::new();
         };
+        let without_tags = self.text(item).unwrap_or_default().0;
+        let locator = Locator::new(&without_tags, &item.docs_map);
         let get = |text: &str| {
             let key = key(
                 self.syntax_of(item),
                 text,
-                self.origin(item, &docs, text).as_ref(),
+                self.origin(item, &locator, &docs, text).as_ref(),
             );
             let nodes = parsed.get(&key).cloned().unwrap_or_default();
             if item.docs_nodes.is_empty() {
@@ -486,7 +503,16 @@ impl<'a, L: Language> Renderer<'a, L> {
                 }
             }
         }
+        // Sections of one title are one.
+        let mut sections: Vec<(&String, Vec<Node>)> = Vec::new();
         for (title, body) in &docs.sections {
+            let nodes = get(body);
+            match sections.iter_mut().find(|(t, _)| *t == title) {
+                Some((_, section)) => section.extend(nodes),
+                None => sections.push((title, nodes)),
+            }
+        }
+        for (title, children) in sections {
             let kind = title.to_lowercase();
             if matches!(
                 kind.as_str(),
@@ -507,35 +533,16 @@ impl<'a, L: Language> Renderer<'a, L> {
                     span: None,
                     kind: kind.trim_end_matches('s').to_owned(),
                     title: Some(title.clone()),
-                    children: get(body),
+                    children,
                 }));
             } else {
                 out.push(field_title(&written(title)));
-                out.extend(get(body));
+                out.extend(children);
             }
         }
         if !docs.see_also.is_empty() {
             out.push(field_title("See also"));
-            let mut children = Vec::new();
-            for (i, name) in docs.see_also.iter().enumerate() {
-                if i > 0 {
-                    children.push(text(", "));
-                }
-                if name.contains(TOKEN) {
-                    children.extend(inlines(name));
-                    continue;
-                }
-                children.push(Node::Role(Role {
-                    span: None,
-                    name: format!("{}:obj", self.language.domain()),
-                    text: name.clone(),
-                    children: vec![text(name)],
-                }));
-            }
-            out.push(Node::Paragraph(Paragraph {
-                span: None,
-                children,
-            }));
+            out.extend(self.related(&docs.see_also, &get));
         }
         let mut problems = Vec::new();
         // Against the plugin's index: this domain, then its fallbacks
@@ -553,6 +560,65 @@ impl<'a, L: Language> Renderer<'a, L> {
         }
         out
     }
+
+    /// The "see also" of a doc comment: `items` in one paragraph, up to
+    /// one that is more than a paragraph.
+    fn related(&self, items: &[String], parsed: &dyn Fn(&str) -> Vec<Node>) -> Vec<Node> {
+        let mut out = Vec::new();
+        let mut children: Vec<Node> = Vec::new();
+        let paragraph = |children| {
+            Node::Paragraph(Paragraph {
+                span: None,
+                children,
+            })
+        };
+        for item in items {
+            let nodes = if docstring::is_name(item) {
+                let name = docstring::without_parameters(item);
+                vec![Node::Role(Role {
+                    span: None,
+                    name: format!("{}:obj", self.language.domain()),
+                    text: if name == item {
+                        item.clone()
+                    } else {
+                        format!("{item} <{name}>")
+                    },
+                    children: vec![text(item)],
+                })]
+            } else if docstring::is_url(item) {
+                vec![Node::Link(Link {
+                    url: item.clone(),
+                    children: vec![text(item)],
+                    ..Link::default()
+                })]
+            } else {
+                let mut nodes = parsed(item);
+                match nodes.as_mut_slice() {
+                    [Node::Paragraph(p)] => std::mem::take(&mut p.children),
+                    _ => {
+                        if !children.is_empty() {
+                            out.push(paragraph(std::mem::take(&mut children)));
+                        }
+                        out.extend(nodes);
+                        continue;
+                    }
+                }
+            };
+            if !children.is_empty() {
+                children.push(text(", "));
+            }
+            children.extend(nodes);
+        }
+        if !children.is_empty() {
+            out.push(paragraph(children));
+        }
+        out
+    }
+}
+
+/// Whether the parser reads a "see also": it is no name or URL.
+fn is_markup(related: &str) -> bool {
+    !docstring::is_name(related) && !docstring::is_url(related)
 }
 
 /// The character a placeholder token starts with.
@@ -822,6 +888,7 @@ fn pieces(docs: &Docs) -> Vec<String> {
     out.extend(docs.default.iter().filter(|d| !is_value(d)).cloned());
     out.extend(docs.sections.iter().map(|(_, t)| t.clone()));
     out.extend(docs.deprecated.iter().cloned());
+    out.extend(docs.see_also.iter().filter(|s| is_markup(s)).cloned());
     out
 }
 
