@@ -482,8 +482,17 @@ fn related_items() {
             &["a()", "b::c(int, char)", "~d"],
         ),
         (
-            "a, https://example.com/x,y",
-            &["a", "https://example.com/x", "y"],
+            "a, https://example.com/x,y.html, b",
+            &["a", "https://example.com/x,y.html", "b"],
+        ),
+        (
+            "operator==, V::operator()(int, int), operator<, operator[]",
+            &[
+                "operator==",
+                "V::operator()(int, int)",
+                "operator<",
+                "operator[]",
+            ],
         ),
         ("a.b.", &["a.b"]),
         // Text, not a list of names.
@@ -568,4 +577,55 @@ fn a_decorator_in_an_example_is_code() {
     assert_eq!(docs.examples[0].text, "@Injectable\nclass A {}");
     assert!(docs.sections.is_empty());
     assert_eq!(docs.returns, Some(entry(None, None, "A.")));
+}
+
+#[test]
+fn a_list_after_a_type_keeps_its_items() {
+    let docs = jsdoc("@returns {Object}\n- `a`: One.\n- `b`: Two.\n@throws {E}\n- One.");
+    assert_eq!(
+        docs.returns,
+        Some(entry(None, Some("Object"), "- `a`: One.\n- `b`: Two."))
+    );
+    assert_eq!(docs.raises, [entry(None, Some("E"), "- One.")]);
+}
+
+#[test]
+fn an_empty_version_says_nothing() {
+    assert_eq!(
+        jsdoc("@since\n@since 1.0\n@since").since.as_deref(),
+        Some("1.0")
+    );
+    assert_eq!(jsdoc("@since").since, None);
+}
+
+#[test]
+fn names_and_their_parameters() {
+    use super::super::{is_name, without_parameters};
+    for (name, without) in [
+        ("f(int, char)", "f"),
+        ("f()", "f"),
+        ("operator()", "operator()"),
+        ("V::operator()(int)", "V::operator()"),
+        ("operator==(V, V)", "operator=="),
+        ("my_operator(int)", "my_operator"),
+        ("operators", "operators"),
+    ] {
+        assert!(is_name(name), "{name}");
+        assert_eq!(without_parameters(name), without);
+    }
+    for text in ["", "a b", "a+b", "`a`", "operator", "https://a.b", "(a)"] {
+        assert_eq!(is_name(text), text == "operator", "{text}");
+    }
+}
+
+/// The other styles' "see also" holds URLs and lists too.
+#[test]
+fn related_items_of_other_styles() {
+    let docs = parse(
+        "Runs.\n\nSee Also:\n    a, https://example.com/x\n",
+        DocStyle::Google,
+    );
+    assert_eq!(docs.see_also, ["a", "https://example.com/x"]);
+    let docs = parse(":seealso: a, b", DocStyle::Sphinx);
+    assert_eq!(docs.see_also, ["a", "b"]);
 }

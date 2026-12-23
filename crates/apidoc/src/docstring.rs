@@ -347,7 +347,10 @@ fn add_section(docs: &mut Docs, kind: Section, title: &str, entries: Vec<Entry>,
         Section::SeeAlso => docs.see_also.extend(
             text.lines()
                 .flat_map(|l| l.split(','))
-                .map(|s| s.split(':').next().unwrap_or_default().trim().to_owned())
+                .map(|s| match s.trim() {
+                    url if is_url(url) => url.to_owned(),
+                    s => s.split(':').next().unwrap_or_default().trim().to_owned(),
+                })
                 .filter(|s| !s.is_empty()),
         ),
         Section::Other => docs.sections.push((title.trim().to_owned(), text)),
@@ -692,7 +695,7 @@ fn sphinx(text: &str) -> Docs {
             }
             ("deprecated", _) => docs.deprecated = Some(text),
             ("versionadded" | "since", _) => docs.since = Some(text),
-            ("seealso" | "see", _) => docs.see_also.push(text),
+            ("seealso" | "see", _) => docs.see_also.extend(tags::related(&text)),
             (other, _) => docs.sections.push((other.to_owned(), text)),
         }
     }
@@ -951,9 +954,13 @@ impl<'a> Locator<'a> {
 }
 
 /// Whether `text` is the name of an item, as code has it: one word, with
-/// or without the parameters of a function.
+/// or without the parameters of a function, or a C++ operator.
 pub fn is_name(text: &str) -> bool {
     let name = without_parameters(text);
+    let name = match operator(name) {
+        Some(end) if end == name.len() => name.trim_end_matches(OPERATOR),
+        _ => name,
+    };
     name.starts_with(|c: char| c.is_alphanumeric() || "_$~@#:.".contains(c))
         && name
             .chars()
@@ -964,9 +971,34 @@ pub fn is_name(text: &str) -> bool {
 
 /// `name` without the parameters after it (`f(int, char)`).
 pub fn without_parameters(name: &str) -> &str {
-    name.strip_suffix(')')
-        .and_then(|n| n.split_once('('))
-        .map_or(name, |(name, _)| name)
+    // `operator()` has parentheses of its own.
+    let from = operator(name).unwrap_or(0);
+    match name[from..].find('(') {
+        Some(at) if name.ends_with(')') => &name[..from + at],
+        _ => name,
+    }
+}
+
+/// The characters of C++'s operators.
+const OPERATOR: &[char] = &[
+    '=', '+', '-', '*', '/', '%', '&', '|', '^', '!', '<', '>', '[', ']', '~', '(', ')',
+];
+
+/// Where the C++ operator `name` names (`V::operator==`) ends in it.
+fn operator(name: &str) -> Option<usize> {
+    let at = name.find("operator")?;
+    if !(at == 0 || name[..at].ends_with([':', '.'])) {
+        return None;
+    }
+    let from = at + "operator".len();
+    let rest = &name[from..];
+    let len = if rest.starts_with("()") {
+        2
+    } else {
+        rest.find(|c| c == '(' || !OPERATOR.contains(&c))
+            .unwrap_or(rest.len())
+    };
+    (len > 0).then_some(from + len)
 }
 
 /// Whether `text` is a web address and nothing else.

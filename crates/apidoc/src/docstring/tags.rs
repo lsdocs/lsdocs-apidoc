@@ -289,7 +289,8 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
     let raw = join_continued(lines);
     // `- text`, unless it is a list.
     let is_item = |line: &str| undashed(line) != line.trim();
-    let raw = if lines.iter().skip(1).any(|l| is_item(l)) {
+    let is_list = lines.iter().skip(1).any(|l| is_item(l));
+    let raw = if is_list {
         raw
     } else {
         without_dash(raw, lines)
@@ -305,8 +306,8 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
     let value = |text: &str| {
         let (ty, text) = typed(text);
         let text = match ty {
-            Some(_) => undashed(&text).to_owned(),
-            None => text,
+            Some(_) if !is_list => undashed(&text).to_owned(),
+            _ => text,
         };
         Entry {
             ty,
@@ -343,7 +344,8 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
         Tag::Example => docs.examples.extend(example(lines)),
         Tag::Default => docs.default = Some(raw).filter(|d| !d.is_empty()),
         Tag::Since => match &mut docs.since {
-            Some(since) if !raw.is_empty() => {
+            _ if raw.is_empty() => {}
+            Some(since) => {
                 since.push_str(", ");
                 since.push_str(&raw);
             }
@@ -392,15 +394,20 @@ fn joint(mut entry: Entry) -> Entry {
 
 /// What a "see also" names: each of a list of names and URLs, or else the
 /// whole text.
-fn related(text: &str) -> Vec<String> {
+pub(super) fn related(text: &str) -> Vec<String> {
     let text = text.trim();
     let mut parts = Vec::new();
     let (mut depth, mut from) = (0usize, 0);
     for (at, c) in text.char_indices() {
         match c {
-            '(' | '<' => depth += 1,
+            '(' => depth += 1,
+            '<' if !text[..at].trim_end_matches('<').ends_with("operator") => depth += 1,
             ')' | '>' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
+            // A URL may hold one.
+            ',' if depth == 0
+                && !(text[from..at].contains("://")
+                    && text[at + 1..].starts_with(|c: char| !c.is_whitespace())) =>
+            {
                 parts.push(&text[from..at]);
                 from = at + 1;
             }
