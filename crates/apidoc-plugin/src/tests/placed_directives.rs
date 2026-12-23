@@ -5,7 +5,7 @@
 use lsdocs_plugin_sdk::doctree::Node;
 use serde_json::{Value, json};
 
-use super::{block, build_run, codes, find, link_targets, links};
+use super::{block, build_run, codes, find, link_targets, links, shown_block};
 
 /// The module `pkg`, its doc comment `docs`, with a function `helper`.
 fn pkg_with(docs: &str) -> Value {
@@ -111,7 +111,8 @@ async fn nested_auto_on_a_second_placing_page_has_docs() {
         .iter()
         .find(|(d, _)| d.source == "b.md")
         .unwrap();
-    let text = lsdocs_plugin_sdk::doctree::plain_text(block(b, "fk.pkg.helper").children());
+    let text =
+        lsdocs_plugin_sdk::doctree::plain_text(shown_block(b, &["pkg", "helper"]).children());
     assert!(text.contains("Helps."), "{text}");
 }
 
