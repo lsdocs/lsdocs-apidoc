@@ -7,6 +7,8 @@ use lsdocs_apidoc::DocStyle;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::Language;
+
 /// The doc comment syntax of a file: the extension of the parser for its
 /// markup, and its docstring convention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +112,42 @@ impl Entries {
                 .or(plugin.1)
                 .unwrap_or(default.1),
         }
+    }
+}
+
+/// The markup of doc comments by file, for an extractor whose reading of a
+/// comment depends on it.
+#[derive(Debug, Clone)]
+pub struct DocFormats {
+    entries: Entries,
+    plugin: Option<String>,
+    language: String,
+}
+
+impl DocFormats {
+    /// As `options`, the plugin's settings, set it for `language`.
+    pub fn read(options: &Value, language: &impl Language) -> Self {
+        Self {
+            // The framework reports entries it cannot read.
+            entries: read_entries(options, language.entries_option()).unwrap_or_default(),
+            plugin: options
+                .get("doc_format")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            language: language.doc_format().to_owned(),
+        }
+    }
+
+    /// The extension of the parser (`md`, `rst`) for the doc comments in
+    /// `file`, relative to the project directory.
+    pub fn of(&self, file: &str) -> String {
+        self.entries
+            .resolve(
+                Some(file),
+                (self.plugin.as_deref(), None),
+                (&self.language, DocStyle::Plain),
+            )
+            .format
     }
 }
 

@@ -681,3 +681,14 @@ async fn a_later_overloads_tag_counts() {
     // The comment itself is not shown.
     assert!(!plain_text(&doc.children).contains("of text"));
 }
+
+#[tokio::test]
+async fn tags_of_items_sharing_a_name_all_count() {
+    let twice = |tag: &str| function(&["pkg", "f"], &format!("F.\n\n:group: {tag}"));
+    let out = build_run(
+        &[("guide.md", &format!("{}\n{}", group("a"), group("b")))],
+        json!({"items": [module(&["pkg"], "", vec![twice("a"), twice("b")])]}),
+    )
+    .await;
+    assert_eq!(shown(page(&out, "guide.md")), ["pkg.f", "pkg.f"]);
+}

@@ -160,6 +160,7 @@ use lsdocs_plugin_sdk::shape::{Inline, NamedShape, Shape as ShapeOf, Shaped, Tar
 use lsdocs_plugin_sdk::{Context, Plugin, PluginError, PluginResult, Setup, Shape};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use syntax::DocFormats;
 pub use vocabulary::{Alias, AliasOf, Construct, RoleDecl, ScopeKind, Vocabulary, object_type};
 
 /// What a language package provides.

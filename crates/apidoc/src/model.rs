@@ -458,6 +458,13 @@ impl Item {
         }
     }
 
+    /// Keeps the doc comments of `other`, an overload of this item that is
+    /// not documented on its own, for their group tags.
+    pub fn add_overload_docs(&mut self, other: Item) {
+        self.overload_docs.extend(other.docs);
+        self.overload_docs.extend(other.overload_docs);
+    }
+
     /// Its own name: the last part of its path.
     pub fn name(&self) -> &str {
         self.path.last().map_or("", String::as_str)
