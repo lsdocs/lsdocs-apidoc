@@ -103,17 +103,93 @@ pub fn parse(text: &str, style: DocStyle) -> Docs {
     }
 }
 
-/// `text` without the indentation all its lines (but the first) share:
-/// Python docstrings indent every line after the first.
-fn dedent(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let indent = lines
-        .iter()
+/// Takes the group tags out of a doc comment: its text with each tag's
+/// line blanked (as many spaces as it has bytes, so what is left stays at
+/// its offsets), and the groups they name, each once.
+///
+/// A tag is alone on its line. It is `:group: name` on an unindented line,
+/// and in the style [`DocStyle::Tags`] `@group name` or `\group name`, or
+/// `@ingroup a b` or `\ingroup a b` for several groups. One in a fenced
+/// code block is text; `fences` is whether the markup has those (in
+/// reStructuredText, `~~~` underlines a heading).
+pub fn take_groups(text: &str, style: DocStyle, fences: bool) -> (String, Vec<String>) {
+    let shared = shared_indent(text);
+    let mut out = String::with_capacity(text.len());
+    let mut names: Vec<String> = Vec::new();
+    let mut open: Option<(char, usize)> = None;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let content = line.trim_end_matches(['\n', '\r']);
+        let trimmed = content.trim_start();
+        let found = match open {
+            Some(o) => {
+                if closes(o, trimmed) {
+                    open = None;
+                }
+                None
+            }
+            None => {
+                open = if fences { fence(trimmed) } else { None };
+                let indent = content.len() - trimmed.len();
+                let unindented = i == 0 || indent <= shared;
+                (style == DocStyle::Tags || unindented)
+                    .then(|| group_tag(trimmed, style))
+                    .flatten()
+            }
+        };
+        let Some(found) = found else {
+            out.push_str(line);
+            continue;
+        };
+        for name in found {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        }
+        out.push_str(&" ".repeat(content.len()));
+        out.push_str(&line[content.len()..]);
+    }
+    (out, names)
+}
+
+/// The groups the tag `line` is names; `None` if it is no group tag.
+fn group_tag(line: &str, style: DocStyle) -> Option<Vec<&str>> {
+    let value = |tag: &str| {
+        let rest = line.strip_prefix(tag)?;
+        (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+    };
+    let one = |name| {
+        if str::is_empty(name) {
+            Vec::new()
+        } else {
+            vec![name]
+        }
+    };
+    if style != DocStyle::Tags {
+        return value(":group:").map(one);
+    }
+    if let Some(name) = value("@group").or_else(|| value("\\group")) {
+        return Some(one(name));
+    }
+    value("@ingroup")
+        .or_else(|| value("\\ingroup"))
+        .map(|names| names.split_whitespace().collect())
+}
+
+/// The indentation all lines of `text` but the first share.
+fn shared_indent(text: &str) -> usize {
+    text.lines()
         .skip(1)
         .filter(|l| !l.trim().is_empty())
         .map(|l| l.len() - l.trim_start().len())
         .min()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// `text` without the indentation all its lines (but the first) share:
+/// Python docstrings indent every line after the first.
+fn dedent(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = shared_indent(text);
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
         if i == 0 {
@@ -691,7 +767,9 @@ pub fn fence(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
     let c = trimmed.chars().next().filter(|&c| c == '`' || c == '~')?;
     let len = trimmed.chars().take_while(|&x| x == c).count();
-    (len >= 3).then_some((c, len))
+    // Backticks closed on the line are inline code.
+    let inline = c == '`' && trimmed[len..].contains('`');
+    (len >= 3 && !inline).then_some((c, len))
 }
 
 /// Whether `line`, a fence line, closes a block `open` opened.
@@ -854,6 +932,93 @@ mod tests {
             ty: ty.map(str::to_owned),
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn group_tags_by_style() {
+        let names = |t: &str, s| take_groups(t, s, true).1;
+        for style in [
+            DocStyle::Plain,
+            DocStyle::Sphinx,
+            DocStyle::Google,
+            DocStyle::Numpy,
+        ] {
+            assert_eq!(
+                names("Text.\n\n:group: Unit helpers \n:group: io", style),
+                ["Unit helpers", "io"]
+            );
+            assert!(names("Text.\n\n    :group: x\n\nSee :group: y\n:group:z", style).is_empty());
+            assert!(names("@group x", style).is_empty());
+            // Unindented is relative to what the lines after the first share.
+            assert_eq!(names("Text.\n\n    :group: x\n    More.", style), ["x"]);
+        }
+        let tags = DocStyle::Tags;
+        assert_eq!(
+            names("@group Unit helpers\n  \\ingroup a b\n@ingroup a", tags),
+            ["Unit helpers", "a", "b"]
+        );
+        assert!(names(":group: x\n@grouped y\nin @group z", tags).is_empty());
+    }
+
+    #[test]
+    fn tags_in_code_are_text() {
+        let text =
+            "Text.\n\n```\n:group: x\n@group y\n```\n\n- Item:\n\n  ~~~\n  @group z\n  ~~~\n";
+        for style in [DocStyle::Plain, DocStyle::Tags] {
+            assert_eq!(
+                take_groups(text, style, true),
+                (text.to_owned(), Vec::new())
+            );
+        }
+    }
+
+    #[test]
+    fn headings_without_fences_hide_no_tag() {
+        let text = "Draw.\n\nDetails\n~~~~~~~\n\nText.\n\n:group: units";
+        assert_eq!(take_groups(text, DocStyle::Sphinx, false).1, ["units"]);
+        // Inline code in three backticks opens no block.
+        let text = "```x``` is.\n\n:group: units";
+        assert_eq!(take_groups(text, DocStyle::Plain, true).1, ["units"]);
+    }
+
+    #[test]
+    fn tag_without_a_name_is_removed() {
+        for (text, style) in [(":group:", DocStyle::Plain), ("@group", DocStyle::Tags)] {
+            let (rest, names) = take_groups(text, style, true);
+            assert!(rest.trim().is_empty() && names.is_empty(), "{rest:?}");
+        }
+    }
+
+    #[test]
+    fn blanked_tags_keep_offsets() {
+        let text = "One.\n\n:group: caf\u{e9}\n\nTwo.";
+        let (rest, _) = take_groups(text, DocStyle::Plain, true);
+        assert_eq!(rest.len(), text.len());
+        let at = u32::try_from(text.find("Two").unwrap()).unwrap();
+        let end = u32::try_from(text.len()).unwrap();
+        let map = [DocSpan {
+            text: [0, end],
+            source: [100, 100 + end],
+        }];
+        let docs = parse(&rest, DocStyle::Plain);
+        let spans = locate(&rest, &map, &docs.body);
+        assert_eq!(spans.last().unwrap().source, [100 + at, 104 + at]);
+    }
+
+    #[test]
+    fn fields_around_a_tag() {
+        let (rest, names) = take_groups(
+            ":param a: A.\n:group: x\n:param b: B.",
+            DocStyle::Sphinx,
+            true,
+        );
+        assert_eq!(names, ["x"]);
+        let docs = parse(&rest, DocStyle::Sphinx);
+        assert_eq!(
+            docs.params,
+            [entry(Some("a"), None, "A."), entry(Some("b"), None, "B.")]
+        );
+        assert!(docs.sections.is_empty() && docs.body.is_empty());
     }
 
     #[test]

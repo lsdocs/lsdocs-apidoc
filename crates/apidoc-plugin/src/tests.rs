@@ -4,6 +4,7 @@ mod doc_headings;
 mod doc_nodes;
 mod doc_syntax;
 mod extraction;
+mod groups;
 mod placed_directives;
 
 use std::path::Path;
@@ -212,7 +213,18 @@ fn links(node: &[Node]) -> Vec<String> {
         .collect()
 }
 
-/// The `api-item` block an auto directive placed for the item `id`.
+/// The block of the item at `path`, wherever links to it go.
+fn shown_block<'a>(doc: &'a Document, path: &[&str]) -> &'a Node {
+    doc.descendants()
+        .find(|n| {
+            matches!(n, Node::Custom(c) if c.kind == "api-item"
+                && c.attrs.get("scope") == Some(&json!(path)))
+        })
+        .unwrap_or_else(|| panic!("no block for {path:?} in {doc:#?}"))
+}
+
+/// The `api-item` block an auto directive placed for the item `id`, where
+/// links to it go.
 fn block<'a>(doc: &'a Document, id: &str) -> &'a Node {
     doc.descendants()
         .find(|n| {
@@ -693,6 +705,7 @@ fn declares_hooks() {
         "auto-type",
         "module",
         "auto-module",
+        "auto-group",
         "current-module",
     ]
     .map(|d| format!("fk:{d}"));
@@ -702,7 +715,8 @@ fn declares_hooks() {
     }});
     let index = json!({"collection": {
         "name": "apidoc-fk-index",
-        "shape": {"record": {"index": "any", "extracted": "any", "items": "any", "syntax": "any", "parsed": "any"}}
+        "shape": {"record": {"index": "any", "extracted": "any", "items": "any", "syntax": "any", "parsed": "any",
+            "groups": "any", "laid_out": "any", "owners": "any"}}
     }});
     let placed = json!({"collection": {
         "name": "apidoc-fk-placed",
@@ -710,6 +724,8 @@ fn declares_hooks() {
             "domain": "string",
             "name": "string",
             "construct": "string",
+            "group": "boolean",
+            "within": {"optional": {"list": "string"}},
             "scope": {"list": "string"},
             "members": "boolean",
             "span": "any"
@@ -1159,6 +1175,7 @@ fn declares_exactly_the_vocabulary() {
         "auto-class",
         "class-method",
         "auto-class-method",
+        "auto-group",
         "header",
         "current-module",
         "classmethod",

@@ -19,7 +19,14 @@
 //!   are split into sections by [`lsdocs_apidoc::docstring`] and their
 //!   text parsed by the project's parser for the doc markup
 //!   (`host/parse`), so Markdown or reStructuredText in a docstring
-//!   becomes real document nodes;
+//!   becomes real document nodes. A member the item's own doc comment
+//!   places is shown there, and not again in the list of members;
+//! - **groups items**: `.. <domain>:auto-group:: name` places every item
+//!   of the domain in a group, in the order they were extracted, and in a
+//!   doc comment those among the members of its item. A doc comment tags
+//!   its item with `:group: name` (`@group name` or `@ingroup a b` in the
+//!   style `tags`), and the setting `groups` gives items without a tag
+//!   theirs. A group has no page, title or text of its own;
 //! - **declares the domain's directives and roles** (syntax extensions),
 //!   all from the language's [`Vocabulary`] and nothing else: for each
 //!   construct, `.. <domain>:<construct>:: signature` describes one by
@@ -56,6 +63,7 @@
 //! | `doc_format` | the language's | The extension of the parser for doc comments (`md`, `rst`). |
 //! | `doc_style` | the language's | Docstring sections: `plain`, `google`, `numpy`, `sphinx`, `tags`. |
 //! | `primary` | `false` | Also take the domain's roles without their prefix (`:func:` for `:py:func:`), as Sphinx's `primary_domain` does. In a plugin of several languages, the domain whose roles they are (`"cpp"`). |
+//! | `groups` | none | Patterns of the names in each group, for items without a group tag: `groups = { helpers = ["shapes.to_*"] }`. `*` stands for any characters within one part of a name, `**` across parts. |
 //!
 //! `doc_format` and `doc_style` may also be set per path, on a table entry
 //! of the package's entries setting ([`Language::entries_option`], such as
@@ -85,8 +93,12 @@
 //!   pages with one of the domains' directives.
 //! - `generate` (project, `generate`): the extracted items and the index
 //!   of the items pages describe or place, to the collection
-//!   `apidoc-<name>-index`. An item placed twice belongs to the first
-//!   page placing it (a warning on the later one). A `link-targets` entry
+//!   `apidoc-<name>-index`. An item may be shown many times, and links to
+//!   it go to one of them: the first place showing it by a name (its own,
+//!   or that of an item it is a member of), else by a group, the pages
+//!   then in order of their source paths. The other showings have no
+//!   anchors. Naming an item that is already named is a warning; showing
+//!   it by a group never is. A `link-targets` entry
 //!   for every indexed item (domain, object type, qualified name, page
 //!   and anchor), so the site's resolver (transform-links) and
 //!   inventories find them; a `link-roles` entry for every role (the
@@ -115,14 +127,16 @@
 mod domain;
 mod extraction;
 mod family;
+mod groups;
 mod render;
+mod showing;
 mod stash_cache;
 mod syntax;
 #[cfg(test)]
 mod tests;
 mod vocabulary;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -252,6 +266,7 @@ pub const FRAMEWORK_SETTINGS: &[(&str, lsdocs_plugin_sdk::config::Kind)] = {
         ("doc_format", Kind::String),
         ("doc_style", Kind::String),
         ("primary", Kind::Bool),
+        ("groups", Kind::Table),
     ]
 };
 
@@ -264,6 +279,8 @@ pub(crate) struct Options {
     pub doc_style: Option<DocStyle>,
     /// Read by [`family::primary`]: a flag, or a domain name.
     pub primary: Value,
+    /// The patterns of each group's items, for those without a tag.
+    pub groups: BTreeMap<String, Vec<String>>,
 }
 
 impl Options {
@@ -305,6 +322,12 @@ pub(crate) struct State {
     /// The placed doc comments, parsed once by `generate` for each page
     /// placing them, by page: what `place` shows.
     pub parsed: Opaque<BTreeMap<String, Vec<ParsedPiece>>>,
+    /// The items in each group.
+    pub groups: Opaque<groups::Groups>,
+    /// The members each placed item's own doc comment places.
+    pub laid_out: Opaque<showing::LaidOut>,
+    /// Where links to each placed item go.
+    pub owners: Opaque<showing::Owners>,
 }
 
 /// A parsed doc comment piece: its key and nodes.
@@ -323,12 +346,16 @@ impl State {
     /// The extracted item of `domain` at `path` (the last one, if two
     /// have it).
     pub fn item(&self, domain: &str, path: &[String]) -> Option<&Item> {
+        self.items_of(domain).rfind(|item| item.path == path)
+    }
+
+    /// Every extracted item of `domain`, depth first.
+    pub fn items_of(&self, domain: &str) -> impl DoubleEndedIterator<Item = &Item> {
         self.items
             .0
             .iter()
-            .filter(|top| top.domain.as_deref() == Some(domain))
+            .filter(move |top| top.domain.as_deref() == Some(domain))
             .flat_map(Item::walk)
-            .rfind(|item| item.path == path)
     }
 }
 
@@ -351,10 +378,14 @@ pub(crate) struct DescribedItem {
 pub(crate) struct Placement {
     /// The domain whose auto directive it is.
     pub domain: String,
-    /// The name, as written.
+    /// The name, as written: an item's, or a group's.
     pub name: String,
     /// The construct of the directive: `function` for `auto-function`.
     pub construct: String,
+    /// Whether it is `auto-group`, its construct then `group`.
+    pub group: bool,
+    /// The item whose doc comment it is in; `None` on a page.
+    pub within: Option<Vec<String>>,
     /// The scope it is written in.
     pub scope: Vec<String>,
     /// Whether its members are placed with it.
@@ -458,6 +489,27 @@ struct Collect<F> {
     extractor: Arc<Extractor<F>>,
     described: Collection<DescribedItem>,
     placed: Collection<Placement>,
+}
+
+/// A placement `generate` is to look at.
+struct Queued {
+    placement: Placement,
+    page: String,
+    /// Whether what it places ranks as placed by a group (see
+    /// [`showing::Owner::grouped`]).
+    grouped: bool,
+    /// Whether an `auto-group` placed it, or an item it is in the doc
+    /// comment of.
+    by_group: bool,
+    /// Whether its doc comment was already seen on this page: placing it
+    /// again is no mistake of its author's.
+    again: bool,
+    /// The items it is in the doc comments of, as `place` knows them: one
+    /// placed inside itself is not shown again.
+    inside: Vec<showing::Key>,
+    /// The items shown by the placements it is in, back to one of another
+    /// domain (which `place` expands on its own).
+    showing: Vec<Arc<BTreeSet<Vec<String>>>>,
 }
 
 /// The `generate` hook.
@@ -729,6 +781,24 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
             ));
         }
     }
+    directives.push((
+        "auto-group".to_owned(),
+        DirectiveSyntax {
+            description: Some(format!(
+                "Places every {lang} item in a group; in a doc comment, those among the \
+                 members of its item.\n\nArgument: the group's name."
+            )),
+            required_arguments: 1,
+            final_argument_whitespace: true,
+            options: options(&[(
+                "no-members",
+                OptionSyntax::Flag,
+                "Leaves out the members of each item.",
+            )]),
+            argument: ArgumentSyntax::Text,
+            ..DirectiveSyntax::default()
+        },
+    ));
     if let Some(scope) = &vocabulary.scope_directive {
         directives.push((
             scope.clone(),
@@ -968,17 +1038,7 @@ impl<F: Family> RunProject for Generate<F> {
             }
         }
         state.items = Opaque(items);
-        // Each placed item, at the first page placing it; a misplaced or
-        // missing one is `place`'s to report. Its doc comment is parsed
-        // here, once per page placing it, for `place` to show; what it
-        // describes is indexed at that page, and what it places is placed
-        // there in turn.
         let syntax = state.syntax.0.clone();
-        let mut owners: BTreeMap<(String, Vec<String>), String> = BTreeMap::new();
-        let mut parsed: BTreeMap<String, render::Parsed> = BTreeMap::new();
-        // Each item's doc comment is walked once per page placing it.
-        let mut walked: std::collections::BTreeSet<(String, String, Vec<String>)> =
-            std::collections::BTreeSet::new();
         // One renderer and vocabulary per domain, for every placement.
         let renderers: Vec<_> = languages
             .iter()
@@ -987,45 +1047,114 @@ impl<F: Family> RunProject for Generate<F> {
                 (l, l.vocabulary(), renderer)
             })
             .collect();
+        let patterns = groups::Patterns::read(family, &options).map_err(PluginError::new)?;
+        let (found, diagnostics) =
+            groups::resolve(family, &patterns, &state.items.0, |domain, item| {
+                renderers
+                    .iter()
+                    .find(|(l, _, _)| l.domain() == domain)
+                    .map(|(_, _, renderer)| renderer.groups(item))
+                    .unwrap_or_default()
+            });
+        state.groups = Opaque(found);
+        for diagnostic in diagnostics {
+            out.diagnostic(diagnostic);
+        }
+        // Each placed item, at the showing links go to; a misplaced or
+        // missing one is `place`'s to report. Its doc comment is parsed
+        // here, once per page placing it, for `place` to show; what it
+        // describes is indexed at that page, and what it places is placed
+        // there in turn.
+        let mut owners = showing::Owners::default();
+        let mut laid_out = showing::LaidOut::default();
+        let mut parsed: BTreeMap<String, render::Parsed> = BTreeMap::new();
+        // The doc comments seen on each page.
+        let mut walked: BTreeSet<(String, showing::Key)> = BTreeSet::new();
         // Diagnostics of a doc comment parsed again for another page or
         // placement are reported once.
         let mut reported: Vec<lsdocs_plugin_sdk::protocol::Diagnostic> = Vec::new();
-        let mut queue: std::collections::VecDeque<(Placement, String)> = ctx
+        // Those placed by name first, in document order; then the groups
+        // on pages, by the pages' source paths. The first showing of an
+        // item owns it.
+        let (mut by_group, by_name): (Vec<Queued>, Vec<Queued>) = ctx
             .entries(&self.placed)?
             .iter()
-            .map(|e| (e.value.clone(), e.source.clone().unwrap_or_default()))
-            .collect();
-        while let Some((placement, page)) = queue.pop_front() {
+            .map(|e| Queued {
+                placement: e.value.clone(),
+                page: e.source.clone().unwrap_or_default(),
+                grouped: e.value.group,
+                by_group: e.value.group,
+                again: false,
+                inside: Vec::new(),
+                showing: Vec::new(),
+            })
+            .partition(|q| q.grouped);
+        by_group.sort_by(|a, b| a.page.cmp(&b.page));
+        let mut queue: std::collections::VecDeque<Queued> =
+            by_name.into_iter().chain(by_group).collect();
+        while let Some(queued) = queue.pop_front() {
+            let Queued {
+                placement,
+                page,
+                grouped,
+                by_group,
+                again,
+                inside,
+                showing: enclosing,
+            } = queued;
             let domain = placement.domain.clone();
             let Some((_, vocabulary, renderer)) =
                 renderers.iter().find(|(l, _, _)| l.domain() == domain)
             else {
                 continue;
             };
-            let Ok(item) = domain::find_auto(
-                &state,
-                vocabulary,
-                &domain,
-                &placement.name,
-                &placement.scope,
-                &placement.construct,
-            ) else {
+            let Ok(items) = showing::resolve(&state, vocabulary, &placement) else {
                 continue;
             };
-            let item = item.clone();
-            let shown: Vec<Item> = render::placed_items(&item, placement.members)
-                .into_iter()
-                .cloned()
-                .collect();
-            let owner = owners.get(&(domain.clone(), item.path.clone())).cloned();
+            let items: Vec<Item> = items.into_iter().cloned().collect();
             // Placements found in the doc comments, placed next, before
             // later pages' own: the first page in document order owns.
             let mut nested = Vec::new();
-            for one in &shown {
-                let page_parsed = parsed.entry(page.clone()).or_default();
-                let pieces = renderer.parse_docs(&[one], false, &page, page_parsed).await;
-                page_parsed.extend(pieces);
-                if walked.insert((page.clone(), domain.clone(), one.path.clone())) {
+            for item in &items {
+                let own = (domain.clone(), item.path.clone());
+                let owner = owners.0.get_mut(&own);
+                if let Some(owner) = owner
+                    && !by_group
+                    && !again
+                {
+                    if owner.by_group {
+                        // Named for the first time.
+                        owner.by_group = false;
+                    } else {
+                        let mut d = warning(
+                            placement.span.0,
+                            format!(
+                                "`{domain}:auto-{}`: `{}` is already placed on `{}`",
+                                placement.construct, placement.name, owner.page
+                            ),
+                        );
+                        d.source = Some(page.clone());
+                        out.diagnostic(d);
+                    }
+                }
+                // Inside its own doc comment, `place` does not show it again.
+                if inside.contains(&own) || enclosing.iter().any(|s| s.contains(&item.path)) {
+                    continue;
+                }
+                let from = nested.len();
+                let mut shown: Vec<&Item> = Vec::new();
+                // Each with how many of the items around it are open.
+                let mut stack = vec![(item, 0)];
+                let mut around: Vec<showing::Key> = Vec::new();
+                while let Some((one, depth)) = stack.pop() {
+                    shown.push(one);
+                    around.truncate(depth);
+                    around.push((domain.clone(), one.path.clone()));
+                    let key = (domain.clone(), one.path.clone());
+                    let page_parsed = parsed.entry(page.clone()).or_default();
+                    let pieces = renderer.parse_docs(&[one], &page, page_parsed).await;
+                    page_parsed.extend(pieces);
+                    let again = !walked.insert((page.clone(), key.clone()));
                     // Its pieces in document order, as `place` walks them.
                     let nodes: Vec<Node> = renderer
                         .piece_keys(one)
@@ -1038,8 +1167,10 @@ impl<F: Family> RunProject for Generate<F> {
                     // scope of its item, for every domain of the family.
                     for language in languages {
                         let (described, placed) = domain::found_in(language, &nodes, &one.path);
-                        for (path, kind, construct) in
-                            described.into_iter().filter(|_| owner.is_none())
+                        // At the item's own: where links to it go.
+                        for (path, kind, construct) in described
+                            .into_iter()
+                            .filter(|_| !owners.0.contains_key(&key))
                         {
                             let domain = language.domain();
                             state.index.0.add(Entry {
@@ -1051,16 +1182,86 @@ impl<F: Family> RunProject for Generate<F> {
                                 page: page.clone(),
                             });
                         }
+                        // The members it places are not listed after it.
+                        if language.domain() == domain && !laid_out.0.contains_key(&key) {
+                            let direct: BTreeSet<&[String]> =
+                                one.members.iter().map(|m| m.path.as_slice()).collect();
+                            let members: Vec<Vec<String>> = placed
+                                .iter()
+                                .filter_map(|p| showing::resolve(&state, vocabulary, p).ok())
+                                .flatten()
+                                .filter(|i| direct.contains(i.path.as_slice()))
+                                .map(|i| i.path.clone())
+                                .collect();
+                            if !members.is_empty() {
+                                laid_out.0.insert(key.clone(), members);
+                            }
+                        }
                         // Their spans are the doc comment's text's.
                         nested.extend(placed.into_iter().map(|mut p| {
                             p.span = Opaque(None);
-                            (p, page.clone())
+                            Queued {
+                                by_group: by_group || p.group,
+                                placement: p,
+                                page: page.clone(),
+                                grouped,
+                                again,
+                                inside: inside.iter().chain(&around).cloned().collect(),
+                                showing: Vec::new(),
+                            }
                         }));
                     }
+                    if placement.members {
+                        let members: Vec<&Item> =
+                            showing::listed(one, &domain, &laid_out).collect();
+                        stack.extend(members.into_iter().rev().map(|m| (m, depth + 1)));
+                    }
+                }
+                let mut now = enclosing.clone();
+                now.push(Arc::new(shown.iter().map(|i| i.path.clone()).collect()));
+                for q in &mut nested[from..] {
+                    if q.placement.domain == domain {
+                        q.showing.clone_from(&now);
+                    }
+                }
+                for item in shown {
+                    let key = (domain.clone(), item.path.clone());
+                    if owners.0.contains_key(&key) {
+                        continue;
+                    }
+                    owners.0.insert(
+                        key,
+                        showing::Owner {
+                            page: page.clone(),
+                            grouped,
+                            by_group,
+                        },
+                    );
+                    let anchor = lsdocs_apidoc::anchor(&domain, &item.path);
+                    // Also another domain's, by its name there (C linkage),
+                    // at the same place.
+                    for (other, path) in family.also_in(item) {
+                        state.index.0.add(Entry {
+                            object_type: object_type(&other, &item.kind, item.construct.as_deref()),
+                            domain: other,
+                            path,
+                            kind: item.kind.clone(),
+                            page: page.clone(),
+                            anchor: anchor.clone(),
+                        });
+                    }
+                    state.index.0.add(Entry {
+                        domain: domain.clone(),
+                        path: item.path.clone(),
+                        object_type: object_type(&domain, &item.kind, item.construct.as_deref()),
+                        kind: item.kind.clone(),
+                        page: page.clone(),
+                        anchor,
+                    });
                 }
             }
-            for p in nested.into_iter().rev() {
-                queue.push_front(p);
+            for q in nested.into_iter().rev() {
+                queue.push_front(q);
             }
             for diagnostic in renderer.take_diagnostics() {
                 if !reported.contains(&diagnostic) {
@@ -1068,47 +1269,9 @@ impl<F: Family> RunProject for Generate<F> {
                     out.diagnostic(diagnostic);
                 }
             }
-            if let Some(owner) = owner {
-                let mut d = warning(
-                    placement.span.0,
-                    format!(
-                        "`{domain}:auto-{}`: `{}` is already placed on `{owner}`",
-                        placement.construct, placement.name
-                    ),
-                );
-                d.source = Some(page);
-                out.diagnostic(d);
-                continue;
-            }
-            for item in &shown {
-                let key = (domain.clone(), item.path.clone());
-                if owners.contains_key(&key) {
-                    continue;
-                }
-                owners.insert(key, page.clone());
-                let anchor = lsdocs_apidoc::anchor(&domain, &item.path);
-                // Also another domain's, by its name there (C linkage), at
-                // the same place.
-                for (other, path) in family.also_in(item) {
-                    state.index.0.add(Entry {
-                        object_type: object_type(&other, &item.kind, item.construct.as_deref()),
-                        domain: other,
-                        path,
-                        kind: item.kind.clone(),
-                        page: page.clone(),
-                        anchor: anchor.clone(),
-                    });
-                }
-                state.index.0.add(Entry {
-                    domain: domain.clone(),
-                    path: item.path.clone(),
-                    object_type: object_type(&domain, &item.kind, item.construct.as_deref()),
-                    kind: item.kind.clone(),
-                    page: page.clone(),
-                    anchor,
-                });
-            }
         }
+        state.laid_out = Opaque(laid_out);
+        state.owners = Opaque(owners);
         state.parsed = Opaque(
             parsed
                 .into_iter()
@@ -1142,13 +1305,33 @@ impl<F: Family> RewriteDocument for Place<F> {
         let empty = State::default();
         let state = entries.first().map_or(&empty, |e| &e.value);
         let mut diagnostics = Vec::new();
-        for language in family.languages() {
-            let bare = primary.as_deref() == Some(language.domain());
-            let renderer =
-                render::Renderer::new(language, &options, &state.syntax.0, ctx).bare(bare);
-            domain::expand_page(language, state, &renderer, document, &mut diagnostics).await;
+        // Again while a doc comment placed may hold directives of a domain
+        // before its own.
+        loop {
+            let mut placed = false;
+            for language in family.languages() {
+                let bare = primary.as_deref() == Some(language.domain());
+                let renderer =
+                    render::Renderer::new(language, &options, &state.syntax.0, ctx).bare(bare);
+                placed |=
+                    domain::expand_page(language, state, &renderer, document, &mut diagnostics)
+                        .await;
+            }
+            if !placed || family.languages().len() == 1 {
+                break;
+            }
         }
+        showing::settle(&mut document.children);
+        // A doc comment shown many times has its problems reported once: its
+        // own have no place on the page.
+        let mut unplaced: Vec<Diagnostic> = Vec::new();
         for diagnostic in diagnostics {
+            if diagnostic.span.is_none() {
+                if unplaced.contains(&diagnostic) {
+                    continue;
+                }
+                unplaced.push(diagnostic.clone());
+            }
             out.diagnostic(diagnostic);
         }
         Ok(())

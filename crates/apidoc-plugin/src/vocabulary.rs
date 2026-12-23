@@ -1,7 +1,7 @@
 //! A language's documentation vocabulary: the constructs it documents,
 //! the roles that refer to them, and the names that stand for others.
 
-use lsdocs_apidoc::ItemKind;
+use lsdocs_apidoc::{Item, ItemKind};
 
 use crate::Language;
 
@@ -180,6 +180,16 @@ impl Vocabulary {
             }
         }
         problems
+    }
+
+    /// Whether an auto directive takes `item`: whether its construct, or
+    /// the first of its kind if it names none, has one.
+    pub(crate) fn placeable(&self, item: &Item) -> bool {
+        item.construct
+            .as_deref()
+            .and_then(|name| self.construct(name))
+            .or_else(|| self.constructs.iter().find(|c| c.kind == item.kind))
+            .is_none_or(|c| c.auto)
     }
 
     /// The construct named `name`.

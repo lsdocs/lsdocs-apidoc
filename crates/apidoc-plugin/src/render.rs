@@ -18,7 +18,7 @@ use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
 
 use crate::syntax::{FileSyntax, file_key};
-use crate::{Language, Options, domain, warning};
+use crate::{Language, Options, State, domain, showing, warning};
 
 /// Renders items, parsing doc comments through the host.
 pub(crate) struct Renderer<'a, L: Language> {
@@ -143,19 +143,64 @@ impl<'a, L: Language> Renderer<'a, L> {
             .unwrap_or(&self.fallback)
     }
 
+    /// The groups `item`'s doc comment tags it with.
+    pub fn groups(&self, item: &Item) -> Vec<String> {
+        self.text(item)
+            .map(|(_, groups)| groups)
+            .unwrap_or_default()
+    }
+
+    /// `item`'s doc comment without its group tags, and their groups.
+    fn text(&self, item: &Item) -> Option<(String, Vec<String>)> {
+        let docs = item.docs.as_deref()?;
+        let syntax = self.syntax_of(item);
+        Some(docstring::take_groups(
+            docs,
+            syntax.style,
+            syntax.format != "rst",
+        ))
+    }
+
+    /// What `item`'s doc comment and its extractor say; `None` for
+    /// nothing.
     fn docs(&self, item: &Item) -> Option<Docs> {
-        item.docs
-            .as_deref()
-            .filter(|d| !d.trim().is_empty())
-            .map(|d| docstring::parse(d, self.syntax_of(item).style))
+        let written = self
+            .text(item)
+            .filter(|(d, _)| !d.trim().is_empty())
+            .map(|(d, _)| {
+                // A tag's line is empty for the parser, not spaces the
+                // author could be told to remove.
+                let lines: Vec<&str> = d
+                    .split('\n')
+                    .zip(item.docs.as_deref().unwrap_or_default().split('\n'))
+                    .map(|(line, was)| {
+                        if line.trim().is_empty() && !was.trim().is_empty() {
+                            ""
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                docstring::parse(&lines.join("\n"), self.syntax_of(item).style)
+            });
+        if written.is_none() && item.deprecated.is_none() && item.sections.is_empty() {
+            return None;
+        }
+        let mut docs = written.unwrap_or_default();
+        if docs.deprecated.is_none() {
+            docs.deprecated.clone_from(&item.deprecated);
+        }
+        docs.sections.extend(item.sections.iter().cloned());
+        Some(docs)
     }
 
     /// Where `piece`, a part of `item`'s doc comment, comes from: its file
     /// and the spans [`docstring::locate`] finds. `None` if unknown.
     fn origin(&self, item: &Item, piece: &str) -> Option<Origin> {
-        let docs = item.docs.as_deref()?;
         let location = item.location.as_ref()?;
-        let spans: Vec<OriginSpan> = docstring::locate(docs, &item.docs_map, piece)
+        // The text without its tags keeps its offsets.
+        let (docs, _) = self.text(item)?;
+        let spans: Vec<OriginSpan> = docstring::locate(&docs, &item.docs_map, piece)
             .into_iter()
             .map(|s| OriginSpan {
                 text: Span::new(s.text[0], s.text[1]),
@@ -173,25 +218,16 @@ impl<'a, L: Language> Renderer<'a, L> {
         })
     }
 
-    /// Parses the doc comment pieces of `items` (and their members, if
-    /// `members`), as part of `page`.
+    /// Parses the doc comment pieces of `items`, as part of `page`.
     /// Pieces already in `known` are not parsed again.
-    pub async fn parse_docs(
-        &self,
-        items: &[&Item],
-        members: bool,
-        page: &str,
-        known: &Parsed,
-    ) -> Parsed {
+    pub async fn parse_docs(&self, items: &[&Item], page: &str, known: &Parsed) -> Parsed {
         let mut pieces_of = Vec::new();
         for item in items {
-            for item in placed_items(item, members) {
-                if let Some(docs) = self.docs(item) {
-                    for text in pieces(&docs) {
-                        let origin = self.origin(item, &text);
-                        let format = self.syntax_of(item).format.clone();
-                        pieces_of.push((format, text, origin));
-                    }
+            if let Some(docs) = self.docs(item) {
+                for text in pieces(&docs) {
+                    let origin = self.origin(item, &text);
+                    let format = self.syntax_of(item).format.clone();
+                    pieces_of.push((format, text, origin));
                 }
             }
         }
@@ -252,49 +288,47 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 
     /// `item` for a hand-written page (`<domain>:auto`): a block with its
-    /// signature and documentation, members included if `members`.
+    /// signature, documentation and, if `members`, its members' blocks (no
+    /// heading). `grouped` is whether a group placed it. It has an anchor
+    /// where links go to it.
     /// The doc comments come parsed, as `generate` parsed them for `page`.
     pub fn auto(
         &self,
         item: &Item,
         members: bool,
+        grouped: bool,
         page: &str,
-        index: &Index,
+        state: &State,
         parsed: &Parsed,
-    ) -> Vec<Node> {
-        vec![self.block(item, page, parsed, members, index)]
-    }
-
-    /// A block for `item` (no heading): an anchor, the signature, the
-    /// documentation and, if `members`, its members' blocks.
-    fn block(
-        &self,
-        item: &Item,
-        page: &str,
-        parsed: &Parsed,
-        members: bool,
-        index: &Index,
     ) -> Node {
-        let mut children = vec![
-            crate::object_target(
+        let domain = self.language.domain();
+        let target = state
+            .owners
+            .0
+            .0
+            .get(&(domain.to_owned(), item.path.clone()))
+            .is_some_and(|owner| owner.page == page && owner.grouped == grouped);
+        let mut children = Vec::new();
+        if target {
+            children.push(crate::object_target(
                 self.language,
-                &self.vocabulary.object_type(
-                    self.language.domain(),
-                    &item.kind,
-                    item.construct.as_deref(),
-                ),
+                &self
+                    .vocabulary
+                    .object_type(domain, &item.kind, item.construct.as_deref()),
                 &item.path,
                 None,
-            ),
-            self.signature(item),
-        ];
-        children.extend(self.documentation(item, page, parsed, index));
+            ));
+        }
+        children.push(self.signature(item));
+        children.extend(self.documentation(item, page, parsed, &state.index.0));
         if members {
-            for member in shown_members(item) {
-                children.push(self.block(member, page, parsed, true, index));
+            for member in showing::listed(item, domain, &state.laid_out.0) {
+                children.push(self.auto(member, true, grouped, page, state, parsed));
             }
         }
-        api_item(self.language.domain(), item, children)
+        let mut block = api_item(domain, item, children);
+        showing::mark(&mut block, target, grouped);
+        block
     }
 
     fn signature(&self, item: &Item) -> Node {
@@ -432,10 +466,9 @@ impl<'a, L: Language> Renderer<'a, L> {
             &item.path,
             &mut problems,
         );
-        self.diagnostics
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(problems);
+        for problem in problems {
+            self.push(problem);
+        }
         out
     }
 }
@@ -450,24 +483,6 @@ pub(crate) fn origin_path(root: Option<&str>, file: &str) -> String {
         }
         _ => file.to_owned(),
     }
-}
-
-/// The members an auto directive shows with `item`: all but modules,
-/// which have their own.
-fn shown_members(item: &Item) -> impl Iterator<Item = &Item> {
-    item.members.iter().filter(|m| !m.kind.is_module())
-}
-
-/// The items an auto directive of `item` shows, and so places: the item,
-/// and if `members`, its shown members and theirs.
-pub(crate) fn placed_items(item: &Item, members: bool) -> Vec<&Item> {
-    let mut out = vec![item];
-    if members {
-        for member in shown_members(item) {
-            out.extend(placed_items(member, true));
-        }
-    }
-    out
 }
 
 /// `nodes`, a parsed piece of a doc comment, with each placeholder token
