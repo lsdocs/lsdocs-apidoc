@@ -25,9 +25,9 @@
 //!   of the domain in a group, in the order they were extracted, and in a
 //!   doc comment those among the members of its item. A doc comment tags
 //!   its item with `:group: name` (`@group name` or `@ingroup a b` in the
-//!   style `tags`), an overloaded one in any overload's comment, and the
-//!   setting `groups` gives items without a tag theirs. A group has no
-//!   page, title or text of its own;
+//!   styles `doxygen` and `jsdoc`), an overloaded one in any overload's
+//!   comment, and the setting `groups` gives items without a tag theirs. A
+//!   group has no page, title or text of its own;
 //! - **declares the domain's directives and roles** (syntax extensions),
 //!   all from the language's [`Vocabulary`] and nothing else: for each
 //!   construct, `.. <domain>:<construct>:: signature` describes one by
@@ -62,7 +62,7 @@
 //! |---|---|---|
 //! | `private` | `false` | Document private items too. |
 //! | `doc_format` | the language's | The extension of the parser for doc comments (`md`, `rst`). |
-//! | `doc_style` | the language's | Docstring sections: `plain`, `google`, `numpy`, `sphinx`, `tags`. |
+//! | `doc_style` | the language's | Docstring sections: `plain`, `google`, `numpy`, `sphinx`, `doxygen`, `jsdoc` (TSDoc too). |
 //! | `primary` | `false` | Also take the domain's roles without their prefix (`:func:` for `:py:func:`), as Sphinx's `primary_domain` does. In a plugin of several languages, the domain whose roles they are (`"cpp"`). |
 //! | `groups` | none | Patterns of the names in each group, for items without a group tag: `groups = { helpers = ["shapes.to_*"] }`. `*` stands for any characters within one part of a name, `**` across parts. |
 //!
@@ -71,6 +71,14 @@
 //! `paths = [{ path = "src/legacy", doc_style = "numpy" }]`): a doc comment
 //! takes each from the longest entry path holding its file, else the
 //! plugin-wide setting, else the language's default.
+//!
+//! The styles `doxygen` and `jsdoc` are dialects: beside the section tags
+//! read here, their comments have markup of their own (`\c word`,
+//! `{@code text}`), which the parser is asked to read by the fragment's
+//! `dialect_preset`. parser-myst does; another parser reads its plain
+//! markup. In `doxygen`, a tag's text ends at a blank line and an unknown
+//! tag is text; in `jsdoc`, it ends at the next tag, and an unknown tag
+//! titles a section. A `jsdoc` example without a code fence is code.
 //!
 //! The extraction runs in the background: the first hook of a session
 //! (`collect`, or `generate` if no page has a directive) starts

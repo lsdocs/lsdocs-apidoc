@@ -7,7 +7,7 @@
 //!
 //! - [`model`]: the items, signatures, parameters and locations.
 //! - [`docstring`]: the sections doc comment conventions use (Google,
-//!   NumPy, Sphinx field lists, Javadoc / TSDoc / Doxygen tags), split out
+//!   NumPy, Sphinx field lists, Doxygen and JSDoc / TSDoc tags), split out
 //!   of a comment, its text left in its markup, and the tags giving an
 //!   item its groups.
 //! - [`index`]: anchors for items, and resolving a name in a scope.

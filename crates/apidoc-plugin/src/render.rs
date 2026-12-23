@@ -37,18 +37,24 @@ pub(crate) struct Renderer<'a, L: Language> {
     pub diagnostics: Mutex<Vec<Diagnostic>>,
 }
 
-/// Parsed doc comment pieces, by their format, text and where they come
+/// Parsed doc comment pieces, by their syntax, text and where they come
 /// from (the same text in two places is parsed for each, so findings point
 /// at both).
 pub(crate) type Parsed = BTreeMap<PieceKey, Vec<Node>>;
 
-/// A piece's format, text and origin (file and spans, each as
-/// `[text start, text end, source start, source end]`).
-pub(crate) type PieceKey = (String, String, Option<(String, Vec<[u32; 4]>)>);
+/// A piece's format, dialect preset, text and origin (file and spans, each
+/// as `[text start, text end, source start, source end]`).
+pub(crate) type PieceKey = (
+    String,
+    Option<String>,
+    String,
+    Option<(String, Vec<[u32; 4]>)>,
+);
 
-fn key(format: &str, text: &str, origin: Option<&Origin>) -> PieceKey {
+fn key(syntax: &FileSyntax, text: &str, origin: Option<&Origin>) -> PieceKey {
     (
-        format.to_owned(),
+        syntax.format.clone(),
+        syntax.style.dialect_preset().map(str::to_owned),
         text.to_owned(),
         origin.map(|o| {
             let spans = o
@@ -115,10 +121,10 @@ impl<'a, L: Language> Renderer<'a, L> {
         let Some(docs) = self.docs(item) else {
             return Vec::new();
         };
-        let format = self.syntax_of(item).format.clone();
+        let syntax = self.syntax_of(item);
         pieces(&docs)
             .into_iter()
-            .map(|text| key(&format, &text, self.origin(item, &text).as_ref()))
+            .map(|text| key(syntax, &text, self.origin(item, &docs, &text).as_ref()))
             .collect()
     }
 
@@ -166,7 +172,7 @@ impl<'a, L: Language> Renderer<'a, L> {
     /// groups.
     fn without_tags(&self, item: &Item, docs: &str) -> (String, Vec<String>) {
         let syntax = self.syntax_of(item);
-        docstring::take_groups(docs, syntax.style, syntax.format != "rst")
+        docstring::take_groups(docs, syntax.style, has_fences(syntax))
     }
 
     /// What `item`'s doc comment and its extractor say; `None` for
@@ -189,7 +195,8 @@ impl<'a, L: Language> Renderer<'a, L> {
                         }
                     })
                     .collect();
-                docstring::parse(&lines.join("\n"), self.syntax_of(item).style)
+                let syntax = self.syntax_of(item);
+                docstring::parse_in(&lines.join("\n"), syntax.style, has_fences(syntax))
             });
         if written.is_none() && item.deprecated.is_none() && item.sections.is_empty() {
             return None;
@@ -202,21 +209,33 @@ impl<'a, L: Language> Renderer<'a, L> {
         Some(docs)
     }
 
-    /// Where `piece`, a part of `item`'s doc comment, comes from: its file
-    /// and the spans [`docstring::locate`] finds. `None` if unknown.
-    fn origin(&self, item: &Item, piece: &str) -> Option<Origin> {
+    /// Where `piece`, a part of `docs` (what `item`'s doc comment says),
+    /// comes from: its file and the spans [`docstring::locate`] finds.
+    /// `None` if unknown.
+    fn origin(&self, item: &Item, docs: &Docs, piece: &str) -> Option<Origin> {
         let location = item.location.as_ref()?;
         // The text without its tags keeps its offsets.
-        let (docs, _) = self.text(item)?;
-        let spans: Vec<OriginSpan> = docstring::locate(&docs, &item.docs_map, piece)
-            .into_iter()
-            .map(|s| OriginSpan {
-                text: Span::new(s.text[0], s.text[1]),
+        let (written, _) = self.text(item)?;
+        // Sections may stand between the body's parts.
+        let whole = [piece.to_owned()];
+        let parts = if docs.body_parts.is_empty() || piece != docs.body {
+            &whole[..]
+        } else {
+            &docs.body_parts
+        };
+        let mut spans = Vec::new();
+        let mut at = 0;
+        for part in parts {
+            let found = docstring::locate(&written, &item.docs_map, part);
+            if found.is_empty() {
+                return None;
+            }
+            spans.extend(found.into_iter().map(|s| OriginSpan {
+                text: Span::new(s.text[0] + at, s.text[1] + at),
                 source: Span::new(s.source[0], s.source[1]),
-            })
-            .collect();
-        if spans.is_empty() {
-            return None;
+            }));
+            // A blank line joins the parts.
+            at += u32::try_from(part.len() + 2).ok()?;
         }
         let source = origin_path(self.ctx.project().root.as_deref(), &location.file);
         Some(Origin {
@@ -233,25 +252,25 @@ impl<'a, L: Language> Renderer<'a, L> {
         for item in items {
             if let Some(docs) = self.docs(item) {
                 for text in pieces(&docs) {
-                    let origin = self.origin(item, &text);
-                    let format = self.syntax_of(item).format.clone();
-                    pieces_of.push((format, text, origin));
+                    let origin = self.origin(item, &docs, &text);
+                    pieces_of.push((self.syntax_of(item), text, origin));
                 }
             }
         }
         let mut parsed = Parsed::new();
-        for (format, text, origin) in pieces_of {
-            let key = key(&format, &text, origin.as_ref());
+        for (syntax, text, origin) in pieces_of {
+            let key = key(syntax, &text, origin.as_ref());
             if text.trim().is_empty() || parsed.contains_key(&key) || known.contains_key(&key) {
                 continue;
             }
             let has_origin = origin.is_some();
             let params = HostParseParams {
-                extension: format,
+                extension: syntax.format.clone(),
                 source: page.to_owned(),
                 text: text.clone(),
                 fragment: Some(Fragment {
                     context: FragmentContext::Block,
+                    dialect_preset: syntax.style.dialect_preset().map(str::to_owned),
                 }),
                 origin,
                 ..HostParseParams::default()
@@ -369,9 +388,9 @@ impl<'a, L: Language> Renderer<'a, L> {
         };
         let get = |text: &str| {
             let key = key(
-                &self.syntax_of(item).format,
+                self.syntax_of(item),
                 text,
-                self.origin(item, text).as_ref(),
+                self.origin(item, &docs, text).as_ref(),
             );
             let nodes = parsed.get(&key).cloned().unwrap_or_default();
             if item.docs_nodes.is_empty() {
@@ -383,6 +402,21 @@ impl<'a, L: Language> Renderer<'a, L> {
             }
             nodes
         };
+        // Text the framework shows itself, with the references in it.
+        let inlines = |text: &str| {
+            let mut problems = Vec::new();
+            let nodes = split_text(text, &item.docs_nodes, &mut problems);
+            for d in problems {
+                self.push(d);
+            }
+            nodes
+        };
+        let written = |text: &str| as_written(text, &item.docs_nodes);
+        let shown = Shown {
+            parsed: &get,
+            inlines: &inlines,
+            written: &written,
+        };
         let mut out = Vec::new();
         if let Some(reason) = &docs.deprecated {
             out.push(Node::Admonition(Admonition {
@@ -393,12 +427,15 @@ impl<'a, L: Language> Renderer<'a, L> {
             }));
         }
         out.extend(get(&docs.body));
+        if let Some(value) = &docs.default {
+            out.extend(shown.default(value));
+        }
         if let Some(since) = &docs.since {
             out.push(Node::Paragraph(Paragraph {
                 span: None,
                 children: vec![Node::Emphasis(Emphasis {
                     span: None,
-                    children: vec![text(format!("Added in version {since}."))],
+                    children: inlines(&format!("Added in version {since}.")),
                 })],
             }));
         }
@@ -409,15 +446,18 @@ impl<'a, L: Language> Renderer<'a, L> {
             ("Attributes", &docs.attributes),
         ];
         for (title, entries) in fields.iter().take(2) {
-            out.extend(entry_list(title, entries, &get));
+            out.extend(shown.entry_list(title, entries));
         }
         for (title, entry) in [("Returns", &docs.returns), ("Yields", &docs.yields)] {
             if let Some(entry) = entry {
-                out.extend(entry_list(title, std::slice::from_ref(entry), &get));
+                out.extend(shown.entry_list(title, std::slice::from_ref(entry)));
+            }
+            if title == "Returns" {
+                out.extend(shown.entry_list("Return values", &docs.return_values));
             }
         }
         for (title, entries) in fields.iter().skip(2) {
-            out.extend(entry_list(title, entries, &get));
+            out.extend(shown.entry_list(title, entries));
         }
         if !docs.examples.is_empty() {
             out.push(field_title(if docs.examples.len() > 1 {
@@ -426,7 +466,24 @@ impl<'a, L: Language> Renderer<'a, L> {
                 "Example"
             }));
             for example in &docs.examples {
-                out.extend(get(example));
+                if let Some(title) = &example.title {
+                    out.push(Node::Paragraph(Paragraph {
+                        span: None,
+                        children: vec![Node::Emphasis(Emphasis {
+                            span: None,
+                            children: inlines(title),
+                        })],
+                    }));
+                }
+                if example.code {
+                    out.push(Node::CodeBlock(CodeBlock {
+                        language: Some(self.language.code_language().to_owned()),
+                        value: written(&example.text),
+                        ..CodeBlock::default()
+                    }));
+                } else {
+                    out.extend(get(&example.text));
+                }
             }
         }
         for (title, body) in &docs.sections {
@@ -453,18 +510,22 @@ impl<'a, L: Language> Renderer<'a, L> {
                     children: get(body),
                 }));
             } else {
-                out.push(field_title(title));
+                out.push(field_title(&written(title)));
                 out.extend(get(body));
             }
         }
         if !docs.see_also.is_empty() {
             out.push(field_title("See also"));
-            let mut inlines = Vec::new();
+            let mut children = Vec::new();
             for (i, name) in docs.see_also.iter().enumerate() {
                 if i > 0 {
-                    inlines.push(text(", "));
+                    children.push(text(", "));
                 }
-                inlines.push(Node::Role(Role {
+                if name.contains(TOKEN) {
+                    children.extend(inlines(name));
+                    continue;
+                }
+                children.push(Node::Role(Role {
                     span: None,
                     name: format!("{}:obj", self.language.domain()),
                     text: name.clone(),
@@ -473,7 +534,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             }
             out.push(Node::Paragraph(Paragraph {
                 span: None,
-                children: inlines,
+                children,
             }));
         }
         let mut problems = Vec::new();
@@ -492,6 +553,14 @@ impl<'a, L: Language> Renderer<'a, L> {
         }
         out
     }
+}
+
+/// The character a placeholder token starts with.
+const TOKEN: char = '\u{E000}';
+
+/// Whether the markup of a doc comment has fenced code blocks.
+fn has_fences(syntax: &FileSyntax) -> bool {
+    syntax.format != "rst"
 }
 
 /// The path of an item's file for an origin: `file` if absolute, or else
@@ -550,7 +619,7 @@ fn put(nodes: Vec<Node>, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>)
 /// text, which no parser reads.
 fn restore_verbatim(node: &mut Node, docs_nodes: &[RecordedNode]) {
     let restore = |text: &mut String| {
-        if text.contains('\u{E000}') {
+        if text.contains(TOKEN) {
             *text = as_written(text, docs_nodes);
         }
     };
@@ -576,14 +645,14 @@ fn restore_verbatim(node: &mut Node, docs_nodes: &[RecordedNode]) {
 fn as_written(text: &str, docs_nodes: &[RecordedNode]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find('\u{E000}') {
+    while let Some(at) = rest.find(TOKEN) {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
         let (shown, len) = match token_at(rest).and_then(|(i, len)| Some((docs_nodes.get(i)?, len)))
         {
             Some((recorded, len)) => (recorded.original.as_str(), len),
             None => {
-                let len = '\u{E000}'.len_utf8();
+                let len = TOKEN.len_utf8();
                 (&rest[..len], len)
             }
         };
@@ -596,16 +665,13 @@ fn as_written(text: &str, docs_nodes: &[RecordedNode]) -> String {
 
 /// The index of the token at the start of `text`, and its length.
 fn token_at(text: &str) -> Option<(usize, usize)> {
-    let rest = text.strip_prefix('\u{E000}')?;
+    let rest = text.strip_prefix(TOKEN)?;
     let digits = rest.find(|c: char| !c.is_ascii_digit())?;
     if digits == 0 || !rest[digits..].starts_with('\u{E001}') {
         return None;
     }
     let index = rest[..digits].parse().ok()?;
-    Some((
-        index,
-        '\u{E000}'.len_utf8() + digits + '\u{E001}'.len_utf8(),
-    ))
+    Some((index, TOKEN.len_utf8() + digits + '\u{E001}'.len_utf8()))
 }
 
 /// The recorded block node a paragraph holding only its token stands for.
@@ -628,13 +694,13 @@ fn split_text(text: &str, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>
     let mut nodes = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
-    while let Some(at) = rest.find('\u{E000}') {
+    while let Some(at) = rest.find(TOKEN) {
         plain.push_str(&rest[..at]);
         rest = &rest[at..];
         let found = token_at(rest).and_then(|(i, len)| docs_nodes.get(i).map(|r| (r, len)));
         let Some((recorded, len)) = found else {
             // Not a token of this doc comment: kept as written.
-            let c = '\u{E000}'.len_utf8();
+            let c = TOKEN.len_utf8();
             plain.push_str(&rest[..c]);
             rest = &rest[c..];
             continue;
@@ -742,63 +808,135 @@ fn pieces(docs: &Docs) -> Vec<String> {
         .chain(&docs.raises)
         .chain(&docs.attributes)
         .chain(&docs.returns)
+        .chain(&docs.return_values)
         .chain(&docs.yields)
     {
         out.push(entry.text.clone());
     }
-    out.extend(docs.examples.iter().cloned());
+    out.extend(
+        docs.examples
+            .iter()
+            .filter(|e| !e.code)
+            .map(|e| e.text.clone()),
+    );
+    out.extend(docs.default.iter().filter(|d| !is_value(d)).cloned());
     out.extend(docs.sections.iter().map(|(_, t)| t.clone()));
     out.extend(docs.deprecated.iter().cloned());
     out
 }
 
-/// A titled list of entries: `name (type)` terms and their descriptions.
-fn entry_list(title: &str, entries: &[Entry], get: &impl Fn(&str) -> Vec<Node>) -> Vec<Node> {
-    if entries.is_empty() {
-        return Vec::new();
+/// Whether a default is a bare value (`3`), to show as code, and not
+/// markup.
+fn is_value(default: &str) -> bool {
+    !default.contains(|c: char| c.is_whitespace() || c == '`' || c == TOKEN)
+}
+
+/// The ways an item's doc comment is shown.
+struct Shown<'s> {
+    /// A piece the parser read.
+    parsed: &'s dyn Fn(&str) -> Vec<Node>,
+    /// Text no parser reads, its references put back.
+    inlines: &'s dyn Fn(&str) -> Vec<Node>,
+    /// Text where no reference can be, as the comment has it.
+    written: &'s dyn Fn(&str) -> String,
+}
+
+impl Shown<'_> {
+    /// The item's default value: `Default: value`.
+    fn default(&self, value: &str) -> Vec<Node> {
+        let title = Node::Strong(Strong {
+            span: None,
+            children: vec![text("Default:")],
+        });
+        let mut nodes = if is_value(value) {
+            Vec::new()
+        } else {
+            (self.parsed)(value)
+        };
+        if let Some(Node::Paragraph(p)) = nodes.first_mut() {
+            p.children.splice(0..0, [title, text(" ")]);
+            return nodes;
+        }
+        let mut children = vec![title];
+        if is_value(value) {
+            children.extend([text(" "), code(value)]);
+        }
+        nodes.insert(
+            0,
+            Node::Paragraph(Paragraph {
+                span: None,
+                children,
+            }),
+        );
+        nodes
     }
-    let mut items = Vec::new();
-    for entry in entries {
+
+    /// An entry's term: `name (type, in, optional, default: x)`; a type
+    /// without a name stands alone.
+    fn term(&self, entry: &Entry) -> Vec<Node> {
+        let ty = entry.ty.as_ref().map(|ty| {
+            if ty.contains(TOKEN) {
+                (self.inlines)(ty)
+            } else {
+                vec![code(ty)]
+            }
+        });
+        let mut notes: Vec<Vec<Node>> = Vec::new();
         let mut term = Vec::new();
         if let Some(name) = &entry.name {
             term.push(Node::Strong(Strong {
                 span: None,
-                children: vec![text(name)],
+                children: vec![text((self.written)(name))],
             }));
+            notes.extend(ty);
+        } else {
+            term.extend(ty.unwrap_or_default());
         }
-        if let Some(ty) = &entry.ty {
-            if !term.is_empty() {
-                term.push(text(" ("));
-                term.push(code(ty));
-                term.push(text(")"));
-            } else {
-                term.push(code(ty));
+        notes.extend(entry.direction.as_ref().map(|d| vec![text(d)]));
+        if entry.optional {
+            notes.push(vec![text("optional")]);
+        }
+        if let Some(value) = &entry.default {
+            notes.push(vec![text("default: "), code(&(self.written)(value))]);
+        }
+        if !notes.is_empty() {
+            for (i, note) in notes.into_iter().enumerate() {
+                term.push(text(if i == 0 { " (" } else { ", " }));
+                term.extend(note);
             }
+            term.push(text(")"));
         }
         if term.is_empty() {
             // A return value with only a description.
+            term.push(text(""));
+        }
+        term
+    }
+
+    /// A titled list of entries: their terms and descriptions.
+    fn entry_list(&self, title: &str, entries: &[Entry]) -> Vec<Node> {
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        for entry in entries {
             items.push(Node::DefinitionTerm(DefinitionTerm {
                 span: None,
-                children: vec![text("")],
+                children: self.term(entry),
             }));
-        } else {
-            items.push(Node::DefinitionTerm(DefinitionTerm {
+            items.push(Node::DefinitionDescription(DefinitionDescription {
                 span: None,
-                children: term,
+                children: (self.parsed)(&entry.text),
             }));
         }
-        items.push(Node::DefinitionDescription(DefinitionDescription {
-            span: None,
-            children: get(&entry.text),
-        }));
+        vec![
+            field_title(title),
+            Node::DefinitionList(DefinitionList {
+                span: None,
+                children: items,
+            }),
+        ]
     }
-    vec![
-        field_title(title),
-        Node::DefinitionList(DefinitionList {
-            span: None,
-            children: items,
-        }),
-    ]
 }
 
 /// A custom block holding a hand-placed item.

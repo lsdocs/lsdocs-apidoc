@@ -66,6 +66,9 @@ documentation (https://lsdocs.github.io, "API documentation").
   reflowed is not found. Elsewhere they are reported without a place,
   lint findings not at all. Findings in doc comments carry no fixes yet
   (#29).
+- In a `jsdoc` comment, an example that is not fenced ends at a line
+  starting with a decorator without parentheses (`@Injectable`): it reads
+  as a tag.
 - `generate` parses every placed doc comment and keeps the result in the
   index for `place`: every plugin process reading the index receives all
   of it.

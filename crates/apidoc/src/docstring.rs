@@ -13,6 +13,8 @@
 //! assert_eq!(docs.returns.unwrap().text, "The sum.");
 //! ```
 
+mod tags;
+
 use crate::model::DocSpan;
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +32,29 @@ pub enum DocStyle {
     Numpy,
     /// Sphinx field lists: `:param x:`, `:returns:`, `:raises E:`.
     Sphinx,
-    /// Tags: Javadoc, JSDoc / TSDoc and Doxygen (`@param x`, `\param x`).
-    Tags,
+    /// Doxygen commands (`\param x` or `@param x`). A command's text ends
+    /// at a blank line; what follows is body text again.
+    Doxygen,
+    /// JSDoc and TSDoc block tags (`@param x`). A tag's text ends at the
+    /// next tag.
+    Jsdoc,
+}
+
+impl DocStyle {
+    /// The name parsers know this style's markup by (`dialect_preset` of a
+    /// fragment), if it has some of its own.
+    pub fn dialect_preset(self) -> Option<&'static str> {
+        match self {
+            Self::Doxygen => Some("doxygen"),
+            Self::Jsdoc => Some("jsdoc"),
+            Self::Plain | Self::Google | Self::Numpy | Self::Sphinx => None,
+        }
+    }
+}
+
+/// Whether a flag is off, to leave it out.
+fn is_false(flag: &bool) -> bool {
+    !flag
 }
 
 /// One documented parameter, exception, return value and the like.
@@ -46,6 +69,28 @@ pub struct Entry {
     /// The description, in the comment's markup.
     #[serde(default)]
     pub text: String,
+    /// Which way a parameter passes data: `in`, `out` or `in, out`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    /// Whether it may be left out.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
+    /// Its default value, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+/// An example.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Example {
+    /// Its title, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The example: in the comment's markup, or code.
+    pub text: String,
+    /// Whether all of the text is code, in the source's language.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub code: bool,
 }
 
 /// A doc comment split into its parts.
@@ -53,6 +98,11 @@ pub struct Entry {
 pub struct Docs {
     /// The text outside every section: the summary and description.
     pub body: String,
+    /// The body's parts in order, when sections stood between its lines:
+    /// each is consecutive lines of the comment, as [`locate`] needs. The
+    /// body is these with blank lines between them. Empty for one part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_parts: Vec<String>,
     /// Parameters.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<Entry>,
@@ -62,6 +112,9 @@ pub struct Docs {
     /// The return value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returns: Option<Entry>,
+    /// Single return values and what each means (`\retval`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_values: Vec<Entry>,
     /// What a generator yields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yields: Option<Entry>,
@@ -71,12 +124,16 @@ pub struct Docs {
     /// Attributes (of a class) documented in its comment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attributes: Vec<Entry>,
-    /// Examples, each in the comment's markup.
+    /// Examples.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub examples: Vec<String>,
+    pub examples: Vec<Example>,
     /// Names or links of related items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub see_also: Vec<String>,
+    /// The default value of the item itself (`@defaultValue`), in the
+    /// comment's markup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
     /// Why it is deprecated (empty if the comment says only that it is).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deprecated: Option<String>,
@@ -89,13 +146,22 @@ pub struct Docs {
 }
 
 /// Splits a doc comment (comment markers already removed) into its parts.
+/// Its markup has fenced code blocks, as Markdown does; for one without,
+/// see [`parse_in`].
 pub fn parse(text: &str, style: DocStyle) -> Docs {
+    parse_in(text, style, true)
+}
+
+/// [`parse`], where `fences` is whether the comment's markup has fenced
+/// code blocks (in reStructuredText, `~~~` underlines a heading). Tags in
+/// code are text.
+pub fn parse_in(text: &str, style: DocStyle, fences: bool) -> Docs {
     let text = dedent(text);
     match style {
         DocStyle::Google => google(&text),
         DocStyle::Numpy => numpy(&text),
         DocStyle::Sphinx => sphinx(&text),
-        DocStyle::Tags => tags(&text),
+        DocStyle::Doxygen | DocStyle::Jsdoc => tags::parse(&text, style, fences),
         DocStyle::Plain => Docs {
             body: text.trim().to_owned(),
             ..Docs::default()
@@ -108,43 +174,26 @@ pub fn parse(text: &str, style: DocStyle) -> Docs {
 /// its offsets), and the groups they name, each once.
 ///
 /// A tag is alone on its line. It is `:group: name` on an unindented line,
-/// and in the style [`DocStyle::Tags`] `@group name` or `\group name`, or
-/// `@ingroup a b` or `\ingroup a b` for several groups. One in a fenced
-/// code block is text; `fences` is whether the markup has those (in
-/// reStructuredText, `~~~` underlines a heading).
+/// and in the styles with tags ([`DocStyle::Doxygen`], [`DocStyle::Jsdoc`])
+/// `@group name` or `\group name`, or `@ingroup a b` or `\ingroup a b` for
+/// several groups. One in a code block is text: a fenced one (`fences` is
+/// whether the markup has those), and for Doxygen a `\code` or `\verbatim`.
 pub fn take_groups(text: &str, style: DocStyle, fences: bool) -> (String, Vec<String>) {
     let shared = shared_indent(text);
     let mut out = String::with_capacity(text.len());
     let mut names: Vec<String> = Vec::new();
-    // The fence of the code block around the line, and where the content of
-    // the list item it started begins.
-    let mut open: Option<((char, usize), usize)> = None;
+    let mut code = CodeBlocks::new(style, fences);
     for (i, line) in text.split_inclusive('\n').enumerate() {
         let content = line.trim_end_matches(['\n', '\r']);
         let trimmed = content.trim_start();
-        if open.is_some_and(|(_, content)| leaves_item(content, line)) {
-            open = None;
-        }
-        let found = match open {
-            Some((o, _)) => {
-                if closes(o, trimmed) {
-                    open = None;
-                }
-                None
-            }
-            None => {
-                // A list item's own line may open one after its marker.
-                let start = list_content(content);
-                open = fences
-                    .then(|| fence(content[start..].trim_start()))
-                    .flatten()
-                    .map(|f| (f, start));
-                let indent = content.len() - trimmed.len();
-                let unindented = i == 0 || indent <= shared;
-                (style == DocStyle::Tags || unindented)
-                    .then(|| group_tag(trimmed, style))
-                    .flatten()
-            }
+        let found = if code.holds(content) {
+            None
+        } else {
+            let indent = content.len() - trimmed.len();
+            let unindented = i == 0 || indent <= shared;
+            (has_tags(style) || unindented)
+                .then(|| group_tag(trimmed, style))
+                .flatten()
         };
         let Some(found) = found else {
             out.push_str(line);
@@ -161,6 +210,10 @@ pub fn take_groups(text: &str, style: DocStyle, fences: bool) -> (String, Vec<St
     (out, names)
 }
 
+fn has_tags(style: DocStyle) -> bool {
+    matches!(style, DocStyle::Doxygen | DocStyle::Jsdoc)
+}
+
 /// The groups the tag `line` is names; `None` if it is no group tag.
 fn group_tag(line: &str, style: DocStyle) -> Option<Vec<&str>> {
     let value = |tag: &str| {
@@ -174,7 +227,7 @@ fn group_tag(line: &str, style: DocStyle) -> Option<Vec<&str>> {
             vec![name]
         }
     };
-    if style != DocStyle::Tags {
+    if !has_tags(style) {
         return value(":group:").map(one);
     }
     if let Some(name) = value("@group").or_else(|| value("\\group")) {
@@ -282,7 +335,10 @@ fn add_section(docs: &mut Docs, kind: Section, title: &str, entries: Vec<Entry>,
         Section::Raises => docs.raises.extend(entries),
         Section::Returns => docs.returns = merge_return(entries, text),
         Section::Yields => docs.yields = merge_return(entries, text),
-        Section::Examples => docs.examples.push(text),
+        Section::Examples => docs.examples.push(Example {
+            text,
+            ..Example::default()
+        }),
         Section::SeeAlso => docs.see_also.extend(
             text.lines()
                 .flat_map(|l| l.split(','))
@@ -343,6 +399,7 @@ fn google(text: &str) -> Docs {
                     ty: e.name,
                     name: None,
                     text: e.text,
+                    ..Entry::default()
                 })
                 .collect(),
             Section::Returns | Section::Yields => google_return(content),
@@ -378,7 +435,7 @@ fn google_entries(lines: &[&str], typed: bool) -> Vec<Entry> {
                 Entry {
                     name: Some(name),
                     ty,
-                    text: String::new(),
+                    ..Entry::default()
                 },
                 vec![rest.trim()],
             ));
@@ -406,6 +463,7 @@ fn google_return(lines: &[&str]) -> Vec<Entry> {
                 name: None,
                 ty: Some(ty.trim().to_owned()),
                 text: join_continued(&description),
+                ..Entry::default()
             }]
         }
         _ => vec![Entry {
@@ -419,13 +477,16 @@ fn google_return(lines: &[&str]) -> Vec<Entry> {
 /// keeping line and paragraph breaks (so each line can be found in the
 /// source: [`locate`]).
 fn join_continued(lines: &[&str]) -> String {
-    let first = lines.first().copied().unwrap_or_default();
-    let rest = block(&lines[1.min(lines.len())..]);
-    match (first.trim().is_empty(), rest.is_empty()) {
-        (_, true) => first.trim().to_owned(),
+    let first = lines.first().map_or("", |l| l.trim());
+    let more = lines.get(1..).unwrap_or_default();
+    let rest = block(more);
+    match (first.is_empty(), rest.is_empty()) {
+        (_, true) => first.to_owned(),
         (true, false) => rest,
-        (false, false) if rest.starts_with('\n') => format!("{}\n{rest}", first.trim()),
-        (false, false) => format!("{}\n{rest}", first.trim()),
+        (false, false) => {
+            let blank = more.iter().take_while(|l| l.trim().is_empty()).count();
+            format!("{first}\n{}{rest}", "\n".repeat(blank))
+        }
     }
 }
 
@@ -464,11 +525,13 @@ fn numpy(text: &str) -> Docs {
                         name: e.name,
                         ty: Some(ty),
                         text: e.text,
+                        ..Entry::default()
                     },
                     None => Entry {
                         name: None,
                         ty: e.name,
                         text: e.text,
+                        ..Entry::default()
                     },
                 })
                 .collect(),
@@ -509,7 +572,7 @@ fn numpy_entries(lines: &[&str]) -> Vec<Entry> {
                 Entry {
                     name: Some(name),
                     ty: ty.filter(|t| !t.is_empty()),
-                    text: String::new(),
+                    ..Entry::default()
                 },
                 Vec::new(),
             ));
@@ -599,6 +662,7 @@ fn sphinx(text: &str) -> Docs {
                     name: Some(name),
                     ty,
                     text,
+                    ..Entry::default()
                 });
             }
             ("type", [name]) => types.push((name.clone(), text)),
@@ -613,6 +677,7 @@ fn sphinx(text: &str) -> Docs {
                 name: None,
                 ty: (!rest.is_empty()).then(|| rest.join(" ")),
                 text,
+                ..Entry::default()
             }),
             ("yields" | "yield", _) => {
                 docs.yields = Some(Entry {
@@ -639,130 +704,6 @@ fn sphinx(text: &str) -> Docs {
         docs.returns.get_or_insert_with(Entry::default).ty = Some(ty);
     }
     docs.body = block(&body);
-    docs
-}
-
-// -- Tags --------------------------------------------------------------------
-
-/// The tag a line starts with (`@param`, `\return`), and the rest.
-fn tag(line: &str) -> Option<(&str, &str)> {
-    let rest = line.strip_prefix('@').or_else(|| line.strip_prefix('\\'))?;
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(rest.len());
-    let name = &rest[..end];
-    const KNOWN: &[&str] = &[
-        "param",
-        "arg",
-        "argument",
-        "tparam",
-        "typeParam",
-        "template",
-        "return",
-        "returns",
-        "result",
-        "throws",
-        "throw",
-        "exception",
-        "raises",
-        "deprecated",
-        "since",
-        "see",
-        "sa",
-        "example",
-        "brief",
-        "details",
-        "note",
-        "warning",
-        "remark",
-        "remarks",
-        "yields",
-        "property",
-        "prop",
-        "type",
-    ];
-    KNOWN.contains(&name).then(|| (name, &rest[end..]))
-}
-
-fn tags(text: &str) -> Docs {
-    let mut docs = Docs::default();
-    let mut body: Vec<&str> = Vec::new();
-    let mut tagged: Vec<(&str, Vec<&str>)> = Vec::new();
-    let mut described: Vec<String> = Vec::new();
-    let mut in_code = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_code = !in_code;
-        }
-        match (!in_code).then(|| tag(line.trim_start())).flatten() {
-            Some((name, rest)) => tagged.push((name, vec![rest])),
-            None => match tagged.last_mut() {
-                Some((_, lines)) => lines.push(line),
-                None => body.push(line),
-            },
-        }
-    }
-    for (name, lines) in tagged {
-        let raw = join_continued(&lines);
-        match name {
-            "param" | "arg" | "argument" | "tparam" | "typeParam" | "template" | "property"
-            | "prop" => {
-                let entry = tag_entry(&raw);
-                match name {
-                    "tparam" | "typeParam" | "template" => docs.type_params.push(entry),
-                    "property" | "prop" => docs.attributes.push(entry),
-                    _ => docs.params.push(entry),
-                }
-            }
-            "return" | "returns" | "result" => {
-                let (ty, text) = braced_type(&raw);
-                docs.returns = Some(Entry {
-                    name: None,
-                    ty,
-                    text,
-                });
-            }
-            "yields" => {
-                docs.yields = Some(Entry {
-                    text: raw,
-                    ..Entry::default()
-                })
-            }
-            "throws" | "throw" | "exception" | "raises" => {
-                let (ty, text) = match braced_type(&raw) {
-                    (Some(ty), text) => (Some(ty), text),
-                    (None, text) => match text.split_once(char::is_whitespace) {
-                        Some((ty, rest)) => (Some(ty.to_owned()), rest.trim().to_owned()),
-                        None if !text.is_empty() => (Some(text.clone()), String::new()),
-                        None => (None, text),
-                    },
-                };
-                docs.raises.push(Entry {
-                    name: None,
-                    ty,
-                    text,
-                });
-            }
-            "deprecated" => docs.deprecated = Some(raw),
-            "since" => docs.since = Some(raw),
-            "see" | "sa" => docs.see_also.push(raw),
-            "example" => docs.examples.push(block(&lines)),
-            "brief" | "details" => described.push(raw),
-            "note" | "warning" | "remark" | "remarks" => {
-                let mut title = name.to_owned();
-                if let Some(first) = title.get_mut(..1) {
-                    first.make_ascii_uppercase();
-                }
-                docs.sections.push((title, raw));
-            }
-            _ => docs.sections.push((name.to_owned(), raw)),
-        }
-    }
-    // `@brief` and `@details` text is body text, after any untagged text.
-    let mut parts = vec![block(&body)];
-    parts.extend(described);
-    parts.retain(|p| !p.is_empty());
-    docs.body = parts.join("\n\n");
     docs
 }
 
@@ -818,41 +759,91 @@ pub fn closes(open: (char, usize), line: &str) -> bool {
     })
 }
 
-/// `{type} rest`: the type and the rest.
-fn braced_type(text: &str) -> (Option<String>, String) {
-    if let Some(rest) = text.strip_prefix('{')
-        && let Some((ty, rest)) = rest.split_once('}')
-    {
-        return (Some(ty.trim().to_owned()), rest.trim().to_owned());
-    }
-    (None, text.trim().to_owned())
+/// The commands that hold code in Doxygen comments, and their ends.
+const CODE_COMMANDS: [(&str, &str); 2] = [("code", "endcode"), ("verbatim", "endverbatim")];
+
+/// What closes a code block.
+#[derive(Debug, Clone, Copy)]
+enum CodeEnd {
+    /// A fence such as this.
+    Fence((char, usize)),
+    /// This Doxygen command, anywhere in a line.
+    Command(&'static str),
 }
 
-/// A parameter tag's text: `[in] name text`, `{type} name text`, `name -
-/// text` (TSDoc) or `name text`.
-fn tag_entry(text: &str) -> Entry {
-    let text = text.trim_start();
-    // Doxygen's direction (`[in]`, `[out]`, `[in,out]`); JSDoc's `[name]`
-    // (an optional parameter) stays.
-    let text = match text.strip_prefix('[').and_then(|r| r.split_once(']')) {
-        Some((direction, rest))
-            if matches!(direction.replace(' ', "").as_str(), "in" | "out" | "in,out") =>
-        {
-            rest.trim_start()
+/// Finds the lines of a doc comment that are code, read in order.
+struct CodeBlocks {
+    fences: bool,
+    commands: bool,
+    /// The end of the code block around the next line, and where the
+    /// content of the list item it started begins.
+    open: Option<(CodeEnd, usize)>,
+}
+
+impl CodeBlocks {
+    /// `fences` is whether the comment's markup has fenced code blocks.
+    fn new(style: DocStyle, fences: bool) -> Self {
+        Self {
+            fences,
+            commands: style == DocStyle::Doxygen,
+            open: None,
         }
-        _ => text,
-    };
-    let (ty, rest) = braced_type(text);
-    let (name, rest) = rest
-        .split_once(char::is_whitespace)
-        .map_or((rest.as_str(), ""), |(n, r)| (n, r));
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix("- ").unwrap_or(rest);
-    Entry {
-        name: Some(name.trim_matches(['[', ']']).to_owned()),
-        ty,
-        text: rest.trim().to_owned(),
     }
+
+    /// Whether `line`, the next one, is in a code block, or opens or
+    /// closes one.
+    fn holds(&mut self, line: &str) -> bool {
+        if self
+            .open
+            .is_some_and(|(_, content)| leaves_item(content, line))
+        {
+            self.open = None;
+        }
+        if let Some((end, _)) = self.open {
+            let closed = match end {
+                CodeEnd::Fence(open) => closes(open, line.trim_start()),
+                CodeEnd::Command(name) => has_command(line, name),
+            };
+            if closed {
+                self.open = None;
+            }
+            return true;
+        }
+        // A list item's own line may open one after its marker.
+        let start = list_content(line);
+        let content = line[start..].trim_start();
+        if self.fences
+            && let Some(fence) = fence(content)
+        {
+            self.open = Some((CodeEnd::Fence(fence), start));
+            return true;
+        }
+        let opened = CODE_COMMANDS
+            .iter()
+            .find(|(name, _)| self.commands && command(content) == Some(name));
+        let Some(&(_, end)) = opened else {
+            return false;
+        };
+        if !has_command(content, end) {
+            self.open = Some((CodeEnd::Command(end), start));
+        }
+        true
+    }
+}
+
+/// The name of the Doxygen command `text` starts with (`\name`, `@name`).
+fn command(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(['\\', '@'])?;
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Whether the Doxygen command `name` is in `line`.
+fn has_command(line: &str, name: &str) -> bool {
+    line.match_indices(['\\', '@'])
+        .any(|(at, _)| command(&line[at..]) == Some(name))
 }
 
 /// Where `piece`, a part of doc comment `docs` (its summary, a
@@ -970,6 +961,7 @@ mod tests {
             name: name.map(str::to_owned),
             ty: ty.map(str::to_owned),
             text: text.to_owned(),
+            ..Entry::default()
         }
     }
 
@@ -991,7 +983,7 @@ mod tests {
             // Unindented is relative to what the lines after the first share.
             assert_eq!(names("Text.\n\n    :group: x\n    More.", style), ["x"]);
         }
-        let tags = DocStyle::Tags;
+        let tags = DocStyle::Jsdoc;
         assert_eq!(
             names("@group Unit helpers\n  \\ingroup a b\n@ingroup a", tags),
             ["Unit helpers", "a", "b"]
@@ -1003,7 +995,7 @@ mod tests {
     fn tags_in_code_are_text() {
         let text =
             "Text.\n\n```\n:group: x\n@group y\n```\n\n- Item:\n\n  ~~~\n  @group z\n  ~~~\n";
-        for style in [DocStyle::Plain, DocStyle::Tags] {
+        for style in [DocStyle::Plain, DocStyle::Doxygen, DocStyle::Jsdoc] {
             assert_eq!(
                 take_groups(text, style, true),
                 (text.to_owned(), Vec::new())
@@ -1018,7 +1010,7 @@ mod tests {
             "1. ~~~\n   @group x\n   ~~~\n\n:group: units\n@group units",
             "- a\n\n  - 2) ```\n       @group x\n       ```\n\n:group: units\n@group units",
         ] {
-            for style in [DocStyle::Plain, DocStyle::Tags] {
+            for style in [DocStyle::Plain, DocStyle::Doxygen, DocStyle::Jsdoc] {
                 assert_eq!(take_groups(text, style, true).1, ["units"], "{text}");
             }
         }
@@ -1075,7 +1067,7 @@ mod tests {
 
     #[test]
     fn tag_without_a_name_is_removed() {
-        for (text, style) in [(":group:", DocStyle::Plain), ("@group", DocStyle::Tags)] {
+        for (text, style) in [(":group:", DocStyle::Plain), ("@group", DocStyle::Jsdoc)] {
             let (rest, names) = take_groups(text, style, true);
             assert!(rest.trim().is_empty() && names.is_empty(), "{rest:?}");
         }
@@ -1143,7 +1135,8 @@ mod tests {
             docs.raises,
             [entry(None, Some("IOError"), "When it fails.")]
         );
-        assert_eq!(docs.examples, [">>> fetch('t')"]);
+        assert_eq!(docs.examples[0].text, ">>> fetch('t')");
+        assert!(docs.examples.len() == 1 && !docs.examples[0].code);
         assert_eq!(docs.sections, [("Note".to_owned(), "Slow.".to_owned())]);
     }
 
@@ -1226,36 +1219,11 @@ mod tests {
     }
 
     #[test]
-    fn tag_styles() {
-        let docs = parse(
-            "Parses it.\n\n@param {string} text - The input.\n@param [opts] Options,\n  more.\n@returns {Tree} The tree.\n@throws {SyntaxError} On bad input.\n@deprecated Use `parse2`.\n@since 1.2\n@example\n```ts\nparse('x')\n```\n",
-            DocStyle::Tags,
-        );
-        assert_eq!(docs.body, "Parses it.");
-        assert_eq!(
-            docs.params,
-            [
-                entry(Some("text"), Some("string"), "The input."),
-                entry(Some("opts"), None, "Options,\nmore.")
-            ]
-        );
-        assert_eq!(docs.returns, Some(entry(None, Some("Tree"), "The tree.")));
-        assert_eq!(
-            docs.raises,
-            [entry(None, Some("SyntaxError"), "On bad input.")]
-        );
-        assert_eq!(docs.deprecated.as_deref(), Some("Use `parse2`."));
-        assert_eq!(docs.since.as_deref(), Some("1.2"));
-        assert_eq!(docs.examples, ["```ts\nparse('x')\n```"]);
-
-        let doxygen = parse(
-            "\\brief Adds.\n\\param[in] a First.\n\\tparam T The type.\n\\return The sum.\n",
-            DocStyle::Tags,
-        );
-        assert_eq!(doxygen.body, "Adds.");
-        assert_eq!(doxygen.params, [entry(Some("a"), None, "First.")]);
-        assert_eq!(doxygen.type_params, [entry(Some("T"), None, "The type.")]);
-        assert_eq!(doxygen.returns, Some(entry(None, None, "The sum.")));
+    fn paragraph_after_a_first_line_stays_one() {
+        let sphinx = parse("T.\n\n:param x: A.\n\n    B.\n", DocStyle::Sphinx);
+        assert_eq!(sphinx.params[0].text, "A.\n\nB.");
+        let google = parse("T.\n\nArgs:\n    x: A.\n\n        B.\n", DocStyle::Google);
+        assert_eq!(google.params[0].text, "A.\n\nB.");
     }
 
     #[test]

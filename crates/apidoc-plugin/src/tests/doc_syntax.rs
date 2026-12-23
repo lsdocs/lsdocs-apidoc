@@ -71,13 +71,13 @@ fn plugin_wide_then_default() {
         e.resolve(
             Some("src/a.py"),
             (Some("rst"), None),
-            ("md", DocStyle::Tags)
+            ("md", DocStyle::Jsdoc)
         ),
-        syntax_of("rst", DocStyle::Tags)
+        syntax_of("rst", DocStyle::Jsdoc)
     );
     assert_eq!(
-        e.resolve(Some("src/a.py"), (None, None), ("md", DocStyle::Tags)),
-        syntax_of("md", DocStyle::Tags)
+        e.resolve(Some("src/a.py"), (None, None), ("md", DocStyle::Jsdoc)),
+        syntax_of("md", DocStyle::Jsdoc)
     );
 }
 
@@ -93,13 +93,14 @@ fn location_paths_are_normalised() {
 
 #[test]
 fn unknown_style_is_a_settings_error() {
-    for style in ["auto", "googel", "headings"] {
+    for style in ["auto", "googel", "headings", "tags"] {
         let err = read_entries(
             &json!({"paths": [{"path": "src/pkg", "doc_style": style}]}),
             "paths",
         )
         .unwrap_err();
         assert!(err.contains("`src/pkg`") && err.contains(style), "{err}");
+        assert!(err.contains("`doxygen`, `jsdoc`"), "{err}");
     }
     // At setup, as the settings load; the plugin-wide one too.
     let dir = std::env::temp_dir().join(format!("lsdocs-apidoc-style-{}", std::process::id()));
@@ -117,13 +118,17 @@ fn unknown_style_is_a_settings_error() {
         "doc_style = \"auto\"\n",
         "paths = [{ path = \"src\", doc_style = \"auto\" }]\n",
         "doc_style = \"headings\"\n",
+        "doc_style = \"tags\"\n",
     ] {
         std::fs::write(&settings, text).unwrap();
         errors.push(plugin(PathsFake, "0.0.0").setup(&params).unwrap_err());
     }
     let _ = std::fs::remove_dir_all(&dir);
     for err in errors {
-        assert!(err.contains("auto") || err.contains("headings"), "{err}");
+        assert!(
+            ["auto", "headings", "tags"].iter().any(|s| err.contains(s)),
+            "{err}"
+        );
     }
 }
 
