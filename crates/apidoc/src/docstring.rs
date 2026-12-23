@@ -116,19 +116,29 @@ pub fn take_groups(text: &str, style: DocStyle, fences: bool) -> (String, Vec<St
     let shared = shared_indent(text);
     let mut out = String::with_capacity(text.len());
     let mut names: Vec<String> = Vec::new();
-    let mut open: Option<(char, usize)> = None;
+    // The fence of the code block around the line, and where the content of
+    // the list item it started begins.
+    let mut open: Option<((char, usize), usize)> = None;
     for (i, line) in text.split_inclusive('\n').enumerate() {
         let content = line.trim_end_matches(['\n', '\r']);
         let trimmed = content.trim_start();
+        if open.is_some_and(|(_, content)| leaves_item(content, line)) {
+            open = None;
+        }
         let found = match open {
-            Some(o) => {
+            Some((o, _)) => {
                 if closes(o, trimmed) {
                     open = None;
                 }
                 None
             }
             None => {
-                open = if fences { fence(trimmed) } else { None };
+                // A list item's own line may open one after its marker.
+                let start = list_content(content);
+                open = fences
+                    .then(|| fence(content[start..].trim_start()))
+                    .flatten()
+                    .map(|f| (f, start));
                 let indent = content.len() - trimmed.len();
                 let unindented = i == 0 || indent <= shared;
                 (style == DocStyle::Tags || unindented)
@@ -772,6 +782,35 @@ pub fn fence(line: &str) -> Option<(char, usize)> {
     (len >= 3 && !inline).then_some((c, len))
 }
 
+/// Where the content of a list item starting on `line` begins: the bytes of
+/// its markers (`- `, `* `, `+ `, `1. `, `1) `; several for nested items),
+/// with the spaces around them. 0 if no item starts there.
+pub fn list_content(line: &str) -> usize {
+    let mut at = 0;
+    loop {
+        let rest = line[at..].trim_start();
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let marker = match rest.as_bytes().get(digits) {
+            Some(b'-' | b'*' | b'+') if digits == 0 => 1,
+            Some(b'.' | b')') if (1..=9).contains(&digits) => digits + 1,
+            _ => return at,
+        };
+        let after = &rest[marker..];
+        let spaces = after.len() - after.trim_start().len();
+        // After five spaces the item starts with indented code.
+        if !(1..=4).contains(&spaces) {
+            return at;
+        }
+        at = line.len() - after.len() + spaces;
+    }
+}
+
+/// Whether `line` is past a list item whose content begins at `content`
+/// ([`list_content`]; 0 is no item), which ends the blocks in it.
+pub fn leaves_item(content: usize, line: &str) -> bool {
+    !line.trim().is_empty() && indent_of(line) < content
+}
+
 /// Whether `line`, a fence line, closes a block `open` opened.
 pub fn closes(open: (char, usize), line: &str) -> bool {
     fence(line).is_some_and(|(c, len)| {
@@ -969,6 +1008,59 @@ mod tests {
                 take_groups(text, style, true),
                 (text.to_owned(), Vec::new())
             );
+        }
+    }
+
+    #[test]
+    fn code_on_a_list_items_own_line() {
+        for text in [
+            "- ```text\n  :group: x\n  @group x\n  ```\n\n:group: units\n@group units",
+            "1. ~~~\n   @group x\n   ~~~\n\n:group: units\n@group units",
+            "- a\n\n  - 2) ```\n       @group x\n       ```\n\n:group: units\n@group units",
+        ] {
+            for style in [DocStyle::Plain, DocStyle::Tags] {
+                assert_eq!(take_groups(text, style, true).1, ["units"], "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn unclosed_code_ends_with_its_list_item() {
+        for text in [
+            "- ```text\n  :group: x\n\n:group: units",
+            // In a docstring, whose lines after the first are indented.
+            "Text.\n\n    - ```text\n      :group: x\n\n    :group: units",
+        ] {
+            assert_eq!(
+                take_groups(text, DocStyle::Plain, true).1,
+                ["units"],
+                "{text}"
+            );
+        }
+        // Outside a list it runs to the end.
+        let text = "```text\n:group: x\n\n:group: units";
+        assert!(take_groups(text, DocStyle::Plain, true).1.is_empty());
+    }
+
+    #[test]
+    fn list_markers() {
+        for (line, content) in [
+            ("- a", 2),
+            ("  * a", 4),
+            ("+   a", 4),
+            ("12. a", 4),
+            ("1) - a", 5),
+            ("a", 0),
+            ("  a", 0),
+            ("-a", 0),
+            ("-", 0),
+            ("1.a", 0),
+            (". a", 0),
+            ("1234567890. a", 0),
+            // Five spaces: the item starts with indented code.
+            ("-     a", 0),
+        ] {
+            assert_eq!(list_content(line), content, "{line:?}");
         }
     }
 

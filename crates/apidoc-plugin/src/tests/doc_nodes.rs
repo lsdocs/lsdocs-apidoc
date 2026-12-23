@@ -174,6 +174,38 @@ async fn language_adjusts_parsed_code_blocks() {
 }
 
 #[tokio::test]
+async fn language_adjusts_code_directives() {
+    let docs = "```{code-block} sample\n:linenos:\n\na\n```\n\n- ```{sourcecode} sample\n  b\n  ```\n\n```{code-block} sh\nc\n```\n\n```{code-block}\nd\n```\n\n```{note} sample\ne\n```\n";
+    let out = build(
+        &[("guide.md", PLACE)],
+        json!({"items": items_with(docs, json!([]))}),
+    )
+    .await;
+    let f = block(&out[0].0, "fk.pkg.f");
+    let directives: Vec<(Option<&str>, &str, usize)> = f
+        .descendants()
+        .filter_map(|n| match n {
+            Node::Directive(d) => Some((
+                d.argument.as_deref(),
+                d.content.as_deref().unwrap_or_default().trim_end(),
+                d.options.len(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        directives,
+        [
+            (Some("fake"), "a", 1),
+            (Some("fake"), "b", 0),
+            (Some("sh"), "c", 0),
+            (None, "d", 0),
+            (Some("sample"), "e", 0),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn tokens_in_verbatim_text_are_restored() {
     let token = placeholder(0);
     let docs = format!(

@@ -392,6 +392,10 @@ pub struct Item {
     /// markup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<String>,
+    /// The doc comments of its other overloads, when `docs` is only one's.
+    /// They are not shown; their group tags count as its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overload_docs: Vec<String>,
     /// Where `docs` comes from in `location`'s file: pairs of a run of
     /// `docs` and the bytes of the file it was taken from (see
     /// [`DocSpan`]), sorted and not overlapping. Empty when unknown;
@@ -442,6 +446,7 @@ impl Item {
             bases: Vec::new(),
             visibility: Visibility::Public,
             docs: None,
+            overload_docs: Vec::new(),
             deprecated: None,
             sections: Vec::new(),
             docs_map: Vec::new(),
@@ -451,6 +456,13 @@ impl Item {
             extra: BTreeMap::new(),
             members: Vec::new(),
         }
+    }
+
+    /// Keeps the doc comments of `other`, an overload of this item that is
+    /// not documented on its own, for their group tags.
+    pub fn add_overload_docs(&mut self, other: Item) {
+        self.overload_docs.extend(other.docs);
+        self.overload_docs.extend(other.overload_docs);
     }
 
     /// Its own name: the last part of its path.

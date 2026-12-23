@@ -86,8 +86,8 @@ pub(crate) fn resolve<'i, F: Family>(
         let domain = language.domain();
         let vocabulary = language.vocabulary();
         // Each path once, where it is first; its item is the last one, as
-        // a directive naming it finds.
-        let mut order: Vec<&Item> = Vec::new();
+        // a directive naming it finds, with the tags of all of them.
+        let mut order: Vec<(&Item, Vec<String>)> = Vec::new();
         let mut at: BTreeMap<&'i [String], usize> = BTreeMap::new();
         for item in items
             .iter()
@@ -95,15 +95,22 @@ pub(crate) fn resolve<'i, F: Family>(
             .flat_map(Item::walk)
         {
             match at.get(item.path.as_slice()) {
-                Some(&i) => order[i] = item,
+                Some(&i) => {
+                    let (last, tagged) = &mut order[i];
+                    *last = item;
+                    for tag in tags(domain, item) {
+                        if !tagged.contains(&tag) {
+                            tagged.push(tag);
+                        }
+                    }
+                }
                 None => {
                     at.insert(&item.path, order.len());
-                    order.push(item);
+                    order.push((item, tags(domain, item)));
                 }
             }
         }
-        for item in order {
-            let tagged = tags(domain, item);
+        for (item, tagged) in order {
             if !vocabulary.placeable(item) {
                 if !tagged.is_empty() {
                     let what = item

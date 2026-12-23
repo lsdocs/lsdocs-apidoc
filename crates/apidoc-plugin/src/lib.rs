@@ -25,8 +25,9 @@
 //!   of the domain in a group, in the order they were extracted, and in a
 //!   doc comment those among the members of its item. A doc comment tags
 //!   its item with `:group: name` (`@group name` or `@ingroup a b` in the
-//!   style `tags`), and the setting `groups` gives items without a tag
-//!   theirs. A group has no page, title or text of its own;
+//!   style `tags`), an overloaded one in any overload's comment, and the
+//!   setting `groups` gives items without a tag theirs. A group has no
+//!   page, title or text of its own;
 //! - **declares the domain's directives and roles** (syntax extensions),
 //!   all from the language's [`Vocabulary`] and nothing else: for each
 //!   construct, `.. <domain>:<construct>:: signature` describes one by
@@ -191,7 +192,10 @@ pub trait Language: Send + Sync + 'static {
     }
 
     /// Adjusts a code block the markup parser made of a doc comment: its
-    /// language where the comment leaves it to the reader, say. A block the
+    /// language where the comment leaves it to the reader, say. One written
+    /// as a directive (`code-block`, `code`, `sourcecode`) is passed with
+    /// the directive's argument as its language; options naming lines
+    /// (`emphasize-lines`) then count those left. A block the
     /// extractor recorded as a node ([`lsdocs_apidoc::DocNode`]) is not
     /// passed. Does nothing by default.
     fn code_block(&self, _block: &mut CodeBlock) {}

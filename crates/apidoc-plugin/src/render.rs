@@ -143,22 +143,30 @@ impl<'a, L: Language> Renderer<'a, L> {
             .unwrap_or(&self.fallback)
     }
 
-    /// The groups `item`'s doc comment tags it with.
+    /// The groups `item`'s doc comments (its overloads' included) tag it
+    /// with, each once.
     pub fn groups(&self, item: &Item) -> Vec<String> {
-        self.text(item)
-            .map(|(_, groups)| groups)
-            .unwrap_or_default()
+        let mut out: Vec<String> = Vec::new();
+        for docs in item.docs.iter().chain(&item.overload_docs) {
+            for group in self.without_tags(item, docs).1 {
+                if !out.contains(&group) {
+                    out.push(group);
+                }
+            }
+        }
+        out
     }
 
     /// `item`'s doc comment without its group tags, and their groups.
     fn text(&self, item: &Item) -> Option<(String, Vec<String>)> {
-        let docs = item.docs.as_deref()?;
+        Some(self.without_tags(item, item.docs.as_deref()?))
+    }
+
+    /// `docs`, a doc comment of `item`, without its group tags, and their
+    /// groups.
+    fn without_tags(&self, item: &Item, docs: &str) -> (String, Vec<String>) {
         let syntax = self.syntax_of(item);
-        Some(docstring::take_groups(
-            docs,
-            syntax.style,
-            syntax.format != "rst",
-        ))
+        docstring::take_groups(docs, syntax.style, syntax.format != "rst")
     }
 
     /// What `item`'s doc comment and its extractor say; `None` for
@@ -276,11 +284,24 @@ impl<'a, L: Language> Renderer<'a, L> {
         parsed
     }
 
-    /// Lets the language adjust the code blocks in `nodes`.
+    /// Lets the language adjust the code blocks in `nodes`, those written
+    /// as directives included.
     fn code_blocks(&self, nodes: &mut [Node]) {
         for node in nodes {
             if let Node::CodeBlock(block) = node {
                 self.language.code_block(block);
+            } else if let Node::Directive(directive) = node
+                && CODE_DIRECTIVES.contains(&directive.name.as_str())
+            {
+                let mut block = CodeBlock {
+                    span: directive.span,
+                    language: directive.argument.take(),
+                    info: None,
+                    value: directive.content.take().unwrap_or_default(),
+                };
+                self.language.code_block(&mut block);
+                directive.argument = block.language;
+                directive.content = Some(block.value).filter(|v| !v.is_empty());
             } else if let Some(children) = node.children_mut() {
                 self.code_blocks(children);
             }
@@ -697,6 +718,10 @@ fn block_node(node: &DocNode) -> Node {
         }),
     }
 }
+
+/// The directives that are a code block: the language is their argument,
+/// the code their content.
+const CODE_DIRECTIVES: [&str; 3] = ["code-block", "code", "sourcecode"];
 
 /// A located doc comment diagnostic as reported: a parser error is a
 /// warning, as for unlocated doc comments (lint findings stay as found).
