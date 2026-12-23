@@ -447,11 +447,15 @@ fn numpy_entries(lines: &[&str]) -> Vec<Entry> {
 
 /// The name and first line of a field (`:name: text`), its marker read as
 /// docutils does: it ends at a colon with a space or nothing after it, so
-/// a line starting with a role (`` :func:`x` ``) is no field.
+/// a line starting with a role (`` :func:`x` ``) is no field, and an
+/// escaped one (`\:`) is part of the name.
 fn field(line: &str) -> Option<(&str, &str)> {
     let rest = line.strip_prefix(':')?;
     for (at, _) in rest.match_indices(':') {
         let (name, after) = (&rest[..at], &rest[at + 1..]);
+        if name.ends_with('\\') {
+            continue;
+        }
         if after.starts_with('`') {
             return None;
         }
@@ -468,18 +472,33 @@ fn sphinx(text: &str) -> Docs {
     let mut body = Vec::new();
     // (field name words, text lines)
     let mut fields: Vec<(Vec<String>, Vec<&str>)> = Vec::new();
+    // Whether the last field goes on: to the next unindented line.
+    let mut open = false;
     for line in text.lines() {
         let trimmed = line.trim_start();
         if indent_of(line) == 0
             && let Some((name, value)) = field(trimmed)
         {
-            let words = name.split_whitespace().map(str::to_owned).collect();
+            let words = name
+                .split_whitespace()
+                .map(|w| w.replace("\\:", ":"))
+                .collect();
             fields.push((words, vec![value.trim()]));
+            open = true;
             continue;
         }
         match fields.last_mut() {
-            Some((_, lines)) if line.trim().is_empty() || indent_of(line) > 0 => lines.push(line),
-            _ => body.push(line),
+            Some((_, lines)) if open && (line.trim().is_empty() || indent_of(line) > 0) => {
+                lines.push(line);
+            }
+            _ => {
+                if open {
+                    // The blank line before it went to the field.
+                    body.push("");
+                    open = false;
+                }
+                body.push(line);
+            }
         }
     }
     let mut types: Vec<(String, String)> = Vec::new();
@@ -1020,6 +1039,32 @@ mod tests {
         );
         assert_eq!(docs.returns, Some(entry(None, Some("int"), "The sum.")));
         assert_eq!(docs.see_also, ["product"]);
+    }
+
+    #[test]
+    fn sphinx_text_after_the_fields_is_body() {
+        let docs = parse(
+            "Run it.\n\n:param x: The x,\n    really.\n\n    More of it.\n\nFirst.\n\nSecond.\n\n.. tab-set::\n\n   .. tab-item:: Linux\n\n      Use apt.\n\n:returns: A y.\n",
+            DocStyle::Sphinx,
+        );
+        assert_eq!(
+            docs.params,
+            [entry(Some("x"), None, "The x,\nreally.\n\nMore of it.")]
+        );
+        assert_eq!(docs.returns, Some(entry(None, None, "A y.")));
+        assert!(
+            docs.body.ends_with(
+                "First.\n\nSecond.\n\n.. tab-set::\n\n   .. tab-item:: Linux\n\n      Use apt."
+            ),
+            "{}",
+            docs.body
+        );
+    }
+
+    #[test]
+    fn sphinx_escaped_colon_does_not_end_a_field_name() {
+        let docs = parse(":param a\\: b: text", DocStyle::Sphinx);
+        assert_eq!(docs.params, [entry(Some("b"), Some("a:"), "text")]);
     }
 
     #[test]
