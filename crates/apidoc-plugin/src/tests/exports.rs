@@ -1,0 +1,230 @@
+//! What modules export of each other, as extractors resolve it.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use lsdocs_apidoc::{Item, ItemKind, Visibility};
+
+use crate::reexports::{Import, Module, Reexports, resolve};
+
+struct Lang;
+
+impl Reexports for Lang {
+    fn text(&self, name: &str, from: &[String], item: Option<&str>) -> String {
+        format!("{name} = {}:{}", from.join("."), item.unwrap_or("*"))
+    }
+    fn visibility(&self, item: &Item, name: &str) -> Visibility {
+        if name.starts_with('_') || item.docs.as_deref() == Some("secret") {
+            Visibility::Private
+        } else {
+            Visibility::Public
+        }
+    }
+    fn in_all(&self, name: &str) -> bool {
+        name != "default"
+    }
+}
+
+fn path(name: &str) -> Vec<String> {
+    name.split('.').map(str::to_owned).collect()
+}
+
+/// The module `name`, documented unless it starts with `_`, which defines
+/// `items` and has `imports`: `Name=from:item`, `*=from`, and with a `-`
+/// before it, one that is not exported.
+fn module(name: &str, items: &[&str], imports: &[&str]) -> Module {
+    let mut item = Item::new(ItemKind::Module, path(name));
+    for own in items {
+        let mut class = Item::new(ItemKind::Class, path(&format!("{name}.{own}")));
+        let member = Item::new(ItemKind::Method, path(&format!("{name}.{own}.m")));
+        class.members.push(member);
+        if own.starts_with('_') {
+            class.visibility = Visibility::Private;
+        }
+        item.members.push(class);
+    }
+    let imports = imports
+        .iter()
+        .map(|written| {
+            let (written, exported) = match written.strip_prefix('-') {
+                Some(rest) => (rest, false),
+                None => (*written, true),
+            };
+            let (name, from) = written.split_once('=').unwrap();
+            let (from, item) = match from.split_once(':') {
+                Some((from, item)) => (from, Some(item.to_owned())),
+                None => (from, None),
+            };
+            Import {
+                name: Some(name.to_owned()).filter(|n| n != "*"),
+                from: path(from),
+                item,
+                exported,
+                location: None,
+            }
+        })
+        .collect();
+    Module {
+        item,
+        documented: !name.split('.').any(|part| part.starts_with('_')),
+        imports,
+    }
+}
+
+/// The members of the module `name`: what each is, or is a re-export of.
+fn members(modules: &[Module], name: &str) -> Vec<String> {
+    let module = modules.iter().find(|m| m.item.path == path(name)).unwrap();
+    module
+        .item
+        .members
+        .iter()
+        .flat_map(Item::walk)
+        .map(|i| match &i.reexport_of {
+            Some(of) => format!("{} -> {}", i.qualified("."), of.join(".")),
+            None => i.qualified("."),
+        })
+        .collect()
+}
+
+fn resolved(mut modules: Vec<Module>) -> Vec<Module> {
+    resolve(&mut modules, &Lang);
+    modules
+}
+
+#[test]
+fn public_items_stay_where_they_are_defined() {
+    let modules = resolved(vec![
+        module(
+            "p",
+            &[],
+            &["A=p.a:A", "B=p.a:A", "Path=pathlib:Path", "-X=p.a:X"],
+        ),
+        module("p.a", &["A", "X"], &[]),
+    ]);
+    assert_eq!(
+        members(&modules, "p"),
+        ["p.A -> p.a.A", "p.B -> p.a.A", "p.Path -> pathlib.Path"]
+    );
+    assert_eq!(
+        members(&modules, "p.a"),
+        ["p.a.A", "p.a.A.m", "p.a.X", "p.a.X.m"]
+    );
+    let text = |i: usize| {
+        let signature = modules[0].item.members[i].signature.as_ref().unwrap();
+        signature.text.clone().unwrap()
+    };
+    assert_eq!(text(1), "B = p.a:A");
+}
+
+#[test]
+fn hidden_items_are_where_they_are_exported() {
+    let modules = resolved(vec![
+        module("p.q.r", &[], &["C=p._x:C"]),
+        module("p", &[], &["C=p.q:C", "D=p.q:_D"]),
+        module("p.q", &["_D"], &["C=p._x:C", "E=p._x:C"]),
+        module("p._x", &["C"], &[]),
+    ]);
+    // In the module with the shortest path, whichever comes first.
+    assert_eq!(members(&modules, "p"), ["p.C", "p.C.m", "p.D", "p.D.m"]);
+    assert_eq!(
+        members(&modules, "p.q"),
+        ["p.q._D", "p.q._D.m", "p.q.C -> p.C", "p.q.E -> p.C"]
+    );
+    assert_eq!(members(&modules, "p.q.r"), ["p.q.r.C -> p.C"]);
+}
+
+/// An item its module hides on purpose stays hidden.
+#[test]
+fn private_items_stay_private() {
+    let mut modules = vec![
+        module("p", &[], &["A=p.a:A", "B=p._x:B"]),
+        module("p.a", &["A"], &[]),
+        module("p._x", &["B"], &[]),
+    ];
+    for i in [1, 2] {
+        let item = &mut modules[i].item.members[0];
+        item.docs = Some("secret".into());
+        item.visibility = Visibility::Private;
+    }
+    let modules = resolved(modules);
+    assert_eq!(members(&modules, "p"), ["p.B", "p.B.m"]);
+    assert_eq!(modules[0].item.members[0].visibility, Visibility::Private);
+}
+
+#[test]
+fn everything_of_a_module() {
+    let modules = resolved(vec![
+        module("p", &["A"], &["*=p._x", "*=p.y", "*=os", "D=p.y:D"]),
+        module(
+            "p._x",
+            &["A", "B", "_C", "default"],
+            &["*=p._z", "-Used=p.y:D"],
+        ),
+        module("p._z", &["Z"], &["*=p._x"]),
+        module("p.y", &["B", "D", "Y"], &[]),
+    ]);
+    // Its own first, then those by name, then the first of each.
+    assert_eq!(
+        members(&modules, "p"),
+        [
+            "p.A",
+            "p.A.m",
+            "p.D -> p.y.D",
+            "p.B",
+            "p.B.m",
+            "p.Z",
+            "p.Z.m",
+            "p.Y -> p.y.Y"
+        ]
+    );
+}
+
+/// Through imports that are only used, and a submodule by its name.
+#[test]
+fn whole_modules() {
+    let modules = resolved(vec![
+        module(
+            "p",
+            &[],
+            &["a=p:a", "ns=p.a", "x=p._x", "again=p._x", "A=p._x:A"],
+        ),
+        module("p.a", &["A"], &[]),
+        module("p._x", &["B"], &["A=p.a:A", "me=p._x"]),
+    ]);
+    assert_eq!(
+        members(&modules, "p"),
+        [
+            "p.ns -> p.a",
+            "p.x",
+            "p.x.B",
+            "p.x.B.m",
+            "p.x.A -> p.a.A",
+            "p.x.me -> p.x",
+            "p.again -> p.x",
+            "p.A -> p.a.A"
+        ]
+    );
+}
+
+#[test]
+fn circles_end() {
+    let modules = resolved(vec![
+        module("a", &[], &["X=b:X", "*=b", "me=a"]),
+        module("b", &[], &["X=a:X", "*=a"]),
+    ]);
+    assert_eq!(members(&modules, "a"), ["a.me -> a"]);
+}
+
+/// Of several imports by one name, one of a module that was read.
+#[test]
+fn an_import_for_when_another_fails() {
+    for imports in [
+        ["f=p._fast:f", "f=p._slow:f"],
+        ["f=p._slow:f", "f=p._fast:f"],
+    ] {
+        let modules = resolved(vec![
+            module("p", &[], &imports),
+            module("p._slow", &["f"], &[]),
+        ]);
+        assert_eq!(members(&modules, "p"), ["p.f", "p.f.m"]);
+    }
+}

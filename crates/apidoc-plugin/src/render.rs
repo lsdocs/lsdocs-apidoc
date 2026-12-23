@@ -381,6 +381,7 @@ impl<'a, L: Language> Renderer<'a, L> {
         }
         children.push(self.signature(item));
         children.extend(self.documentation(item, page, parsed, &state.index.0));
+        children.extend(self.reexport(item, page, state));
         if members {
             for member in showing::listed(item, domain, &state.laid_out.0) {
                 children.push(self.auto(member, true, grouped, page, state, parsed));
@@ -389,6 +390,28 @@ impl<'a, L: Language> Renderer<'a, L> {
         let mut block = api_item(domain, item, children);
         showing::mark(&mut block, target, grouped);
         block
+    }
+
+    /// What a re-export is a name of, for one that stands on its own.
+    fn reexport(&self, item: &Item, page: &str, state: &State) -> Option<Node> {
+        let domain = self.language.domain();
+        let of = item
+            .reexport_of
+            .as_ref()
+            .filter(|_| self.language.reexports_are_names())?;
+        let of = state.names.0.stands_for(domain, &item.path).unwrap_or(of);
+        let mut name = Node::InlineCode(InlineCode {
+            span: None,
+            value: of.join(self.language.separator()),
+        });
+        let entry = state.index.0.entries().iter();
+        if let Some(entry) = entry.clone().find(|e| e.domain == domain && e.path == of) {
+            name = link(page, &entry.page, Some(&entry.anchor), vec![name]);
+        }
+        Some(Node::Paragraph(Paragraph {
+            span: None,
+            children: vec![text("Re-export of "), name, text(".")],
+        }))
     }
 
     fn signature(&self, item: &Item) -> Node {

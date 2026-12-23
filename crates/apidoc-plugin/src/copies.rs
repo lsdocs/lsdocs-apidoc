@@ -14,6 +14,7 @@ use lsdocs_plugin_sdk::doctree::Span;
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use lsdocs_plugin_sdk::{Context, PluginError, PluginResult};
 
+use crate::names::Names;
 use crate::render::{has_fences, origin_path, token_at};
 use crate::syntax::{self, FileSyntax};
 use crate::{Family, Language, Options, language_of, warning};
@@ -106,6 +107,7 @@ pub(crate) fn expand<F: Family>(
             )
         });
     }
+    sources.add_names(&Names::read(family, items));
     for i in 0..sources.all.len() {
         sources.expand(i);
     }
@@ -145,7 +147,12 @@ impl<F: Family> Sources<'_, F> {
         let key = file
             .as_ref()
             .map(|f| syntax::file_key(self.root.as_deref(), f));
-        let last = item.path.last().map(|n| split_name(n));
+        // A re-export says nothing of its own.
+        let last = item
+            .path
+            .last()
+            .filter(|_| item.reexport_of.is_none())
+            .map(|n| split_name(n));
         if let Some(last) = last.and_then(|mut parts| parts.pop()) {
             self.indexes.entry(last).or_default().add(Entry {
                 domain: domain.to_owned(),
@@ -153,7 +160,7 @@ impl<F: Family> Sources<'_, F> {
                 kind: item.kind.clone(),
                 object_type: String::new(),
                 page: String::new(),
-                anchor: String::new(),
+                anchor: lsdocs_apidoc::anchor(domain, &item.path),
             });
         }
         self.at
@@ -175,6 +182,30 @@ impl<F: Family> Sources<'_, F> {
         });
         for member in &item.members {
             self.add(member, domain, private, documented, syntax);
+        }
+    }
+
+    /// Makes every item known by its other names too.
+    fn add_names(&mut self, names: &Names) {
+        for i in 0..self.all.len() {
+            let source = &self.all[i];
+            for path in names.of(&source.domain, &source.path) {
+                let last = path.last().and_then(|n| split_name(n).pop());
+                if let Some(last) = last {
+                    self.indexes.entry(last).or_default().add(Entry {
+                        domain: source.domain.clone(),
+                        path: path.clone(),
+                        kind: source.kind.clone(),
+                        object_type: String::new(),
+                        page: String::new(),
+                        anchor: lsdocs_apidoc::anchor(&source.domain, &source.path),
+                    });
+                }
+                self.at
+                    .entry((source.domain.clone(), path))
+                    .or_default()
+                    .push(i);
+            }
         }
     }
 
@@ -220,7 +251,8 @@ impl<F: Family> Sources<'_, F> {
         let fallback = language_of(self.family, &of.domain)
             .map(|l| l.vocabulary().fallback)
             .unwrap_or_default();
-        let accept = |e: &Entry| e.path != of.path || e.kind != of.kind;
+        let own = lsdocs_apidoc::anchor(&of.domain, &of.path);
+        let accept = |e: &Entry| e.anchor != own || e.kind != of.kind;
         for domain in std::iter::once(&of.domain).chain(&fallback) {
             match self.resolve(domain, name, scope, &accept) {
                 Resolved::Found(e) => {

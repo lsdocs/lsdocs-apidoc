@@ -120,6 +120,7 @@ pub(crate) fn resolve<'s>(
             .item(domain, within)
             .into_iter()
             .flat_map(|i| &i.members)
+            .map(|m| state.named(domain, m))
             .map(|m| (m.path.as_slice(), m))
             .collect(),
         None => state

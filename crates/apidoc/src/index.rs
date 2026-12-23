@@ -146,6 +146,15 @@ fn lookup<'a>(
     match matching.as_slice() {
         [] => Resolved::Missing,
         [one] => Resolved::Found(one),
+        // Names of one item.
+        [first, others @ ..]
+            if !first.anchor.is_empty()
+                && others
+                    .iter()
+                    .all(|e| e.anchor == first.anchor && e.page == first.page) =>
+        {
+            Resolved::Found(first)
+        }
         many => Resolved::Ambiguous(many.to_vec()),
     }
 }

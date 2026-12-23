@@ -431,14 +431,17 @@ pub(crate) fn find_auto<'s>(
 ) -> Result<&'s Item, AutoMiss> {
     let path = split_name(name);
     let item = state
-        .item(domain, &path)
+        .find(domain, &path)
         .or_else(
             || match state.extracted.0.resolve(domain, name, scope, &|_| true) {
-                Resolved::Found(entry) => state.item(domain, &entry.path),
+                Resolved::Found(entry) => state.find(domain, &entry.path),
                 _ => None,
             },
         )
         .ok_or(AutoMiss::NoItem)?;
+    if item.reexport_of.is_some() && item.construct.is_none() {
+        return Ok(item); // What it is is not known.
+    }
     let wanted = vocabulary.construct(construct);
     let generic = |wanted: &Construct| {
         vocabulary

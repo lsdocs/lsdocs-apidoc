@@ -138,6 +138,8 @@ mod domain;
 mod extraction;
 mod family;
 mod groups;
+mod names;
+pub mod reexports;
 mod render;
 mod showing;
 mod stash_cache;
@@ -245,6 +247,15 @@ pub trait Language: Send + Sync + 'static {
         default_signature(item, self.separator())
     }
 
+    /// Whether a re-export ([`Item::reexport_of`]) of an extracted item is
+    /// one more name of it: directives, references and patterns take
+    /// either, and lead to the one item. A module that re-exports it shows
+    /// it if no other place does, or else where it is. Not by default: a
+    /// re-export is an item of its own.
+    fn reexports_are_names(&self) -> bool {
+        false
+    }
+
     /// The domain's vocabulary: its constructs, roles and aliases, from
     /// which every directive and role is built.
     fn vocabulary(&self) -> Vocabulary;
@@ -341,6 +352,8 @@ pub(crate) struct State {
     pub laid_out: Opaque<showing::LaidOut>,
     /// Where links to each placed item go.
     pub owners: Opaque<showing::Owners>,
+    /// The re-exports that are names of an item.
+    pub names: Opaque<names::Names>,
 }
 
 /// A parsed doc comment piece: its key and nodes.
@@ -360,6 +373,43 @@ impl State {
     /// have it).
     pub fn item(&self, domain: &str, path: &[String]) -> Option<&Item> {
         self.items_of(domain).rfind(|item| item.path == path)
+    }
+
+    /// The extracted item `path` is any name of.
+    pub fn find(&self, domain: &str, path: &[String]) -> Option<&Item> {
+        self.item(domain, path)
+            .or_else(|| self.item(domain, &self.names.0.own(domain, path)?))
+            .map(|item| self.named(domain, item))
+    }
+
+    /// The extracted item `item` is a name of, or itself.
+    pub fn named<'s>(&'s self, domain: &str, item: &'s Item) -> &'s Item {
+        self.names
+            .0
+            .stands_for(domain, &item.path)
+            .and_then(|path| self.item(domain, path))
+            .unwrap_or(item)
+    }
+
+    /// Shows the item at `of` in place of its re-export at `path`.
+    fn show_in_place(&mut self, domain: &str, path: &[String], of: &[String]) {
+        fn replace(item: &mut Item, path: &[String], shown: &Item) {
+            for member in &mut item.members {
+                if member.path == path && member.reexport_of.is_some() {
+                    *member = shown.clone();
+                } else if path.starts_with(&member.path) {
+                    replace(member, path, shown);
+                }
+            }
+        }
+        let Some(shown) = self.item(domain, of).cloned() else {
+            return;
+        };
+        for top in &mut self.items.0 {
+            if top.domain.as_deref() == Some(domain) && path.starts_with(&top.path) {
+                replace(top, path, &shown);
+            }
+        }
     }
 
     /// Every extracted item of `domain`, depth first.
@@ -522,6 +572,21 @@ struct Queued {
     inside: Vec<showing::Key>,
     /// The items shown by the placements it is in, back to one of another
     /// domain (which `place` expands on its own).
+    showing: Vec<Arc<BTreeSet<Vec<String>>>>,
+    /// The item it places, if known by its path: one shown in place of its
+    /// re-export.
+    item: Option<Vec<String>>,
+}
+
+/// A re-export a module lists, which shows its item if no other place does.
+struct Reexport {
+    path: Vec<String>,
+    of: Vec<String>,
+    /// The placement of the module, as [`Queued`] has it.
+    placement: Placement,
+    page: String,
+    grouped: bool,
+    inside: Vec<showing::Key>,
     showing: Vec<Arc<BTreeSet<Vec<String>>>>,
 }
 
@@ -1022,6 +1087,7 @@ impl<F: Family> RunProject for Generate<F> {
                 item.retain(&|i| i.visibility == Visibility::Public);
             }
         }
+        state.names = Opaque(names::Names::read(family, &items));
         // Every extracted item, where auto directives look names up, and
         // the doc comment syntax of the files they are in.
         for top in &items {
@@ -1043,14 +1109,20 @@ impl<F: Family> RunProject for Generate<F> {
                     );
                     state.syntax.0.insert(key, found);
                 }
-                state.extracted.0.add(Entry {
-                    domain: domain.to_owned(),
-                    path: item.path.clone(),
-                    object_type: object_type(domain, &item.kind, item.construct.as_deref()),
-                    kind: item.kind.clone(),
-                    page: String::new(),
-                    anchor: String::new(),
-                });
+                if state.names.0.stands_for(domain, &item.path).is_some() {
+                    continue; // A name of the item it stands for.
+                }
+                let names = state.names.0.of(domain, &item.path);
+                for path in std::iter::once(item.path.clone()).chain(names) {
+                    state.extracted.0.add(Entry {
+                        domain: domain.to_owned(),
+                        path,
+                        object_type: object_type(domain, &item.kind, item.construct.as_deref()),
+                        kind: item.kind.clone(),
+                        page: String::new(),
+                        anchor: lsdocs_apidoc::anchor(domain, &item.path),
+                    });
+                }
             }
         }
         state.items = Opaque(items);
@@ -1064,14 +1136,19 @@ impl<F: Family> RunProject for Generate<F> {
             })
             .collect();
         let patterns = groups::Patterns::read(family, &options).map_err(PluginError::new)?;
-        let (found, diagnostics) =
-            groups::resolve(family, &patterns, &state.items.0, |domain, item| {
+        let (found, diagnostics) = groups::resolve(
+            family,
+            &patterns,
+            &state.items.0,
+            &state.names.0,
+            |domain, item| {
                 renderers
                     .iter()
                     .find(|(l, _, _)| l.domain() == domain)
                     .map(|(_, _, renderer)| renderer.groups(item))
                     .unwrap_or_default()
-            });
+            },
+        );
         state.groups = Opaque(found);
         for diagnostic in diagnostics {
             out.diagnostic(diagnostic);
@@ -1103,12 +1180,42 @@ impl<F: Family> RunProject for Generate<F> {
                 again: false,
                 inside: Vec::new(),
                 showing: Vec::new(),
+                item: None,
             })
             .partition(|q| q.grouped);
         by_group.sort_by(|a, b| a.page.cmp(&b.page));
         let mut queue: std::collections::VecDeque<Queued> =
             by_name.into_iter().chain(by_group).collect();
-        while let Some(queued) = queue.pop_front() {
+        // The re-exports listed so far, and those that show their item.
+        let mut reexports: std::collections::VecDeque<Reexport> = std::collections::VecDeque::new();
+        let mut in_place: BTreeSet<showing::Key> = BTreeSet::new();
+        loop {
+            let Some(queued) = queue.pop_front() else {
+                // All else is placed.
+                let Some(r) = reexports.pop_front() else {
+                    break;
+                };
+                let domain = r.placement.domain.clone();
+                let key = (domain.clone(), r.path.clone());
+                if !in_place.contains(&key) {
+                    if owners.0.contains_key(&(domain.clone(), r.of.clone())) {
+                        continue;
+                    }
+                    state.show_in_place(&domain, &r.path, &r.of);
+                    in_place.insert(key);
+                }
+                queue.push_back(Queued {
+                    placement: r.placement,
+                    page: r.page,
+                    grouped: r.grouped,
+                    by_group: true,
+                    again: true,
+                    inside: r.inside,
+                    showing: r.showing,
+                    item: Some(r.of),
+                });
+                continue;
+            };
             let Queued {
                 placement,
                 page,
@@ -1117,6 +1224,7 @@ impl<F: Family> RunProject for Generate<F> {
                 again,
                 inside,
                 showing: enclosing,
+                item: known,
             } = queued;
             let domain = placement.domain.clone();
             let Some((_, vocabulary, renderer)) =
@@ -1124,10 +1232,14 @@ impl<F: Family> RunProject for Generate<F> {
             else {
                 continue;
             };
-            let Ok(items) = showing::resolve(&state, vocabulary, &placement) else {
-                continue;
+            let found = match &known {
+                Some(path) => state.item(&domain, path).into_iter().collect(),
+                None => match showing::resolve(&state, vocabulary, &placement) {
+                    Ok(items) => items,
+                    Err(_) => continue,
+                },
             };
-            let items: Vec<Item> = items.into_iter().cloned().collect();
+            let items: Vec<Item> = found.into_iter().cloned().collect();
             // Placements found in the doc comments, placed next, before
             // later pages' own: the first page in document order owns.
             let mut nested = Vec::new();
@@ -1163,6 +1275,19 @@ impl<F: Family> RunProject for Generate<F> {
                 let mut stack = vec![(item, 0)];
                 let mut around: Vec<showing::Key> = Vec::new();
                 while let Some((one, depth)) = stack.pop() {
+                    if let Some(of) = state.names.0.stands_for(&domain, &one.path)
+                        && state.item(&domain, of).is_some_and(|i| !i.kind.is_module())
+                    {
+                        reexports.push_back(Reexport {
+                            path: one.path.clone(),
+                            of: of.to_vec(),
+                            placement: placement.clone(),
+                            page: page.clone(),
+                            grouped,
+                            inside: inside.iter().chain(&around).cloned().collect(),
+                            showing: enclosing.clone(),
+                        });
+                    }
                     shown.push(one);
                     around.truncate(depth);
                     around.push((domain.clone(), one.path.clone()));
@@ -1200,14 +1325,21 @@ impl<F: Family> RunProject for Generate<F> {
                         }
                         // The members it places are not listed after it.
                         if language.domain() == domain && !laid_out.0.contains_key(&key) {
-                            let direct: BTreeSet<&[String]> =
-                                one.members.iter().map(|m| m.path.as_slice()).collect();
+                            // By what they place: a re-export its item.
+                            let direct: BTreeMap<&[String], &[String]> = one
+                                .members
+                                .iter()
+                                .map(|m| {
+                                    let of = state.names.0.stands_for(&domain, &m.path);
+                                    (of.unwrap_or(&m.path), m.path.as_slice())
+                                })
+                                .collect();
                             let members: Vec<Vec<String>> = placed
                                 .iter()
                                 .filter_map(|p| showing::resolve(&state, vocabulary, p).ok())
                                 .flatten()
-                                .filter(|i| direct.contains(i.path.as_slice()))
-                                .map(|i| i.path.clone())
+                                .filter_map(|i| direct.get(i.path.as_slice()))
+                                .map(|path| path.to_vec())
                                 .collect();
                             if !members.is_empty() {
                                 laid_out.0.insert(key.clone(), members);
@@ -1224,6 +1356,7 @@ impl<F: Family> RunProject for Generate<F> {
                                 again,
                                 inside: inside.iter().chain(&around).cloned().collect(),
                                 showing: Vec::new(),
+                                item: None,
                             }
                         }));
                     }
@@ -1253,6 +1386,9 @@ impl<F: Family> RunProject for Generate<F> {
                             by_group,
                         },
                     );
+                    if state.names.0.stands_for(&domain, &item.path).is_some() {
+                        continue; // Links go to the item.
+                    }
                     let anchor = lsdocs_apidoc::anchor(&domain, &item.path);
                     // Also another domain's, by its name there (C linkage),
                     // at the same place.
@@ -1272,8 +1408,22 @@ impl<F: Family> RunProject for Generate<F> {
                         object_type: object_type(&domain, &item.kind, item.construct.as_deref()),
                         kind: item.kind.clone(),
                         page: page.clone(),
-                        anchor,
+                        anchor: anchor.clone(),
                     });
+                    for path in state.names.0.of(&domain, &item.path) {
+                        state.index.0.add(Entry {
+                            domain: domain.clone(),
+                            path,
+                            object_type: object_type(
+                                &domain,
+                                &item.kind,
+                                item.construct.as_deref(),
+                            ),
+                            kind: item.kind.clone(),
+                            page: page.clone(),
+                            anchor: anchor.clone(),
+                        });
+                    }
                 }
             }
             for q in nested.into_iter().rev() {
