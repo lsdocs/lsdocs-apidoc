@@ -193,3 +193,48 @@ async fn tokens_in_verbatim_text_are_restored() {
     // The span, the fence, and the directive's argument, option and content.
     assert_eq!(shown.matches("[`helper`]").count(), 5, "{shown}");
 }
+
+/// What the extractor says of an item is shown outside the headings of
+/// its doc comment, which it may lack.
+#[tokio::test]
+async fn deprecation_and_sections_from_the_source() {
+    let items = json!([{
+        "kind": "module", "path": ["pkg"],
+        "docs": "The package.\n\n# Examples\n\nNone.\n",
+        "deprecated": "Since 1.2: use *that*.",
+        "sections": [["Implements", format!("- {}", lsdocs_apidoc::placeholder(0))]],
+        "docs_nodes": [{
+            "node": {"kind": "role", "domain": "fk", "role": "obj", "target": "pkg.f"},
+            "original": "f",
+        }],
+        "members": [{"kind": "function", "path": ["pkg", "f"], "deprecated": ""}],
+    }]);
+    let page = "```{fk:auto-module} pkg\n```\n";
+    let out = build_run(&[("a.md", page)], json!({"items": items})).await;
+    let (doc, diagnostics) = &out.documents[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let children = block(doc, "fk.pkg").children();
+    let at = |what: &str, found: &dyn Fn(&Node) -> bool| {
+        children
+            .iter()
+            .position(found)
+            .unwrap_or_else(|| panic!("no {what} in {children:#?}"))
+    };
+    let deprecated = at("admonition", &|n| {
+        matches!(n, Node::Admonition(a) if a.kind == "deprecated"
+            && plain_text(&a.children) == "Since 1.2: use that.")
+    });
+    let heading = at("section", &|n| matches!(n, Node::Section(_)));
+    let title = at(
+        "title",
+        &|n| matches!(n, Node::Paragraph(p) if plain_text(&p.children) == "Implements"),
+    );
+    assert!(deprecated < heading && heading < title);
+    assert_eq!(links(&children[title..]), ["pkg.f -> #fk.pkg.f"]);
+    assert!(
+        block(doc, "fk.pkg.f")
+            .children()
+            .iter()
+            .any(|n| matches!(n, Node::Admonition(a) if a.kind == "deprecated"))
+    );
+}

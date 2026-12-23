@@ -404,6 +404,15 @@ pub struct Item {
     /// [`placeholder`]`(i)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub docs_nodes: Vec<RecordedNode>,
+    /// Why the source itself marks it deprecated (an attribute, not its
+    /// doc comment), in the doc markup; empty if it gives no reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<String>,
+    /// Sections the extractor adds after its doc comment, such as the
+    /// traits a type implements: titles and texts in the doc markup, which
+    /// may hold placeholders too. Their titles are not headings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<(String, String)>,
     /// Where it is defined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<Location>,
@@ -433,6 +442,8 @@ impl Item {
             bases: Vec::new(),
             visibility: Visibility::Public,
             docs: None,
+            deprecated: None,
+            sections: Vec::new(),
             docs_map: Vec::new(),
             docs_nodes: Vec::new(),
             location: None,

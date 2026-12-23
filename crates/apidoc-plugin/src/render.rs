@@ -156,10 +156,22 @@ impl<'a, L: Language> Renderer<'a, L> {
         Some(docstring::take_groups(docs, self.syntax_of(item).style))
     }
 
+    /// What `item`'s doc comment and its extractor say; `None` for
+    /// nothing.
     fn docs(&self, item: &Item) -> Option<Docs> {
-        self.text(item)
+        let written = self
+            .text(item)
             .filter(|(d, _)| !d.trim().is_empty())
-            .map(|(d, _)| docstring::parse(&d, self.syntax_of(item).style))
+            .map(|(d, _)| docstring::parse(&d, self.syntax_of(item).style));
+        if written.is_none() && item.deprecated.is_none() && item.sections.is_empty() {
+            return None;
+        }
+        let mut docs = written.unwrap_or_default();
+        if docs.deprecated.is_none() {
+            docs.deprecated.clone_from(&item.deprecated);
+        }
+        docs.sections.extend(item.sections.iter().cloned());
+        Some(docs)
     }
 
     /// Where `piece`, a part of `item`'s doc comment, comes from: its file
