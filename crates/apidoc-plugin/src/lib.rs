@@ -133,6 +133,7 @@
 //! 300): it writes the links and pending references that transform-links
 //! and ext-ref read later in that stage.
 
+mod copies;
 mod domain;
 mod extraction;
 mod family;
@@ -1011,6 +1012,10 @@ impl<F: Family> RunProject for Generate<F> {
                 ));
             }
         }
+        let root = ctx.project().root.clone();
+        for diagnostic in copies::expand(family, &options, ctx, &mut items)? {
+            out.diagnostic(diagnostic);
+        }
         if !options.private {
             items.retain(|i| i.visibility == Visibility::Public);
             for item in &mut items {
@@ -1019,7 +1024,6 @@ impl<F: Family> RunProject for Generate<F> {
         }
         // Every extracted item, where auto directives look names up, and
         // the doc comment syntax of the files they are in.
-        let root = ctx.project().root.clone();
         for top in &items {
             let Some(domain) = top.domain.as_deref() else {
                 continue;

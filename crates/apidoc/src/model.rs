@@ -396,6 +396,10 @@ pub struct Item {
     /// They are not shown; their group tags count as its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overload_docs: Vec<String>,
+    /// The groups the source puts it in by other than its doc comments'
+    /// tags, such as the lines around it (Doxygen's `@{` and `@}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     /// Where `docs` comes from in `location`'s file: pairs of a run of
     /// `docs` and the bytes of the file it was taken from (see
     /// [`DocSpan`]), sorted and not overlapping. Empty when unknown;
@@ -447,6 +451,7 @@ impl Item {
             visibility: Visibility::Public,
             docs: None,
             overload_docs: Vec::new(),
+            groups: Vec::new(),
             deprecated: None,
             sections: Vec::new(),
             docs_map: Vec::new(),
@@ -459,10 +464,11 @@ impl Item {
     }
 
     /// Keeps the doc comments of `other`, an overload of this item that is
-    /// not documented on its own, for their group tags.
+    /// not documented on its own, for their group tags, and its groups.
     pub fn add_overload_docs(&mut self, other: Item) {
         self.overload_docs.extend(other.docs);
         self.overload_docs.extend(other.overload_docs);
+        self.groups.extend(other.groups);
     }
 
     /// Its own name: the last part of its path.
