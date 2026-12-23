@@ -116,12 +116,17 @@ pub fn take_groups(text: &str, style: DocStyle, fences: bool) -> (String, Vec<St
     let shared = shared_indent(text);
     let mut out = String::with_capacity(text.len());
     let mut names: Vec<String> = Vec::new();
-    let mut open: Option<(char, usize)> = None;
+    // The fence of the code block around the line, and where the content of
+    // the list item it started begins.
+    let mut open: Option<((char, usize), usize)> = None;
     for (i, line) in text.split_inclusive('\n').enumerate() {
         let content = line.trim_end_matches(['\n', '\r']);
         let trimmed = content.trim_start();
+        if open.is_some_and(|(_, content)| leaves_item(content, line)) {
+            open = None;
+        }
         let found = match open {
-            Some(o) => {
+            Some((o, _)) => {
                 if closes(o, trimmed) {
                     open = None;
                 }
@@ -129,9 +134,11 @@ pub fn take_groups(text: &str, style: DocStyle, fences: bool) -> (String, Vec<St
             }
             None => {
                 // A list item's own line may open one after its marker.
+                let start = list_content(content);
                 open = fences
-                    .then(|| fence(&trimmed[list_content(trimmed)..]))
-                    .flatten();
+                    .then(|| fence(content[start..].trim_start()))
+                    .flatten()
+                    .map(|f| (f, start));
                 let indent = content.len() - trimmed.len();
                 let unindented = i == 0 || indent <= shared;
                 (style == DocStyle::Tags || unindented)
@@ -798,6 +805,12 @@ pub fn list_content(line: &str) -> usize {
     }
 }
 
+/// Whether `line` is past a list item whose content begins at `content`
+/// ([`list_content`]; 0 is no item), which ends the blocks in it.
+pub fn leaves_item(content: usize, line: &str) -> bool {
+    !line.trim().is_empty() && indent_of(line) < content
+}
+
 /// Whether `line`, a fence line, closes a block `open` opened.
 pub fn closes(open: (char, usize), line: &str) -> bool {
     fence(line).is_some_and(|(c, len)| {
@@ -1009,6 +1022,24 @@ mod tests {
                 assert_eq!(take_groups(text, style, true).1, ["units"], "{text}");
             }
         }
+    }
+
+    #[test]
+    fn unclosed_code_ends_with_its_list_item() {
+        for text in [
+            "- ```text\n  :group: x\n\n:group: units",
+            // In a docstring, whose lines after the first are indented.
+            "Text.\n\n    - ```text\n      :group: x\n\n    :group: units",
+        ] {
+            assert_eq!(
+                take_groups(text, DocStyle::Plain, true).1,
+                ["units"],
+                "{text}"
+            );
+        }
+        // Outside a list it runs to the end.
+        let text = "```text\n:group: x\n\n:group: units";
+        assert!(take_groups(text, DocStyle::Plain, true).1.is_empty());
     }
 
     #[test]

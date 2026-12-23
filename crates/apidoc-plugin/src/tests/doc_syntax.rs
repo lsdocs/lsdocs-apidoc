@@ -65,17 +65,6 @@ fn each_key_resolves_on_its_own() {
 }
 
 #[test]
-fn an_extractor_can_ask_for_the_format() {
-    let of = |options: Value, file: &str| crate::DocFormats::read(&options, &Fake).of(file);
-    let paths = json!([{"path": "src/a", "doc_format": "txt"}, "src/b"]);
-    assert_eq!(of(json!({"paths": paths}), "src/a/x.py"), "txt");
-    assert_eq!(of(json!({"paths": paths}), "src/b/x.py"), "md");
-    let options = json!({"paths": paths, "doc_format": "rst"});
-    assert_eq!(of(options.clone(), "src/a/x.py"), "txt");
-    assert_eq!(of(options, "src/b/x.py"), "rst");
-}
-
-#[test]
 fn plugin_wide_then_default() {
     let e = entries(json!(["src"]));
     assert_eq!(

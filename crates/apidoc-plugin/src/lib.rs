@@ -160,7 +160,6 @@ use lsdocs_plugin_sdk::shape::{Inline, NamedShape, Shape as ShapeOf, Shaped, Tar
 use lsdocs_plugin_sdk::{Context, Plugin, PluginError, PluginResult, Setup, Shape};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-pub use syntax::DocFormats;
 pub use vocabulary::{Alias, AliasOf, Construct, RoleDecl, ScopeKind, Vocabulary, object_type};
 
 /// What a language package provides.
@@ -195,7 +194,8 @@ pub trait Language: Send + Sync + 'static {
     /// Adjusts a code block the markup parser made of a doc comment: its
     /// language where the comment leaves it to the reader, say. One written
     /// as a directive (`code-block`, `code`, `sourcecode`) is passed with
-    /// the directive's argument as its language. A block the
+    /// the directive's argument as its language; options naming lines
+    /// (`emphasize-lines`) then count those left. A block the
     /// extractor recorded as a node ([`lsdocs_apidoc::DocNode`]) is not
     /// passed. Does nothing by default.
     fn code_block(&self, _block: &mut CodeBlock) {}
