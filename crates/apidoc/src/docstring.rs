@@ -186,16 +186,20 @@ pub fn take_groups(text: &str, style: DocStyle, fences: bool) -> (String, Vec<St
     for (i, line) in text.split_inclusive('\n').enumerate() {
         let content = line.trim_end_matches(['\n', '\r']);
         let trimmed = content.trim_start();
-        let found = if code.holds(content) {
-            None
-        } else {
-            let indent = content.len() - trimmed.len();
-            let unindented = i == 0 || indent <= shared;
-            (has_tags(style) || unindented)
-                .then(|| group_tag(trimmed, style))
-                .flatten()
-        };
+        if code.holds(content) {
+            out.push_str(line);
+            continue;
+        }
+        let indent = content.len() - trimmed.len();
+        let unindented = i == 0 || indent <= shared;
+        let found = (has_tags(style) || unindented)
+            .then(|| group_tag(trimmed, style))
+            .flatten();
         let Some(found) = found else {
+            // Another tag's line may open a code block, as `parse` reads it.
+            if let Some(rest) = tags::text_after_tag(content, style) {
+                code.holds(rest);
+            }
             out.push_str(line);
             continue;
         };
@@ -810,7 +814,14 @@ impl CodeBlocks {
             return true;
         }
         // A list item's own line may open one after its marker.
-        let start = list_content(line);
+        let mut start = list_content(line);
+        // Doxygen's `-#` items too.
+        if self.commands
+            && let Some(text) = line[start..].trim_start().strip_prefix("-#")
+            && text.starts_with(char::is_whitespace)
+        {
+            start = line.len() - text.len();
+        }
         let content = line[start..].trim_start();
         if self.fences
             && let Some(fence) = fence(content)

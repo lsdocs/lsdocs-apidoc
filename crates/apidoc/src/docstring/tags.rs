@@ -154,6 +154,14 @@ fn tag(line: &str, style: DocStyle) -> Option<(Tag, &str)> {
         .then(|| (jsdoc(name), rest))
 }
 
+/// The rest of `line` if it starts with a tag of `style`.
+pub(super) fn text_after_tag(line: &str, style: DocStyle) -> Option<&str> {
+    super::has_tags(style)
+        .then(|| tag(line, style))
+        .flatten()
+        .map(|(_, rest)| rest)
+}
+
 /// Where the lines being read go.
 enum Into {
     /// Body text; `true` goes on with its last part.
@@ -272,10 +280,10 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
         Tag::Param if style == DocStyle::Doxygen => docs.params.push(directed(&raw)),
         Tag::Param => docs.params.push(jsdoc_entry(&raw)),
         Tag::TypeParam if style == DocStyle::Doxygen => docs.type_params.push(named(&raw)),
-        Tag::TypeParam => docs.type_params.push(jsdoc_entry(&raw)),
+        Tag::TypeParam => docs.type_params.push(several(jsdoc_entry(&raw))),
         Tag::Attribute => docs.attributes.push(jsdoc_entry(&raw)),
-        Tag::Returns => docs.returns = Some(value(&raw)),
-        Tag::Yields => docs.yields = Some(value(&raw)),
+        Tag::Returns => add_value(&mut docs.returns, value(&raw)),
+        Tag::Yields => add_value(&mut docs.yields, value(&raw)),
         Tag::ReturnValue => docs.return_values.push(named(&raw)),
         Tag::Raises => {
             let entry = value(&raw);
@@ -293,7 +301,7 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
         Tag::Example => docs.examples.extend(example(lines)),
         Tag::Default => docs.default = Some(raw).filter(|d| !d.is_empty()),
         Tag::Since => docs.since = Some(raw),
-        Tag::Deprecated => docs.deprecated = Some(raw),
+        Tag::Deprecated => add_text(docs.deprecated.get_or_insert_default(), &raw),
         Tag::SeeAlso => docs.see_also.push(raw),
         Tag::Section(title) => docs.sections.push((title, raw)),
         Tag::Titled => {
@@ -303,6 +311,61 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
         }
         Tag::Body | Tag::Hidden | Tag::Modifier => {}
     }
+}
+
+/// Adds `more` to `text`, as a paragraph of its own.
+fn add_text(text: &mut String, more: &str) {
+    if !text.is_empty() && !more.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(more);
+}
+
+/// Adds a value to what is documented of it: a function may have a tag
+/// for each case.
+fn add_value(documented: &mut Option<Entry>, value: Entry) {
+    let Some(entry) = documented else {
+        *documented = Some(value);
+        return;
+    };
+    match (&mut entry.ty, value.ty) {
+        (Some(ty), Some(other)) if *ty != other => {
+            ty.push_str(" | ");
+            ty.push_str(&other);
+        }
+        (ty @ None, other) => *ty = other,
+        _ => {}
+    }
+    add_text(&mut entry.text, &value.text);
+}
+
+/// `entry`, whose name may be the first of several with commas between
+/// them (`@template T, U`): its name is then all of them.
+fn several(mut entry: Entry) -> Entry {
+    let Some(name) = &mut entry.name else {
+        return entry;
+    };
+    let mut text = entry.text.as_str();
+    while name.ends_with(',') || text.starts_with(',') {
+        let rest = text.trim_start_matches(',').trim_start();
+        let (next, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if next.is_empty() {
+            break;
+        }
+        if !name.ends_with(',') {
+            name.push(',');
+        }
+        name.push_str(next);
+        text = rest.trim_start();
+    }
+    let names: Vec<&str> = name
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
+    *name = names.join(", ");
+    entry.text = undashed(text).to_owned();
+    entry
 }
 
 /// The text inside the bracket `text` starts with, and the text after its
@@ -356,18 +419,29 @@ fn undashed(text: &str) -> &str {
 fn directed(text: &str) -> Entry {
     let text = text.trim_start();
     let direction = |written: &str| {
-        let written = written.replace(char::is_whitespace, "");
-        Some(match written.as_str() {
-            "in" | "out" => written,
-            "in,out" | "out,in" => "in, out".to_owned(),
-            _ => return None,
-        })
+        let written = written.to_ascii_lowercase();
+        let (mut read, mut write) = (false, false);
+        for word in written.split([',', '/', ' ', '\t']) {
+            match word {
+                "in" => read = true,
+                "out" => write = true,
+                "inout" => (read, write) = (true, true),
+                "" => {}
+                _ => return None,
+            }
+        }
+        match (read, write) {
+            (true, true) => Some("in, out"),
+            (true, false) => Some("in"),
+            (false, true) => Some("out"),
+            (false, false) => None,
+        }
     };
     if let Some((written, rest)) = bracketed(text, '[', ']')
         && let Some(direction) = direction(written)
     {
         return Entry {
-            direction: Some(direction),
+            direction: Some(direction.to_owned()),
             ..named(rest)
         };
     }
