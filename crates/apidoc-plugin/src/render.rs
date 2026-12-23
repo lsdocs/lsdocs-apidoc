@@ -18,7 +18,7 @@ use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
 
 use crate::syntax::{FileSyntax, file_key};
-use crate::{Language, Options, State, domain, showing, warning};
+use crate::{Language, Options, State, domain, names, showing, warning};
 
 /// Renders items, parsing doc comments through the host.
 pub(crate) struct Renderer<'a, L: Language> {
@@ -367,7 +367,8 @@ impl<'a, L: Language> Renderer<'a, L> {
             .0
             .0
             .get(&(domain.to_owned(), item.path.clone()))
-            .is_some_and(|owner| owner.page == page && owner.grouped == grouped);
+            .is_some_and(|owner| owner.page == page && owner.grouped == grouped)
+            && !names::is_aside(&item.path);
         let mut children = Vec::new();
         if target {
             children.push(crate::object_target(
@@ -381,14 +382,36 @@ impl<'a, L: Language> Renderer<'a, L> {
         }
         children.push(self.signature(item));
         children.extend(self.documentation(item, page, parsed, &state.index.0));
+        children.extend(self.reexport(item, page, state));
         if members {
-            for member in showing::listed(item, domain, &state.laid_out.0) {
+            for member in state.listing().listed(item, domain) {
                 children.push(self.auto(member, true, grouped, page, state, parsed));
             }
         }
         let mut block = api_item(domain, item, children);
         showing::mark(&mut block, target, grouped);
         block
+    }
+
+    /// A link to what a re-export that stands on its own is a name of, if
+    /// that is here.
+    fn reexport(&self, item: &Item, page: &str, state: &State) -> Option<Node> {
+        let domain = self.language.domain();
+        let of = item
+            .reexport_of
+            .as_ref()
+            .filter(|_| self.language.reexports_are_names())?;
+        let of = state.names.0.stands_for(domain, &item.path).unwrap_or(of);
+        let entry = state.index.0.at(domain, of).next()?;
+        let name = Node::InlineCode(InlineCode {
+            span: None,
+            value: of.join(self.language.separator()),
+        });
+        let name = link(page, &entry.page, Some(&entry.anchor), vec![name]);
+        Some(Node::Paragraph(Paragraph {
+            span: None,
+            children: vec![text("Re-export of "), name, text(".")],
+        }))
     }
 
     fn signature(&self, item: &Item) -> Node {
@@ -1018,7 +1041,7 @@ pub(crate) fn api_item(domain: &str, item: &Item, children: Vec<Node>) -> Node {
         kind: "api-item".into(),
         attrs: [
             ("item_kind".to_owned(), json!(item.kind.label())),
-            ("scope".to_owned(), json!(item.path)),
+            ("scope".to_owned(), json!(names::written(&item.path))),
             ("domain".to_owned(), json!(domain)),
         ]
         .into(),

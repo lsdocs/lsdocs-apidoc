@@ -2,6 +2,7 @@
 //! written by hand), where it is, and how a reference resolves.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -48,8 +49,28 @@ pub struct Entry {
 
 /// Every item known, to resolve references.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Entries")]
 pub struct Index {
     entries: Vec<Entry>,
+    /// The positions of the entries of each path.
+    #[serde(skip)]
+    by_path: HashMap<Vec<String>, Vec<usize>>,
+}
+
+/// An [`Index`] as it is written.
+#[derive(Deserialize)]
+struct Entries {
+    entries: Vec<Entry>,
+}
+
+impl From<Entries> for Index {
+    fn from(written: Entries) -> Self {
+        let mut index = Self::new();
+        for entry in written.entries {
+            index.push(entry);
+        }
+        index
+    }
 }
 
 impl Index {
@@ -62,12 +83,29 @@ impl Index {
     /// same domain, path and kind.
     pub fn add(&mut self, entry: Entry) {
         let taken = self
-            .entries
-            .iter()
-            .any(|e| e.domain == entry.domain && e.path == entry.path && e.kind == entry.kind);
+            .at(&entry.domain, &entry.path)
+            .any(|e| e.kind == entry.kind);
         if !taken {
-            self.entries.push(entry);
+            self.push(entry);
         }
+    }
+
+    fn push(&mut self, entry: Entry) {
+        self.by_path
+            .entry(entry.path.clone())
+            .or_default()
+            .push(self.entries.len());
+        self.entries.push(entry);
+    }
+
+    /// The entries of `domain` at `path`, in the order added.
+    pub fn at(&self, domain: &str, path: &[String]) -> impl Iterator<Item = &Entry> {
+        self.by_path
+            .get(path)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| self.entries.get(i))
+            .filter(move |e| e.domain == domain)
     }
 
     /// Every entry, in the order added.
@@ -93,6 +131,13 @@ impl Index {
         let parts = split_name(name);
         if parts.is_empty() {
             return Resolved::Missing;
+        }
+        for depth in (0..=scope.len()).rev() {
+            let mut full = scope[..depth].to_vec();
+            full.extend(parts.iter().cloned());
+            if let Some(entry) = self.at(domain, &full).find(|e| accept(e)) {
+                return Resolved::Found(entry);
+            }
         }
         let candidates: Vec<&Entry> = self
             .entries
@@ -146,6 +191,15 @@ fn lookup<'a>(
     match matching.as_slice() {
         [] => Resolved::Missing,
         [one] => Resolved::Found(one),
+        // Names of one item.
+        [first, others @ ..]
+            if !first.anchor.is_empty()
+                && others.iter().all(|e| {
+                    e.anchor == first.anchor && e.page == first.page && e.kind == first.kind
+                }) =>
+        {
+            Resolved::Found(first)
+        }
         many => Resolved::Ambiguous(many.to_vec()),
     }
 }

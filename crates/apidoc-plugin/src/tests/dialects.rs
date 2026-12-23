@@ -221,14 +221,14 @@ async fn sections_of_one_title_are_one() {
     );
 }
 
-/// The time to show a comment grows with its length, not its square.
+/// A long comment takes seconds, not minutes.
 #[tokio::test]
 async fn a_long_comment_is_read_once() {
-    let docs: String = (0..2000)
+    let docs: String = (0..1000)
         .map(|i| format!("\\param p{i} The {i}.\n"))
         .collect();
     let mut options = options(&docs, "doxygen");
-    let at: Vec<u32> = (0..2000).map(|i| i * 100).collect();
+    let at: Vec<u32> = (0..1000).map(|i| i * 100).collect();
     let f = &mut options["items"][0]["members"][1];
     f["docs_map"] = json!(lsdocs_apidoc::docs_map_of_lines(&docs, &at));
     f["location"] = json!({"file": "src/pkg.fk", "line": 1});

@@ -7,6 +7,7 @@ use lsdocs_apidoc::{Item, Pattern};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde::{Deserialize, Serialize};
 
+use crate::names::Names;
 use crate::{Family, Language, Options, article, warning};
 
 /// The groups of each domain: by domain, then by name, the paths of their
@@ -77,6 +78,7 @@ pub(crate) fn resolve<'i, F: Family>(
     family: &F,
     patterns: &Patterns,
     items: &'i [Item],
+    names: &Names,
     tags: impl Fn(&str, &Item) -> Vec<String>,
 ) -> (Groups, Vec<Diagnostic>) {
     let mut groups = Groups::default();
@@ -93,6 +95,7 @@ pub(crate) fn resolve<'i, F: Family>(
             .iter()
             .filter(|top| top.domain.as_deref() == Some(domain))
             .flat_map(Item::walk)
+            .filter(|item| names.stands_for(domain, &item.path).is_none())
         {
             match at.get(item.path.as_slice()) {
                 Some(&i) => {
@@ -134,11 +137,11 @@ pub(crate) fn resolve<'i, F: Family>(
                 continue;
             }
             let mut fitting = BTreeSet::new();
+            let others = names.of(domain, &item.path);
             for (i, pattern) in patterns.0.iter().enumerate() {
-                let fits = pattern
-                    .by_domain
-                    .iter()
-                    .any(|(d, p)| d == domain && p.matches(&item.path));
+                let fits = pattern.by_domain.iter().any(|(d, p)| {
+                    d == domain && (p.matches(&item.path) || others.iter().any(|n| p.matches(n)))
+                });
                 if fits {
                     matched[i] = true;
                     fitting.insert(pattern.group.as_str());

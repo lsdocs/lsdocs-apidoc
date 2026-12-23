@@ -5,9 +5,11 @@ mod dialects;
 mod doc_headings;
 mod doc_nodes;
 mod doc_syntax;
+mod exports;
 mod extraction;
 mod groups;
 mod placed_directives;
+mod reexports;
 
 use std::path::Path;
 
@@ -37,6 +39,9 @@ impl Language for Fake {
     }
     fn code_language(&self) -> &str {
         "text"
+    }
+    fn reexports_are_names(&self) -> bool {
+        true
     }
     fn vocabulary(&self) -> Vocabulary {
         Vocabulary {
@@ -718,7 +723,7 @@ fn declares_hooks() {
     let index = json!({"collection": {
         "name": "apidoc-fk-index",
         "shape": {"record": {"index": "any", "extracted": "any", "items": "any", "syntax": "any", "parsed": "any",
-            "groups": "any", "laid_out": "any", "owners": "any"}}
+            "groups": "any", "laid_out": "any", "owners": "any", "names": "any", "in_place": "any"}}
     }});
     let placed = json!({"collection": {
         "name": "apidoc-fk-placed",
