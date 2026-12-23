@@ -1,0 +1,378 @@
+//! The tag styles.
+#![allow(clippy::unwrap_used)]
+
+use super::super::{DocStyle, Docs, Entry, Example, parse, parse_in, take_groups};
+
+fn doxygen(text: &str) -> Docs {
+    parse(text, DocStyle::Doxygen)
+}
+
+fn jsdoc(text: &str) -> Docs {
+    parse(text, DocStyle::Jsdoc)
+}
+
+fn entry(name: Option<&str>, ty: Option<&str>, text: &str) -> Entry {
+    Entry {
+        name: name.map(str::to_owned),
+        ty: ty.map(str::to_owned),
+        text: text.to_owned(),
+        ..Entry::default()
+    }
+}
+
+fn section(title: &str, text: &str) -> (String, String) {
+    (title.to_owned(), text.to_owned())
+}
+
+#[test]
+fn doxygen_tags() {
+    for mark in ['\\', '@'] {
+        let docs = |text: &str| doxygen(&text.replace('\\', &mark.to_string()));
+        assert_eq!(
+            docs("\\param x The x.").params,
+            [entry(Some("x"), None, "The x.")]
+        );
+        assert_eq!(
+            docs("\\tparam T Type.").type_params,
+            [entry(Some("T"), None, "Type.")]
+        );
+        for name in ["return", "returns", "result"] {
+            assert_eq!(
+                docs(&format!("\\{name} The sum.")).returns,
+                Some(entry(None, None, "The sum."))
+            );
+        }
+        assert_eq!(
+            docs("\\retval 0 Fine.\n\\retval -1 Not.").return_values,
+            [
+                entry(Some("0"), None, "Fine."),
+                entry(Some("-1"), None, "Not.")
+            ]
+        );
+        for name in ["throw", "throws", "exception"] {
+            assert_eq!(
+                docs(&format!("\\{name} E On x.")).raises,
+                [entry(None, Some("E"), "On x.")]
+            );
+        }
+        for name in ["brief", "short", "details"] {
+            assert_eq!(docs(&format!("\\{name} Adds.")).body, "Adds.");
+        }
+        for (name, title) in [
+            ("note", "Note"),
+            ("warning", "Warning"),
+            ("attention", "Attention"),
+            ("remark", "Remark"),
+            ("remarks", "Remarks"),
+            ("pre", "Precondition"),
+            ("post", "Postcondition"),
+            ("invariant", "Invariant"),
+            ("todo", "Todo"),
+            ("bug", "Bug"),
+            ("test", "Test"),
+            ("author", "Author"),
+            ("authors", "Authors"),
+            ("version", "Version"),
+            ("date", "Date"),
+            ("copyright", "Copyright"),
+        ] {
+            assert_eq!(
+                docs(&format!("\\{name} Text.")).sections,
+                [section(title, "Text.")]
+            );
+        }
+        assert_eq!(
+            docs("\\par My title\nText.").sections,
+            [section("My title", "Text.")]
+        );
+        assert_eq!(docs("\\since 1.2").since.as_deref(), Some("1.2"));
+        assert_eq!(docs("\\deprecated No.").deprecated.as_deref(), Some("No."));
+        assert_eq!(docs("\\see a\n\\sa b").see_also, ["a", "b"]);
+    }
+}
+
+#[test]
+fn jsdoc_tags() {
+    for name in ["param", "arg", "argument"] {
+        assert_eq!(
+            jsdoc(&format!("@{name} {{string}} x - The x.")).params,
+            [entry(Some("x"), Some("string"), "The x.")]
+        );
+    }
+    for name in ["typeParam", "template"] {
+        assert_eq!(
+            jsdoc(&format!("@{name} T - Type.")).type_params,
+            [entry(Some("T"), None, "Type.")]
+        );
+    }
+    for name in ["property", "prop"] {
+        assert_eq!(
+            jsdoc(&format!("@{name} {{number}} a The a.")).attributes,
+            [entry(Some("a"), Some("number"), "The a.")]
+        );
+    }
+    for name in ["returns", "return"] {
+        assert_eq!(
+            jsdoc(&format!("@{name} {{Tree}} The tree.")).returns,
+            Some(entry(None, Some("Tree"), "The tree."))
+        );
+    }
+    for name in ["yields", "yield"] {
+        assert_eq!(
+            jsdoc(&format!("@{name} {{Tree}} Each.")).yields,
+            Some(entry(None, Some("Tree"), "Each."))
+        );
+    }
+    for name in ["throws", "exception"] {
+        assert_eq!(
+            jsdoc(&format!("@{name} {{E}} On x.")).raises,
+            [entry(None, Some("E"), "On x.")]
+        );
+    }
+    for name in [
+        "description",
+        "desc",
+        "summary",
+        "classdesc",
+        "file",
+        "fileoverview",
+    ] {
+        assert_eq!(jsdoc(&format!("@{name} Adds.")).body, "Adds.");
+    }
+    for (name, title) in [
+        ("remarks", "Remarks"),
+        ("todo", "Todo"),
+        ("author", "Author"),
+        ("version", "Version"),
+        ("license", "License"),
+        ("copyright", "Copyright"),
+    ] {
+        assert_eq!(
+            jsdoc(&format!("@{name} Text.")).sections,
+            [section(title, "Text.")]
+        );
+    }
+    for name in ["defaultValue", "defaultvalue", "default"] {
+        assert_eq!(
+            jsdoc(&format!("@{name} `3`")).default.as_deref(),
+            Some("`3`")
+        );
+        assert_eq!(jsdoc(&format!("@{name}")), Docs::default());
+    }
+    let docs = jsdoc("@since 1.2\n@deprecated No.\n@see a\n@see b");
+    assert_eq!(docs.since.as_deref(), Some("1.2"));
+    assert_eq!(docs.deprecated.as_deref(), Some("No."));
+    assert_eq!(docs.see_also, ["a", "b"]);
+    assert_eq!(jsdoc("@privateRemarks Secret.\n\nMore."), Docs::default());
+}
+
+/// Tags saying what an item is show nothing. The text after their line is
+/// not theirs.
+#[test]
+fn jsdoc_modifiers() {
+    for name in "public protected private internal package hidden ignore access alpha beta \
+                 experimental readonly override virtual sealed abstract static async generator \
+                 eventProperty decorator function func method class constructor interface enum \
+                 namespace module packageDocumentation constant const member var type typedef \
+                 callback name memberof exports global inner instance kind"
+        .split_whitespace()
+    {
+        assert_eq!(jsdoc(&format!("@{name}")), Docs::default(), "{name}");
+        assert_eq!(jsdoc(&format!("@{name} {{x}} y")), Docs::default());
+    }
+    assert_eq!(jsdoc("@internal\nAdds.").body, "Adds.");
+    assert_eq!(jsdoc("@param x X.\n@async\n\nMore.").body, "More.");
+    assert_eq!(jsdoc("@type {{\n  a: string,\n}}\nText.").body, "Text.");
+}
+
+#[test]
+fn where_a_tags_text_ends() {
+    let text = "@note a\nstill a\n\nb\n\n@version c";
+    let docs = doxygen(text);
+    assert_eq!(
+        docs.sections,
+        [section("Note", "a\nstill a"), section("Version", "c")]
+    );
+    assert_eq!(docs.body, "b");
+    let docs = jsdoc("@remarks a\n\nb\n@version c");
+    assert_eq!(
+        docs.sections,
+        [section("Remarks", "a\n\nb"), section("Version", "c")]
+    );
+    assert_eq!(docs.body, "");
+}
+
+#[test]
+fn unknown_tags() {
+    let docs = doxygen("\\param a A.\n\\foo x\n\nText.\n\\bar y");
+    assert_eq!(docs.params, [entry(Some("a"), None, "A.\n\\foo x")]);
+    assert_eq!(docs.body, "Text.\n\\bar y");
+    let docs = jsdoc("@param a A.\n@foo x");
+    assert_eq!(docs.params, [entry(Some("a"), None, "A.")]);
+    assert_eq!(docs.sections, [section("foo", "x")]);
+    assert_eq!(doxygen("@example a.cpp").body, "@example a.cpp");
+}
+
+#[test]
+fn blank_lines_in_code_end_nothing() {
+    for (open, close) in [
+        ("```", "```"),
+        ("~~~c", "~~~"),
+        ("\\code{.c}", "\\endcode"),
+        ("@code", "@endcode"),
+        ("\\verbatim", "\\endverbatim"),
+    ] {
+        let code = format!("{open}\na\n\n@note b\n{close}");
+        let docs = doxygen(&format!("\\param x X:\n{code}\nmore\n\nBody."));
+        assert_eq!(
+            docs.params,
+            [entry(Some("x"), None, &format!("X:\n{code}\nmore"))]
+        );
+        assert_eq!(docs.body, "Body.");
+        assert!(docs.sections.is_empty());
+        // On the tag's own line.
+        let docs = doxygen(&format!("\\return {code}\n\nBody."));
+        assert_eq!(docs.returns.unwrap().text, code);
+    }
+    let docs = doxygen("\\note \\code a \\endcode\n\nBody.");
+    assert_eq!(docs.body, "Body.");
+}
+
+#[test]
+fn tags_in_code_are_text() {
+    let fenced = "Text.\n\n```\n@param x\n@group y\n```";
+    for style in [DocStyle::Doxygen, DocStyle::Jsdoc] {
+        assert_eq!(parse(fenced, style).body, fenced);
+        assert!(take_groups(fenced, style, true).1.is_empty());
+    }
+    let code = "Text.\n\n\\code\n@param x\n@group y\n\\endcode\n\n@group z";
+    let (rest, names) = take_groups(code, DocStyle::Doxygen, true);
+    assert_eq!(names, ["z"]);
+    assert_eq!(doxygen(&rest).params, []);
+    // `\code` is no markup in JSDoc.
+    assert_eq!(take_groups(code, DocStyle::Jsdoc, true).1, ["y", "z"]);
+}
+
+/// In reStructuredText `~~~` underlines a heading.
+#[test]
+fn markup_without_fences() {
+    let docs = parse_in(
+        "Details\n~~~~~~~\n\nText.\n\n\\param x X.",
+        DocStyle::Doxygen,
+        false,
+    );
+    assert_eq!(docs.params, [entry(Some("x"), None, "X.")]);
+}
+
+#[test]
+fn par_without_a_title() {
+    let docs = doxygen("\\note a\n\\par\nb\n\nc\n\\par\nd");
+    assert_eq!(docs.sections, [section("Note", "a\n\nb")]);
+    assert_eq!(docs.body, "c\n\nd");
+}
+
+#[test]
+fn examples() {
+    let example = |title: Option<&str>, text: &str, code| Example {
+        title: title.map(str::to_owned),
+        text: text.to_owned(),
+        code,
+    };
+    for (text, found) in [
+        (
+            "Adding\nDo:\n```ts\nf()\n```",
+            example(Some("Adding"), "Do:\n```ts\nf()\n```", false),
+        ),
+        ("\n```ts\nf()\n```", example(None, "```ts\nf()\n```", false)),
+        (
+            "<caption>Adding</caption>\n```ts\nf()\n```",
+            example(Some("Adding"), "```ts\nf()\n```", false),
+        ),
+        ("\n  f()\n\n    g()", example(None, "f()\n\n  g()", true)),
+        ("f()\ng()", example(None, "f()\ng()", true)),
+        (
+            "<caption>Adding</caption>\nf()",
+            example(Some("Adding"), "f()", true),
+        ),
+        ("```ts\nf()\n```", example(None, "```ts\nf()\n```", false)),
+    ] {
+        assert_eq!(jsdoc(&format!("@example {text}")).examples, [found]);
+    }
+    assert!(jsdoc("@example").examples.is_empty());
+}
+
+#[test]
+fn parameters() {
+    let direction = |text: &str| doxygen(&format!("\\param{text} buf The buffer.")).params;
+    for (written, shown) in [
+        ("[in]", "in"),
+        ("[out]", "out"),
+        ("[in,out]", "in, out"),
+        ("[in, out]", "in, out"),
+        (" [out,in]", "in, out"),
+    ] {
+        assert_eq!(
+            direction(written),
+            [Entry {
+                direction: Some(shown.into()),
+                ..entry(Some("buf"), None, "The buffer.")
+            }]
+        );
+    }
+    assert_eq!(
+        doxygen("\\param a,b Both.").params,
+        [entry(Some("a,b"), None, "Both.")]
+    );
+    let one = |text: &str| jsdoc(&format!("@param {text}")).params.remove(0);
+    let optional = |e: Entry, default: Option<&str>| Entry {
+        optional: true,
+        default: default.map(str::to_owned),
+        ..e
+    };
+    assert_eq!(
+        one("[name] N."),
+        optional(entry(Some("name"), None, "N."), None)
+    );
+    assert_eq!(
+        one("{string} [name=a b] - N."),
+        optional(entry(Some("name"), Some("string"), "N."), Some("a b"))
+    );
+    assert_eq!(
+        one("[list=[1, 2]] N."),
+        optional(entry(Some("list"), None, "N."), Some("[1, 2]"))
+    );
+    assert_eq!(
+        one("{string=} name N."),
+        optional(entry(Some("name"), Some("string"), "N."), None)
+    );
+    assert_eq!(
+        one("{{a: string}} o O."),
+        entry(Some("o"), Some("{a: string}"), "O.")
+    );
+    assert_eq!(one("x -\n  The x."), entry(Some("x"), None, "The x."));
+    // Unclosed: as written.
+    assert_eq!(one("{string x"), entry(Some("{string"), None, "x"));
+}
+
+#[test]
+fn at_signs_that_are_no_tags() {
+    let text = "Uses\n@angular/core and\nme@example.com\n@Injectable() too.\n{@link x} is.";
+    assert_eq!(jsdoc(text).body, text);
+}
+
+#[test]
+fn body_parts() {
+    let docs = doxygen("\\brief A.\nmore\n\\param x X.\n\nB.\n\nC.\n\\note n\n\nD.");
+    assert_eq!(docs.body, "A.\nmore\n\nB.\n\nC.\n\nD.");
+    assert_eq!(docs.body_parts, ["A.\nmore", "B.\n\nC.", "D."]);
+    // One part is the body.
+    assert!(doxygen("A.\n\nB.").body_parts.is_empty());
+}
+
+#[test]
+fn presets() {
+    assert_eq!(DocStyle::Doxygen.dialect_preset(), Some("doxygen"));
+    assert_eq!(DocStyle::Jsdoc.dialect_preset(), Some("jsdoc"));
+    assert_eq!(DocStyle::Google.dialect_preset(), None);
+    assert!(serde_json::from_str::<DocStyle>("\"tags\"").is_err());
+}

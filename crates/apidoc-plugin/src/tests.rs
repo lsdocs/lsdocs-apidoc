@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod dialects;
 mod doc_headings;
 mod doc_nodes;
 mod doc_syntax;
