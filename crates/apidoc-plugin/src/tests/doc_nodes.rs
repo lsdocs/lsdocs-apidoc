@@ -145,3 +145,51 @@ async fn diagnostic_after_a_token_points_into_the_source() {
     // `:` after `see`, 8 bytes into ` and see:...`, which starts at 118.
     assert_eq!(found[0].2, 118 + 8);
 }
+
+#[tokio::test]
+async fn language_adjusts_parsed_code_blocks() {
+    let docs = format!(
+        "```sample\na\n```\n\n- One:\n\n  ```sample\n  b\n  ```\n\n```sh\nc\n```\n\n{}",
+        placeholder(0)
+    );
+    let recorded = json!([{
+        "node": {"kind": "code-block", "language": "sample", "code": "d"},
+        "original": "d",
+    }]);
+    let out = build(
+        &[("guide.md", PLACE)],
+        json!({"items": items_with(&docs, recorded)}),
+    )
+    .await;
+    let f = block(&out[0].0, "fk.pkg.f");
+    let languages: Vec<&str> = f
+        .descendants()
+        .filter_map(|n| match n {
+            Node::CodeBlock(c) => c.language.as_deref(),
+            _ => None,
+        })
+        .collect();
+    // The signature's, the parsed ones', and the recorded one's.
+    assert_eq!(languages, ["text", "fake", "fake", "sh", "sample"]);
+}
+
+#[tokio::test]
+async fn tokens_in_verbatim_text_are_restored() {
+    let token = placeholder(0);
+    let docs = format!(
+        "`{token}`\n\n```sh\n{token}\n```\n\n```{{nope}} {token}\n:option: {token}\n\n{token}\n```\n"
+    );
+    let nodes = json!([{
+        "node": {"kind": "role", "domain": "fk", "role": "func", "target": "helper"},
+        "original": "[`helper`]",
+    }]);
+    let out = build(
+        &[("guide.md", PLACE)],
+        json!({"items": items_with(&docs, nodes)}),
+    )
+    .await;
+    let shown = serde_json::to_string(block(&out[0].0, "fk.pkg.f")).unwrap();
+    assert!(!shown.contains('\u{E000}'), "{shown}");
+    // The span, the fence, and the directive's argument, option and content.
+    assert_eq!(shown.matches("[`helper`]").count(), 5, "{shown}");
+}

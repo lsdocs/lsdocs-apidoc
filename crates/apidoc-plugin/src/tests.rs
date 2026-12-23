@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod doc_headings;
 mod doc_nodes;
 mod doc_syntax;
 mod extraction;
@@ -59,6 +60,11 @@ impl Language for Fake {
                 RoleDecl::new("obj", &[]),
             ],
             ..Vocabulary::default()
+        }
+    }
+    fn code_block(&self, block: &mut lsdocs_plugin_sdk::doctree::CodeBlock) {
+        if block.language.as_deref() == Some("sample") {
+            block.language = Some("fake".into());
         }
     }
     fn extract(&self, options: &Value, _root: &Path, _run: &Run) -> Result<Extracted, String> {

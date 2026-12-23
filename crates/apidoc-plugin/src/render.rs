@@ -223,7 +223,9 @@ impl<'a, L: Language> Renderer<'a, L> {
                             self.warn(format!("in a doc comment: {}", d.message));
                         }
                     }
-                    result.document.children
+                    let mut nodes = result.document.children;
+                    self.code_blocks(&mut nodes);
+                    nodes
                 }
                 Err(e) => {
                     self.warn(format!("cannot parse a doc comment: {e}"));
@@ -236,6 +238,17 @@ impl<'a, L: Language> Renderer<'a, L> {
             parsed.insert(key, nodes);
         }
         parsed
+    }
+
+    /// Lets the language adjust the code blocks in `nodes`.
+    fn code_blocks(&self, nodes: &mut [Node]) {
+        for node in nodes {
+            if let Node::CodeBlock(block) = node {
+                self.language.code_block(block);
+            } else if let Some(children) = node.children_mut() {
+                self.code_blocks(children);
+            }
+        }
     }
 
     /// `item` for a hand-written page (`<domain>:auto`): a block with its
@@ -462,8 +475,9 @@ pub(crate) fn placed_items(item: &Item, members: bool) -> Vec<&Item> {
 /// `docs_nodes` records for it: a reference becomes the role node a
 /// written role is (resolved later as one), and the others their doctree
 /// nodes. A block alone in a paragraph replaces the paragraph; one inside
-/// a sentence is shown as written, with a warning. A token whose index has
-/// no node stays as it is.
+/// a sentence is shown as written, with a warning. So is one in verbatim
+/// text (code, math, a directive's argument), without a warning. A token
+/// whose index has no node stays as it is.
 pub(crate) fn put_nodes(
     nodes: Vec<Node>,
     docs_nodes: &[RecordedNode],
@@ -486,6 +500,7 @@ fn put(nodes: Vec<Node>, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>)
             put_down.extend(split_text(&t.value, docs_nodes, out));
             continue;
         }
+        restore_verbatim(&mut node, docs_nodes);
         if let Some(children) = node.children_mut() {
             let taken = std::mem::take(children);
             *children = put(taken, docs_nodes, out);
@@ -493,6 +508,54 @@ fn put(nodes: Vec<Node>, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>)
         put_down.push(node);
     }
     put_down
+}
+
+/// Puts what the doc comment had back at the tokens in `node`'s verbatim
+/// text, which no parser reads.
+fn restore_verbatim(node: &mut Node, docs_nodes: &[RecordedNode]) {
+    let restore = |text: &mut String| {
+        if text.contains('\u{E000}') {
+            *text = as_written(text, docs_nodes);
+        }
+    };
+    match node {
+        Node::CodeBlock(n) => restore(&mut n.value),
+        Node::InlineCode(n) => restore(&mut n.value),
+        Node::Raw(n) => restore(&mut n.value),
+        Node::Math(n) => restore(&mut n.value),
+        Node::Directive(n) => {
+            n.argument.iter_mut().for_each(restore);
+            n.content.iter_mut().for_each(restore);
+            for value in n.options.values_mut() {
+                if let serde_json::Value::String(text) = value {
+                    restore(text);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `text` with each token replaced by what the doc comment had there.
+fn as_written(text: &str, docs_nodes: &[RecordedNode]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\u{E000}') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (shown, len) = match token_at(rest).and_then(|(i, len)| Some((docs_nodes.get(i)?, len)))
+        {
+            Some((recorded, len)) => (recorded.original.as_str(), len),
+            None => {
+                let len = '\u{E000}'.len_utf8();
+                (&rest[..len], len)
+            }
+        };
+        out.push_str(shown);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The index of the token at the start of `text`, and its length.
