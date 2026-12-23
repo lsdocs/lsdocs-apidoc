@@ -153,7 +153,12 @@ impl<'a, L: Language> Renderer<'a, L> {
     /// `item`'s doc comment without its group tags, and their groups.
     fn text(&self, item: &Item) -> Option<(String, Vec<String>)> {
         let docs = item.docs.as_deref()?;
-        Some(docstring::take_groups(docs, self.syntax_of(item).style))
+        let syntax = self.syntax_of(item);
+        Some(docstring::take_groups(
+            docs,
+            syntax.style,
+            syntax.format != "rst",
+        ))
     }
 
     /// What `item`'s doc comment and its extractor say; `None` for
@@ -162,7 +167,22 @@ impl<'a, L: Language> Renderer<'a, L> {
         let written = self
             .text(item)
             .filter(|(d, _)| !d.trim().is_empty())
-            .map(|(d, _)| docstring::parse(&d, self.syntax_of(item).style));
+            .map(|(d, _)| {
+                // A tag's line is empty for the parser, not spaces the
+                // author could be told to remove.
+                let lines: Vec<&str> = d
+                    .split('\n')
+                    .zip(item.docs.as_deref().unwrap_or_default().split('\n'))
+                    .map(|(line, was)| {
+                        if line.trim().is_empty() && !was.trim().is_empty() {
+                            ""
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                docstring::parse(&lines.join("\n"), self.syntax_of(item).style)
+            });
         if written.is_none() && item.deprecated.is_none() && item.sections.is_empty() {
             return None;
         }
@@ -446,10 +466,9 @@ impl<'a, L: Language> Renderer<'a, L> {
             &item.path,
             &mut problems,
         );
-        self.diagnostics
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(problems);
+        for problem in problems {
+            self.push(problem);
+        }
         out
     }
 }

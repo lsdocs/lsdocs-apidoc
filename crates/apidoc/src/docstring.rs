@@ -110,8 +110,9 @@ pub fn parse(text: &str, style: DocStyle) -> Docs {
 /// A tag is alone on its line. It is `:group: name` on an unindented line,
 /// and in the style [`DocStyle::Tags`] `@group name` or `\group name`, or
 /// `@ingroup a b` or `\ingroup a b` for several groups. One in a fenced
-/// code block is text.
-pub fn take_groups(text: &str, style: DocStyle) -> (String, Vec<String>) {
+/// code block is text; `fences` is whether the markup has those (in
+/// reStructuredText, `~~~` underlines a heading).
+pub fn take_groups(text: &str, style: DocStyle, fences: bool) -> (String, Vec<String>) {
     let shared = shared_indent(text);
     let mut out = String::with_capacity(text.len());
     let mut names: Vec<String> = Vec::new();
@@ -127,7 +128,7 @@ pub fn take_groups(text: &str, style: DocStyle) -> (String, Vec<String>) {
                 None
             }
             None => {
-                open = fence(trimmed);
+                open = if fences { fence(trimmed) } else { None };
                 let indent = content.len() - trimmed.len();
                 let unindented = i == 0 || indent <= shared;
                 (style == DocStyle::Tags || unindented)
@@ -766,7 +767,9 @@ pub fn fence(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
     let c = trimmed.chars().next().filter(|&c| c == '`' || c == '~')?;
     let len = trimmed.chars().take_while(|&x| x == c).count();
-    (len >= 3).then_some((c, len))
+    // Backticks closed on the line are inline code.
+    let inline = c == '`' && trimmed[len..].contains('`');
+    (len >= 3 && !inline).then_some((c, len))
 }
 
 /// Whether `line`, a fence line, closes a block `open` opened.
@@ -933,7 +936,7 @@ mod tests {
 
     #[test]
     fn group_tags_by_style() {
-        let names = |t: &str, s| take_groups(t, s).1;
+        let names = |t: &str, s| take_groups(t, s, true).1;
         for style in [
             DocStyle::Plain,
             DocStyle::Sphinx,
@@ -962,14 +965,26 @@ mod tests {
         let text =
             "Text.\n\n```\n:group: x\n@group y\n```\n\n- Item:\n\n  ~~~\n  @group z\n  ~~~\n";
         for style in [DocStyle::Plain, DocStyle::Tags] {
-            assert_eq!(take_groups(text, style), (text.to_owned(), Vec::new()));
+            assert_eq!(
+                take_groups(text, style, true),
+                (text.to_owned(), Vec::new())
+            );
         }
+    }
+
+    #[test]
+    fn headings_without_fences_hide_no_tag() {
+        let text = "Draw.\n\nDetails\n~~~~~~~\n\nText.\n\n:group: units";
+        assert_eq!(take_groups(text, DocStyle::Sphinx, false).1, ["units"]);
+        // Inline code in three backticks opens no block.
+        let text = "```x``` is.\n\n:group: units";
+        assert_eq!(take_groups(text, DocStyle::Plain, true).1, ["units"]);
     }
 
     #[test]
     fn tag_without_a_name_is_removed() {
         for (text, style) in [(":group:", DocStyle::Plain), ("@group", DocStyle::Tags)] {
-            let (rest, names) = take_groups(text, style);
+            let (rest, names) = take_groups(text, style, true);
             assert!(rest.trim().is_empty() && names.is_empty(), "{rest:?}");
         }
     }
@@ -977,7 +992,7 @@ mod tests {
     #[test]
     fn blanked_tags_keep_offsets() {
         let text = "One.\n\n:group: caf\u{e9}\n\nTwo.";
-        let (rest, _) = take_groups(text, DocStyle::Plain);
+        let (rest, _) = take_groups(text, DocStyle::Plain, true);
         assert_eq!(rest.len(), text.len());
         let at = u32::try_from(text.find("Two").unwrap()).unwrap();
         let end = u32::try_from(text.len()).unwrap();
@@ -992,7 +1007,11 @@ mod tests {
 
     #[test]
     fn fields_around_a_tag() {
-        let (rest, names) = take_groups(":param a: A.\n:group: x\n:param b: B.", DocStyle::Sphinx);
+        let (rest, names) = take_groups(
+            ":param a: A.\n:group: x\n:param b: B.",
+            DocStyle::Sphinx,
+            true,
+        );
         assert_eq!(names, ["x"]);
         let docs = parse(&rest, DocStyle::Sphinx);
         assert_eq!(

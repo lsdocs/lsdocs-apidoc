@@ -64,10 +64,10 @@ pub(crate) fn listed<'i>(
     domain: &str,
     laid_out: &LaidOut,
 ) -> impl Iterator<Item = &'i Item> {
-    let out: Vec<Vec<String>> = laid_out
+    let out: BTreeSet<Vec<String>> = laid_out
         .0
         .get(&(domain.to_owned(), item.path.clone()))
-        .cloned()
+        .map(|paths| paths.iter().cloned().collect())
         .unwrap_or_default();
     item.members
         .iter()
@@ -110,17 +110,27 @@ pub(crate) fn resolve<'s>(
         .map(|item| vec![item]);
     }
     let paths = state.groups.0.paths(domain, &placement.name);
-    let items: Vec<&Item> = match &placement.within {
+    if paths.is_empty() {
+        return Err(AutoMiss::EmptyGroup);
+    }
+    // The last item of a path, as `State::item` finds it.
+    let by_path: BTreeMap<&[String], &Item> = match &placement.within {
         // In a doc comment: the members of its item.
-        Some(within) => {
-            let members = state.item(domain, within).map_or(&[][..], |i| &i.members);
-            paths
-                .iter()
-                .filter_map(|p| members.iter().rfind(|m| m.path == *p))
-                .collect()
-        }
-        None => paths.iter().filter_map(|p| state.item(domain, p)).collect(),
+        Some(within) => state
+            .item(domain, within)
+            .into_iter()
+            .flat_map(|i| &i.members)
+            .map(|m| (m.path.as_slice(), m))
+            .collect(),
+        None => state
+            .items_of(domain)
+            .map(|i| (i.path.as_slice(), i))
+            .collect(),
     };
+    let items: Vec<&Item> = paths
+        .iter()
+        .filter_map(|p| by_path.get(p.as_slice()).copied())
+        .collect();
     // An item another one of them shows is not placed again.
     let inside: BTreeSet<&[String]> = if placement.members {
         let whole = LaidOut::default();

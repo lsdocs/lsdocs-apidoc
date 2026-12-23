@@ -554,3 +554,112 @@ async fn references_work_in_every_showing() {
         ["f() -> z.md#fk.pkg.f", "h() -> z.md#fk.pkg.h"]
     );
 }
+
+// -- Markup --------------------------------------------------------------------
+
+#[tokio::test]
+async fn tags_after_a_heading_in_restructuredtext() {
+    let docs = "Draw.\n\nDetails\n~~~~~~~\n\nText.\n\n:group: units";
+    let out = build_run(
+        &[("a.md", &group("units"))],
+        json!({"items": [module(&["pkg"], "", vec![function(&["pkg", "f"], docs)])], "doc_format": "rst"}),
+    )
+    .await;
+    assert_eq!(shown(page(&out, "a.md")), ["pkg.f"]);
+    assert!(!plain_text(&page(&out, "a.md").children).contains("units"));
+}
+
+/// What stands in for a tag is not taken for the author's whitespace, and
+/// what follows it is still found in the source.
+#[tokio::test]
+async fn removed_tags_bring_no_findings() {
+    let docs = "One.\n:group: units\nUse see:fk:func:`f` here.";
+    let items = json!([{
+        "kind": "module", "path": ["pkg"],
+        "members": [{
+            "kind": "function", "path": ["pkg", "f"], "docs": docs,
+            "docs_map": lsdocs_apidoc::docs_map_of_lines(docs, &[100, 200, 300]),
+            "location": {"file": "src/pkg.fk", "line": 1},
+        }],
+    }]);
+    let out = build_run(
+        &[("a.md", &group("units"))],
+        json!({"items": items, "doc_format": "rst"}),
+    )
+    .await;
+    let found = super::lint(&out);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (found[0].0.as_str(), found[0].2),
+        ("role-glued-to-text", 307)
+    );
+}
+
+// -- Cycles --------------------------------------------------------------------
+
+/// Whether links to every indexed item find it on its page.
+fn assert_targets_exist(out: &TestRun) {
+    for (name, source, anchor) in link_targets(out) {
+        let found = ids(page(out, &source))
+            .iter()
+            .filter(|i| **i == anchor)
+            .count();
+        assert_eq!(found, 1, "{name}: {source}#{anchor}");
+    }
+}
+
+#[tokio::test]
+async fn items_in_a_cycle_have_their_targets() {
+    let bare = "```{fk:auto-module} pkg\n:no-members:\n```\n";
+    let items = json!([module(
+        &["pkg"],
+        "```{fk:auto-function} pkg.f\n```\n",
+        vec![
+            function(&["pkg", "f"], "```{fk:auto-module} pkg\n```\n"),
+            function(&["pkg", "g"], "G."),
+        ]
+    )]);
+    let out = build_run(&[("a.md", bare)], json!({"items": items})).await;
+    assert_eq!(shown(page(&out, "a.md")), ["pkg", "pkg.f"]);
+    assert_targets_exist(&out);
+    // `f` on its own shows the module, with `g`.
+    let named = "```{fk:auto-function} pkg.f\n```\n";
+    for pages in [format!("{bare}\n{named}"), format!("{named}\n{bare}")] {
+        let out = build_run(&[("a.md", &pages)], json!({"items": items})).await;
+        assert!(shown(page(&out, "a.md")).contains(&"pkg.g".to_owned()));
+        assert_targets_exist(&out);
+        assert_eq!(target_page(&out, "pkg.g"), "a.md");
+    }
+}
+
+#[tokio::test]
+async fn cycles_across_domains_have_their_targets() {
+    let items = json!([
+        {"kind": "module", "path": ["lib"], "domain": "c", "construct": "header", "members": [
+            {"kind": "function", "path": ["add"], "docs": "```{tl:auto-module} app\n```\n"},
+        ]},
+        {"kind": "module", "path": ["app"], "domain": "tl", "members": [
+            {"kind": "class", "path": ["app", "K"], "docs": "```{c:auto-function} add\n```\n"},
+            {"kind": "class", "path": ["app", "L"], "docs": "```{tl:auto-module} app\n```\n"},
+        ]},
+    ]);
+    for md in [
+        "```{c:auto-function} add\n```\n",
+        "```{tl:auto-class} app.L\n```\n",
+    ] {
+        let out = build_family(&[("a.md", md)], json!({"items": items})).await;
+        assert_targets_exist(&out);
+    }
+}
+
+#[tokio::test]
+async fn warnings_of_a_comment_are_given_once_a_page() {
+    let docs = ":group: g\n\n```{fk:auto-group} none\n```\n";
+    let items = json!([module(&["pkg"], "", vec![function(&["pkg", "f"], docs)])]);
+    let md = format!("{}\n{}", group("g"), group("g"));
+    let out = build_run(&[("a.md", &md)], json!({"items": items})).await;
+    assert_eq!(
+        warnings(&out),
+        ["fk:auto-group: no item in group `none` among the members of `pkg.f`"]
+    );
+}
