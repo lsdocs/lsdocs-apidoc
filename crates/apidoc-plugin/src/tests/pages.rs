@@ -393,3 +393,69 @@ async fn names_as_written() {
         assert_eq!(link, Some(("__init__".to_owned(), url)));
     }
 }
+
+/// A name for an item that is on no page shows it.
+#[tokio::test]
+async fn reexport_of_what_has_no_page() {
+    let items = json!([
+        {"kind": "module", "path": ["geo"], "members": [
+            {"kind": {"other": "re-export"}, "path": ["geo", "Round"], "reexport_of": ["geo", "shapes", "Circle"]},
+            {"kind": "module", "path": ["geo", "shapes"], "members": [
+                {"kind": "class", "path": ["geo", "shapes", "Circle"], "members": [
+                    {"kind": "method", "path": ["geo", "shapes", "Circle", "area"]},
+                ]},
+            ]},
+        ]},
+    ]);
+    for markup in ["md", "rst"] {
+        for split in ["class", "item"] {
+            let pages = json!({
+                "root": "api", "split": split, "markup": markup, "exclude": ["geo.shapes"],
+            });
+            let docs = clean(build(&[], items.clone(), pages).await);
+            let geo = page(&docs, &format!("api/geo/index.{markup}"));
+            assert_eq!(
+                shown(geo),
+                ["geo", "geo.shapes.Circle", "geo.shapes.Circle.area"]
+            );
+            let links = links(&geo.children);
+            assert!(
+                links.contains(&"Round -> #fk.geo.shapes.Circle".to_owned()),
+                "{links:?}"
+            );
+        }
+    }
+}
+
+/// Such as C++'s `operator new`.
+#[tokio::test]
+async fn name_with_a_space() {
+    let items = json!([
+        {"kind": "module", "path": ["pkg"], "members": [
+            {"kind": "function", "path": ["pkg", "operator new"]},
+        ]},
+    ]);
+    for markup in ["md", "rst"] {
+        let pages = json!({"root": "api", "split": "item", "markup": markup});
+        let docs = clean(build(&[], items.clone(), pages).await);
+        let source = format!("api/pkg/operator-new.{markup}");
+        assert_eq!(shown(page(&docs, &source)), ["pkg.operator new"]);
+    }
+}
+
+/// The key an author's page may have too.
+#[tokio::test]
+async fn generated_is_nothing_without_a_root() {
+    let place = "```{fk:auto-class} pkg.C\n```\n";
+    let marked = format!("---\ngenerated: true\n---\n{place}");
+    let run = build(&[("x.md", &marked), ("y.md", place)], pkg(), json!({})).await;
+    let messages: Vec<&str> = run
+        .project_diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        ["`fk:auto-class`: `pkg.C` is already placed on `x.md`"]
+    );
+}

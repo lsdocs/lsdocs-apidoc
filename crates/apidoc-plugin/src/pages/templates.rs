@@ -285,6 +285,12 @@ fn auto(markup: Markup, item: &Value, options: &Kwargs) -> Result<String, Error>
     let Some(data) = value.model.items.get(value.at) else {
         return Err(wrong("`auto`: no such item"));
     };
+    if data.directive.is_none() && data.is_reexport {
+        return Err(wrong(format!(
+            "`auto`: `{}` is a re-export of what is not among the extracted items",
+            data.qualified
+        )));
+    }
     let Some(directive) = &data.directive else {
         return Err(wrong(format!(
             "`auto`: `{}` is {} {}, which has no auto directive; place its `members`",
@@ -312,12 +318,12 @@ fn auto(markup: Markup, item: &Value, options: &Kwargs) -> Result<String, Error>
     options.assert_all_used()?;
     Ok(match markup {
         Markup::Md => {
-            lines.insert(0, format!("```{{{directive}}} {}", data.qualified));
+            lines.insert(0, format!("```{{{directive}}} {}", data.placed));
             lines.push("```".to_owned());
             lines.join("\n")
         }
         Markup::Rst => {
-            lines.insert(0, format!(".. {directive}:: {}", data.qualified));
+            lines.insert(0, format!(".. {directive}:: {}", data.placed));
             lines.join("\n   ")
         }
     })

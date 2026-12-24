@@ -158,6 +158,15 @@ impl<'i> Layout<'_, 'i> {
     ) {
         let items: Vec<&Item> = items
             .into_iter()
+            .flat_map(|item| {
+                // The namespaces of an excluded header are not its own.
+                let hidden = self.is_header(item) && self.excluded(item);
+                let inner = item.members.iter().filter(|m| self.is_module(m));
+                std::iter::once(item).chain(inner.filter(move |_| hidden))
+            })
+            .collect();
+        let items: Vec<&Item> = items
+            .into_iter()
             .filter(|item| {
                 let key = self.prepared.anchors.key(self.domain, item);
                 self.has_page(item, parent) && self.seen.insert(key)
@@ -179,15 +188,14 @@ impl<'i> Layout<'_, 'i> {
                 .flat_map(|part| part.split('/'))
                 .filter(|part| !part.is_empty())
                 .collect();
-            let construct = self.construct(item);
             let mut at = from.to_owned();
-            for (i, part) in parts.iter().enumerate() {
-                let what = if i + 1 == parts.len() {
-                    construct.as_str()
-                } else {
-                    "module"
-                };
-                at = join(&at, &self.names.directory(&at, part, what));
+            if let Some((last, above)) = parts.split_last() {
+                for part in above {
+                    at = join(&at, &self.names.directory(&at, part, "module"));
+                }
+                let construct = self.construct(item);
+                let whole = self.is_whole(item, parent);
+                at = join(&at, &self.names.home(&at, last, &construct, whole));
             }
             dirs.push((item, at));
         }
@@ -207,11 +215,7 @@ impl<'i> Layout<'_, 'i> {
                 .members
                 .iter()
                 .partition(|m| !(header && self.is_module(m)));
-            let whole = !header
-                || !inner.is_empty()
-                || beside.iter().any(|m| !self.has_page(m, parent))
-                || item.members.is_empty();
-            if whole {
+            if self.is_whole(item, parent) {
                 let kind = if header {
                     PageKind::Header
                 } else {
@@ -228,6 +232,17 @@ impl<'i> Layout<'_, 'i> {
                 self.members(parent, top, top, &[], beside);
             }
         }
+    }
+
+    /// Whether the module or header `item` has a page, not only those for
+    /// the namespaces a header opens.
+    fn is_whole(&self, item: &Item, parent: usize) -> bool {
+        !self.is_header(item)
+            || item.members.is_empty()
+            || item
+                .members
+                .iter()
+                .any(|m| !self.is_module(m) || !self.has_page(m, parent))
     }
 
     fn page(&self, kind: PageKind, item: &'i Item) -> Page<'i> {
@@ -295,6 +310,8 @@ struct FileNames {
     taken: BTreeMap<String, BTreeSet<String>>,
     /// The name each part of a module's path has in a directory.
     directories: BTreeMap<(String, String), String>,
+    /// The directories that are a module's, which has their index page.
+    homes: BTreeSet<(String, String)>,
 }
 
 impl FileNames {
@@ -306,6 +323,18 @@ impl FileNames {
         }
         let name = self.file(dir, part, what);
         self.directories.insert(key, name.clone());
+        name
+    }
+
+    /// The directory in `dir` of the module, a `what`, whose path ends in
+    /// `part`: another, if that is the home of a module of the same parts.
+    /// It is the module's home if it `has_page`.
+    fn home(&mut self, dir: &str, part: &str, what: &str, has_page: bool) -> String {
+        let mut name = self.directory(dir, part, what);
+        if has_page && !self.homes.insert((dir.to_owned(), name.clone())) {
+            name = self.file(dir, part, what);
+            self.homes.insert((dir.to_owned(), name.clone()));
+        }
         name
     }
 

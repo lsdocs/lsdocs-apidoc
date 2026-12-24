@@ -329,3 +329,85 @@ fn extraction_is_the_same() {
     );
     assert_ne!(key(&without), key(&json!({"paths": ["b"]})));
 }
+
+/// Two modules whose paths have the same parts: each has a directory, and
+/// what is below it is there.
+#[test]
+fn modules_whose_paths_are_one_directory() {
+    let items = json!([
+        {"kind": "module", "path": ["geo"], "members": [
+            {"kind": "namespace", "path": ["geo", "shapes"], "members": [
+                {"kind": "namespace", "path": ["geo", "shapes", "in"]},
+            ]},
+        ]},
+        {"kind": "module", "path": ["geo/shapes"], "members": [
+            {"kind": "namespace", "path": ["geo/shapes", "in"]},
+        ]},
+    ]);
+    assert_eq!(
+        stems(&items, &json!({})),
+        [
+            "api/index",
+            "api/geo/index",
+            "api/geo/shapes-namespace/index",
+            "api/geo/shapes-namespace/in/index",
+            "api/geo/shapes/index",
+            "api/geo/shapes/in/index",
+        ]
+    );
+    let header = |members: Value| {
+        json!([
+            {"kind": "module", "construct": "header", "path": ["geo"], "domain": "c", "members": members},
+        ])
+    };
+    let namespace = json!({"kind": "namespace", "path": ["geo"]});
+    let of = |members| laid_out(TestFamily, &header(members), &json!({}), false, all_stems).0;
+    assert_eq!(
+        of(json!([{"kind": "function", "path": ["f"]}, namespace])),
+        [
+            "api/index",
+            "api/c/index",
+            "api/c/geo/index",
+            "api/c/geo-namespace/index"
+        ]
+    );
+    // The header has no page.
+    assert_eq!(
+        of(json!([namespace])),
+        ["api/index", "api/c/index", "api/c/geo/index"]
+    );
+}
+
+/// The namespaces a header opens are not the header's: others open them.
+#[test]
+fn namespaces_of_an_excluded_header() {
+    let items = json!([
+        {"kind": "module", "construct": "header", "path": ["geo/a.h"], "domain": "c", "members": [
+            {"kind": "function", "path": ["f"]},
+            {"kind": "namespace", "path": ["geo"], "members": [
+                {"kind": "function", "path": ["geo", "area"]},
+            ]},
+            {"kind": "namespace", "path": ["io"]},
+        ]},
+        {"kind": "module", "construct": "header", "path": ["geo/b.h"], "domain": "c", "members": [
+            {"kind": "function", "path": ["g"]},
+        ]},
+    ]);
+    let pages = json!({"split": "item", "exclude": ["geo/a.h", "io"]});
+    assert_eq!(
+        laid_out(TestFamily, &items, &pages, false, all_stems),
+        (
+            [
+                "api/index",
+                "api/c/index",
+                "api/c/geo/index",
+                "api/c/geo/area",
+                "api/c/geo/b.h/index",
+                "api/c/geo/b.h/g",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            Vec::new()
+        )
+    );
+}

@@ -42,7 +42,8 @@
 //!   `py/exception.md.jinja`, `exception.md.jinja`, `class.md.jinja`,
 //!   `item.md.jinja`. A file the author wrote at a page's path takes its
 //!   place, and an item placed on a written page is linked to there. Items
-//!   that fit `exclude` have no page;
+//!   that fit `exclude` have no page, nor has what is below them; a header's
+//!   namespaces do, since other headers open them;
 //! - **groups items**: `.. <domain>:auto-group:: name` places every item
 //!   of the domain in a group, in the order they were extracted, and in a
 //!   doc comment those among the members of its item. A doc comment tags
@@ -995,6 +996,8 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
                         "Inserts the extracted documentation of {what}.\n\nArgument: its name."
                     )),
                     required_arguments: 1,
+                    // `operator new` is a name.
+                    final_argument_whitespace: true,
                     options: auto_options("Leaves out the item's members."),
                     argument: ArgumentSyntax::Text,
                     ..DirectiveSyntax::default()
@@ -1140,7 +1143,9 @@ impl<F: Family> InspectDocument for Collect<F> {
         let (options, _) = read_options(&*self.family, ctx.settings())?;
         // Every build needs the extraction: start it now, on the first page.
         self.extractor.start(ctx);
-        let generated = doc.metadata.get("generated") == Some(&Value::Bool(true));
+        // An author's page may have the key too.
+        let generated = options.pages.contains_key("root")
+            && doc.metadata.get("generated") == Some(&Value::Bool(true));
         for language in self.family.languages() {
             let defaults = defaults::AutoDefaults::of(&options, language.domain());
             for mut placement in domain::placed(language, doc) {

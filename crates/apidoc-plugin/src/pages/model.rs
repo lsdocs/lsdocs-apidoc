@@ -23,8 +23,12 @@ pub(crate) struct ItemData {
     pub name: String,
     pub qualified: String,
     pub construct: String,
-    /// The auto directive that places it, if there is one.
+    /// The auto directive that places it, if there is one; for a re-export,
+    /// that of the item it is a name of.
     pub directive: Option<String>,
+    /// The name the directive takes.
+    pub placed: String,
+    pub is_reexport: bool,
     groups: Vec<String>,
     private: bool,
     is_module: bool,
@@ -71,6 +75,10 @@ impl Model {
                 tops.filter(|top| top.domain.as_deref() == Some(domain))
             };
             let mut shown = HashMap::new();
+            let mut by_path = HashMap::new();
+            for item in of_domain().flat_map(|top| top.walk()) {
+                by_path.entry(item.path.as_slice()).or_insert(item);
+            }
             for top in of_domain() {
                 find_shown(domain, prepared, &own, top, None, &mut shown);
             }
@@ -80,6 +88,7 @@ impl Model {
                 prepared,
                 own: &own,
                 shown,
+                by_path,
                 groups: prepared.groups.by_path(domain),
                 items: &mut items,
                 known: &mut known,
@@ -146,6 +155,7 @@ struct Reader<'r, L> {
     prepared: &'r Prepared,
     own: &'r HashMap<AnchorKey, usize>,
     shown: HashMap<&'r [String], usize>,
+    by_path: HashMap<&'r [String], &'r Item>,
     groups: BTreeMap<&'r [String], Vec<&'r str>>,
     items: &'r mut Vec<ItemData>,
     known: &'r mut HashMap<AnchorKey, usize>,
@@ -163,13 +173,21 @@ impl<L: Language> Reader<'_, L> {
         });
         let construct = self.vocabulary.construct_of(item);
         let path = names::written(&item.path);
+        let separator = self.language.separator();
+        let of = self.prepared.names.own(domain, &item.path);
+        let of = of.and_then(|of| self.by_path.get(of.as_slice()).copied());
+        let placed = of.unwrap_or(item);
         let data = ItemData {
             name: path.last().cloned().unwrap_or_default(),
-            qualified: path.join(self.language.separator()),
+            qualified: path.join(separator),
             construct: construct.map_or_else(|| item.kind.label().to_owned(), |c| c.name.clone()),
-            directive: construct
+            directive: self
+                .vocabulary
+                .construct_of(placed)
                 .filter(|c| c.auto)
                 .map(|c| format!("{domain}:auto-{}", c.name)),
+            placed: names::written(&placed.path).join(separator),
+            is_reexport: item.reexport_of.is_some(),
             groups: self
                 .groups
                 .get(item.path.as_slice())
