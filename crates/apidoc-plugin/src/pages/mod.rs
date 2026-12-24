@@ -8,6 +8,7 @@ pub(crate) mod templates;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use lsdocs_plugin_sdk::doctree::Node;
 use lsdocs_plugin_sdk::hooks::{ProjectOutput, RunProject};
 use lsdocs_plugin_sdk::protocol::{HostParseParams, ParseResult};
 use lsdocs_plugin_sdk::{Context, PluginError, PluginResult};
@@ -19,7 +20,7 @@ use crate::pages::layout::{Page, lay_out};
 use crate::pages::model::Model;
 use crate::pages::settings::{Markup, PageSettings};
 use crate::pages::templates::{Project, Templates};
-use crate::{Family, domain, extract_error, prepare, read_options};
+use crate::{Family, Language, domain, extract_error, prepare, read_options};
 
 /// How many pages are parsed at a time.
 const AT_ONCE: usize = 16;
@@ -65,6 +66,8 @@ struct Rendered {
     template: String,
     markup: Markup,
     text: String,
+    /// The pages below it, as `nav_children` lists them.
+    below: Vec<Value>,
 }
 
 impl<F: Family> RunProject for Pages<F> {
@@ -137,10 +140,63 @@ impl<F: Family> RunProject for Pages<F> {
                 template: templates.path(template),
                 markup: template.markup,
                 text,
+                below: below(&pages[at], &sources),
             });
+        }
+        for markup in [Markup::Md, Markup::Rst] {
+            let directives = |p: &Rendered| p.markup == markup && p.text.contains(":auto-");
+            if rendered.iter().any(directives) {
+                reads_directives(family, markup, ctx).await?;
+            }
         }
         parse(rendered, &settings, out, ctx).await
     }
+}
+
+/// What the navigation has below `page`, if it follows a toctree that names
+/// the page. The root page of a project is where that starts: naming only
+/// generated pages, it would hide the others.
+fn below(page: &Page<'_>, sources: &[String]) -> Vec<Value> {
+    if page.stem == "index" {
+        return Vec::new();
+    }
+    let sources = page.below.iter().filter_map(|&at| sources.get(at));
+    sources.map(|s| Value::String(format!("/{s}"))).collect()
+}
+
+/// Checks that the project's parser of `markup` reads directives: one that
+/// does not shows them as code. That there is no parser is for [`parse`] to
+/// say.
+async fn reads_directives<F: Family>(
+    family: &F,
+    markup: Markup,
+    ctx: &Context,
+) -> PluginResult<()> {
+    let Some(language) = family.languages().first() else {
+        return Ok(());
+    };
+    let name = format!("{}:auto-group", language.domain());
+    let extension = markup.extension();
+    let params = HostParseParams {
+        extension: extension.to_owned(),
+        source: format!("pages.{extension}"),
+        text: match markup {
+            Markup::Md => format!("```{{{name}}} x\n```\n"),
+            Markup::Rst => format!(".. {name}:: x\n"),
+        },
+        ..HostParseParams::default()
+    };
+    let Ok(result) = ctx.host_parse(params).await else {
+        return Ok(());
+    };
+    let mut nodes = result.document.descendants();
+    if nodes.any(|n| matches!(n, Node::Directive(_))) {
+        return Ok(());
+    }
+    Err(PluginError::new(format!(
+        "`pages`: the parser of `.{extension}` files reads no directives, which the templates \
+         place items with; use one that does, or set `markup`"
+    )))
 }
 
 /// Parses `pages` with the project's parsers and adds them to `out`, in
@@ -163,7 +219,7 @@ async fn parse(
                 ..HostParseParams::default()
             },
         ));
-        about.push((page.source, page.template, page.markup));
+        about.push((page.source, page.template, page.markup, page.below));
     }
     let mut waiting = waiting.into_iter();
     let mut running: JoinSet<(usize, PluginResult<ParseResult>)> = JoinSet::new();
@@ -181,7 +237,7 @@ async fn parse(
         let (at, result) =
             done.map_err(|e| PluginError::new(format!("a page could not be parsed: {e}")))?;
         let result = result.map_err(|e| {
-            let (source, template, markup) = &about[at];
+            let (source, template, markup, _) = &about[at];
             let extension = markup.extension();
             let set = settings.markup.extension();
             PluginError::new(format!(
@@ -191,7 +247,7 @@ async fn parse(
         })?;
         parsed[at] = Some(result);
     }
-    for (result, (source, template, _)) in parsed.into_iter().zip(about) {
+    for (result, (source, template, _, below)) in parsed.into_iter().zip(about) {
         let Some(result) = result else {
             continue;
         };
@@ -212,6 +268,12 @@ async fn parse(
         document
             .metadata
             .insert("generated".to_owned(), Value::Bool(true));
+        if !below.is_empty() {
+            document
+                .metadata
+                .entry("nav_children".to_owned())
+                .or_insert(Value::Array(below));
+        }
         out.document(document);
     }
     Ok(())

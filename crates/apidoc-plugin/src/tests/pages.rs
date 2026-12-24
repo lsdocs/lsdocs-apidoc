@@ -280,6 +280,60 @@ async fn problems_stop_the_build() {
     );
 }
 
+/// A parser without directives shows them as code; a template without them
+/// is for any parser.
+#[tokio::test]
+async fn parser_without_directives() {
+    let root = project("no-directives", &[("t/item.md.jinja", "# Mine\n")]);
+    let of = async |pages: Value| {
+        let options = json!({"items": pkg(), "pages": pages});
+        let parsers = vec![lsdocs_parser_markdown::pulldown_cmark::plugin()];
+        try_build(&root, &[], options, parsers).await
+    };
+    let error = of(json!({"root": "api"})).await.err().unwrap();
+    assert!(
+        error.contains("the parser of `.md` files reads no directives"),
+        "{error}"
+    );
+    let run = of(json!({"root": "api", "templates": "t"})).await.unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(clean(run).len(), 3);
+}
+
+/// Navigation that follows a toctree goes on below the page it names.
+#[tokio::test]
+async fn pages_name_those_below() {
+    let written = [("api/pkg/C.md", "# C\n")];
+    let root = project("below", &[("docs/api/pkg/C.md", "# C\n")]);
+    let options = json!({"items": pkg(), "pages": {"root": "api", "split": "class"}});
+    let run = try_build(&root, &written, options, parsers())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    let docs = clean(run);
+    let below = |source: &str| page(&docs, source).metadata.get("nav_children").cloned();
+    assert_eq!(below("api/index.md"), Some(json!(["/api/pkg/index.md"])));
+    assert_eq!(
+        below("api/pkg/index.md"),
+        Some(json!(["/api/pkg/C.md", "/api/pkg/sub/index.md"]))
+    );
+    assert_eq!(below("api/pkg/sub/index.md"), None);
+    // The navigation would be these pages only.
+    let docs = clean(build(&[], pkg(), json!({"root": "."})).await);
+    let index = page(&docs, "index.md");
+    assert_eq!(index.metadata.get("nav_children"), None);
+    // A template says otherwise.
+    let own = "---\nnav_children: []\n---\n# Mine\n";
+    let root = project("below-own", &[("t/module.md.jinja", own)]);
+    let pages = json!({"root": "api", "templates": "t"});
+    let options = json!({"items": pkg(), "pages": pages});
+    let run = try_build(&root, &[], options, parsers()).await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    let docs = clean(run);
+    let own = &page(&docs, "api/pkg/index.md").metadata["nav_children"];
+    assert_eq!(own, &json!([]));
+}
+
 /// Pages come and go as the files that make them do.
 #[test]
 fn depends_on_what_it_looks_for() {
