@@ -597,8 +597,16 @@ fn expand(
                 _ => None,
             };
             let mut inside = inside.to_vec();
+            let mut comment_scope = None;
             if let Node::Custom(c) = &node {
                 inside.extend(showing::placed(c));
+                if let Some(written) = showing::written_of_overload(c) {
+                    if let Some(item) = inside.last_mut() {
+                        item.written = written;
+                    }
+                    // The next comment starts in the item's scope.
+                    comment_scope = Some(scope.clone());
+                }
             }
             let inside = inside.as_slice();
             if let Some(children) = node.children_mut() {
@@ -623,6 +631,13 @@ fn expand(
                     ),
                 };
                 *children = expanded;
+            }
+            if let Some(before) = comment_scope
+                && let Some(children) = node.children_mut()
+                && *scope != before
+            {
+                children.push(scope_marker(None, language.domain(), &before));
+                *scope = before;
             }
             out.push(node);
             continue;

@@ -399,6 +399,11 @@ pub struct Item {
     /// are this item's, whatever they say. See [`Item::add_overload`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overloads: Vec<Item>,
+    /// The doc comments of its other declarations, when it is one item
+    /// declared several times (a merged interface) and `docs` is only
+    /// one's. They are not shown; their group tags count as its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_docs: Vec<String>,
     /// The groups the source puts it in by other than its doc comments'
     /// tags, such as the lines around it (Doxygen's `@{` and `@}`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -454,6 +459,7 @@ impl Item {
             visibility: Visibility::Public,
             docs: None,
             overloads: Vec::new(),
+            merged_docs: Vec::new(),
             groups: Vec::new(),
             deprecated: None,
             sections: Vec::new(),
@@ -467,7 +473,10 @@ impl Item {
     }
 
     /// Makes `other` one more overload of this item, which becomes the
-    /// first one itself if it has none yet.
+    /// first one itself if it has none yet: what introduces them all is
+    /// for the caller to put in `docs` after. An `other` with overloads
+    /// gives those, and its introduction if this item has none. The item
+    /// is as visible as its most visible overload.
     pub fn add_overload(&mut self, other: Item) {
         if self.overloads.is_empty() {
             let first = Item {
@@ -484,11 +493,32 @@ impl Item {
             };
             self.overloads.push(first);
         }
+        if other.visibility == Visibility::Public {
+            self.visibility = Visibility::Public;
+        }
         if other.overloads.is_empty() {
             self.overloads.push(other);
-        } else {
-            self.overloads.extend(other.overloads);
+            return;
         }
+        self.overloads.extend(other.overloads);
+        self.groups.extend(other.groups);
+        self.merged_docs.extend(other.merged_docs);
+        if self.docs.is_none() {
+            self.docs = other.docs;
+            self.docs_map = other.docs_map;
+            self.docs_nodes = other.docs_nodes;
+        } else {
+            self.merged_docs.extend(other.docs);
+        }
+    }
+
+    /// Keeps the doc comments of `other`, another declaration of this item
+    /// that is not documented on its own, for their group tags, and its
+    /// groups.
+    pub fn add_merged_docs(&mut self, other: Item) {
+        self.merged_docs.extend(other.docs);
+        self.merged_docs.extend(other.merged_docs);
+        self.groups.extend(other.groups);
     }
 
     /// What has a doc comment of its own: the item, then its overloads.
@@ -515,13 +545,25 @@ impl Item {
         out
     }
 
-    /// Drops members `keep` says no to, at every depth.
+    /// Drops members `keep` says no to, at every depth, and overloads: one
+    /// left without any goes too.
     pub fn retain(&mut self, keep: &impl Fn(&Item) -> bool) {
-        self.members.retain(|m| keep(m));
-        for member in &mut self.members {
-            member.retain(keep);
-        }
+        retain(&mut self.members, keep);
     }
+}
+
+/// Drops those of `items` that `keep` says no to, as [`Item::retain`] does
+/// members.
+pub fn retain(items: &mut Vec<Item>, keep: &impl Fn(&Item) -> bool) {
+    items.retain_mut(|item| {
+        let overloaded = !item.overloads.is_empty();
+        item.overloads.retain(|o| keep(o));
+        if !keep(item) || overloaded && item.overloads.is_empty() {
+            return false;
+        }
+        item.retain(keep);
+        true
+    });
 }
 
 #[cfg(test)]
@@ -669,6 +711,18 @@ mod tests {
             .filter_map(|i| i.docs.as_deref())
             .collect();
         assert_eq!(docs, ["One.", "Two.", "Three.", "Four."]);
+        // An introduction is kept, and only the first is shown.
+        for (docs, shown) in [("Intro.", "Intro."), ("Later.", "Intro.")] {
+            let mut other = one("More.");
+            other.visibility = Visibility::Private;
+            other.add_overload(one("Yet more."));
+            assert_eq!(other.visibility, Visibility::Public);
+            other.docs = Some(docs.to_owned());
+            item.add_overload(other);
+            assert_eq!(item.docs.as_deref(), Some(shown));
+        }
+        assert_eq!(item.merged_docs, ["Later."]);
+        assert_eq!(item.overloads.len(), 8);
     }
 
     #[test]

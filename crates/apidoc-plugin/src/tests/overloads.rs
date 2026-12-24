@@ -257,7 +257,7 @@ async fn copies_name_an_overload() {
     assert_eq!(
         warnings(&out),
         [
-            "`pkg.f`: no overload `add(float)`, so the documentation of the first one that has any is copied"
+            "`pkg.f`: no single overload matches `add(float)`, so the documentation of the first one that has any is copied"
         ]
     );
     assert_eq!(lines(&out, "fk.pkg.f")[1..], ["Of a char."]);
@@ -300,4 +300,215 @@ async fn overrides_by_parameters() {
     assert_eq!(warnings(&out), [""; 0]);
     let expected = ["|f(p0: A)", "Mine.", "|f(p0: B)", "Two."];
     assert_eq!(lines(&out, "fk.pkg.K.f"), expected);
+}
+
+/// `pkg.add` with these overloads, and `pkg.f` with `docs`.
+async fn copy_from(style: &str, own: &str, sets: &[(&[&str], &str)], docs: &str) -> TestRun {
+    let overloads = sets.iter().map(|(t, d)| overload(t, d)).collect();
+    let mut add = overloaded(own, overloads);
+    add["path"] = json!(["pkg", "add"]);
+    let f = json!({"kind": "function", "path": ["pkg", "f"], "docs": docs});
+    run(style, vec![add, f], PLACE).await
+}
+
+/// A word of a type is not taken for the parameter's name.
+#[tokio::test]
+async fn copies_tell_types_apart() {
+    let sets: &[(&[&str], &str)] = &[
+        (&["long"], "Long."),
+        (&["long long"], "Longer."),
+        (&["unsigned"], "Unsigned."),
+        (&["unsigned int"], "Unsigned int."),
+        (&["void (*)(int, char)"], "Callback."),
+        (&["int[3]"], "Array."),
+    ];
+    for (name, expected) in [
+        ("add(long long)", "Longer."),
+        ("add(long n)", "Long."),
+        ("add(unsigned int)", "Unsigned int."),
+        ("add(void (*done)(int, char))", "Callback."),
+        ("add(int a[3])", "Array."),
+    ] {
+        let out = copy_from("doxygen", "", sets, &format!("\\copydoc {name}")).await;
+        assert_eq!(warnings(&out), [""; 0], "{name}");
+        assert_eq!(lines(&out, "fk.pkg.f")[1..], [expected], "{name}");
+    }
+}
+
+/// One without a comment has the one it is shown with.
+#[tokio::test]
+async fn copies_of_an_undocumented_overload() {
+    let sets: &[(&[&str], &str)] = &[
+        (&["A"], ""),
+        (&["B"], "B."),
+        (&["C"], "C."),
+        (&["D"], ""),
+        (&["E"], ""),
+        (&["E"], "Const E."),
+    ];
+    for (own, name, expected) in [
+        ("", "add(A)", "B."),
+        ("", "add(D)", "C."),
+        ("", "add(E)", "Const E."),
+        ("Own.", "add(D)", "Own."),
+        ("Own.", "add(B)", "B."),
+        ("Own.", "add", "Own."),
+    ] {
+        let out = copy_from("doxygen", own, sets, &format!("\\copydoc {name}")).await;
+        assert_eq!(warnings(&out), [""; 0], "{name}");
+        assert_eq!(lines(&out, "fk.pkg.f")[1..], [expected], "{own} {name}");
+    }
+}
+
+/// TSDoc's selectors are not parameters.
+#[tokio::test]
+async fn selectors_are_not_parameters() {
+    let sets: &[(&[&str], &str)] = &[(&["A"], "One."), (&["B"], "Two.")];
+    for name in ["(add:1)", "pkg.(add:instance)"] {
+        let out = copy_from("jsdoc", "", sets, &format!("{{@inheritDoc {name}}}")).await;
+        assert_eq!(warnings(&out), [""; 0], "{name}");
+        assert_eq!(lines(&out, "fk.pkg.f")[1..], ["One."], "{name}");
+    }
+}
+
+/// An introduction is that of what is overridden, not of the overload
+/// without parameters.
+#[tokio::test]
+async fn an_introduction_is_inherited() {
+    let method = |class: &str, own: &str, docs: &str| {
+        let mut m = overloaded(own, vec![overload(&[], docs), overload(&["B"], "")]);
+        m["kind"] = json!("method");
+        m["path"] = json!(["pkg", class, "f"]);
+        m
+    };
+    let members = vec![
+        json!({"kind": "class", "path": ["pkg", "Base"], "members": [method("Base", "Intro.", "Zero.")]}),
+        json!({"kind": "class", "path": ["pkg", "K"], "bases": ["Base"],
+            "members": [method("K", "{@inheritDoc}", "")]}),
+    ];
+    let out = run("jsdoc", members, "```{fk:auto-method} pkg.K.f\n```\n").await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(lines(&out, "fk.pkg.K.f"), ["|f()\nf(p0: B)", "Intro."]);
+}
+
+/// The name and parameters of the overload itself are those of what it is
+/// named after.
+#[tokio::test]
+async fn an_overload_copies_an_outer_function() {
+    let mut m = overloaded(
+        "",
+        vec![overload(&["A"], "\\copydoc f(A)"), overload(&["B"], "Two.")],
+    );
+    m["kind"] = json!("method");
+    m["path"] = json!(["pkg", "K", "f"]);
+    let members = vec![
+        json!({"kind": "function", "path": ["pkg", "f"], "docs": "Outer."}),
+        json!({"kind": "class", "path": ["pkg", "K"], "members": [m]}),
+    ];
+    let out = run("doxygen", members, "```{fk:auto-method} pkg.K.f\n```\n").await;
+    assert_eq!(warnings(&out), [""; 0]);
+    let expected = ["|f(p0: A)", "Outer.", "|f(p0: B)", "Two."];
+    assert_eq!(lines(&out, "fk.pkg.K.f"), expected);
+}
+
+#[tokio::test]
+async fn private_overloads_are_left_out() {
+    let mut hidden = overload(&["B"], "Hidden.\n\\ingroup g");
+    hidden["visibility"] = json!("private");
+    let f = overloaded("", vec![overload(&["A"], "One."), hidden.clone()]);
+    let mut gone = overloaded("", vec![hidden]);
+    gone["path"] = json!(["pkg", "gone"]);
+    let place = format!("{PLACE}\n```{{fk:auto-group}} g\n```\n");
+    let members = json!([{"kind": "module", "path": ["pkg"], "members": [f, gone]}]);
+    for (private, expected) in [
+        (false, &["|f(p0: A)", "One."][..]),
+        (true, &["|f(p0: A)", "One.", "|f(p0: B)", "Hidden."]),
+    ] {
+        let options = json!({"doc_style": "doxygen", "private": private, "items": members});
+        let out = build_run(&[("guide.md", &place)], options).await;
+        assert_eq!(lines(&out, "fk.pkg.f"), expected);
+        let shown = format!("{:?}", out.documents[0].0).contains("fk.pkg.gone");
+        assert_eq!(shown, private);
+        assert_eq!(warnings(&out).is_empty(), private);
+    }
+}
+
+/// Problems of directives in the comment of an overload in another file:
+/// in that file, and once.
+#[tokio::test]
+async fn directives_in_another_file_have_a_place() {
+    let docs = "Two.\n\n```{fk:auto-function} pkg.none\n```\n\n```{fk:auto-function} pkg.g\n```\n\n```{fk:auto-function} pkg.g\n```";
+    let mut start = 200;
+    let starts: Vec<u32> = docs
+        .split_inclusive('\n')
+        .map(|l| {
+            start += u32::try_from(l.len()).unwrap();
+            start - u32::try_from(l.len()).unwrap()
+        })
+        .collect();
+    let mut second = overload(&["B"], docs);
+    second["docs_map"] = json!(lsdocs_apidoc::docs_map_of_lines(docs, &starts));
+    let found = |file: &'static str| {
+        second["location"] = json!({"file": file, "line": 1});
+        let mut f = overloaded("", vec![overload(&["A"], "One."), second.clone()]);
+        f["location"] = json!({"file": "src/a.fk", "line": 1});
+        let g = json!({"kind": "function", "path": ["pkg", "g"], "docs": "G."});
+        let options = json!({"items": [{"kind": "module", "path": ["pkg"], "members": [f, g]}]});
+        async move {
+            let out = build_run(&[("a.md", PLACE), ("b.md", PLACE)], options).await;
+            let mut found: Vec<_> = out
+                .documents
+                .iter()
+                .flat_map(|(_, d)| d)
+                .chain(&out.project_diagnostics)
+                // About the pages, not the comment.
+                .filter(|d| !d.message.contains("`pkg.f` is already placed"))
+                .map(|d| {
+                    assert_eq!(d.source.as_deref(), Some(file), "{d:?}");
+                    (d.message.clone(), d.span.unwrap().start)
+                })
+                .collect();
+            found.sort();
+            found
+        }
+    };
+    let mut found = found;
+    let same = found("src/a.fk").await;
+    assert!(same.iter().any(|(m, _)| m.contains("no item named")));
+    assert!(same.iter().any(|(m, _)| m.contains("already placed")));
+    assert!(same.iter().all(|(_, at)| *at >= 200), "{same:?}");
+    assert_eq!(found("src/b.fk").await, same);
+}
+
+/// A scope set in one comment ends with it.
+#[tokio::test]
+async fn scopes_end_with_the_comment() {
+    let one = "One.\n\n```{fk:current-module} pkg.sub\n```\n\nSee {fk:func}`g`.";
+    let f = overloaded(
+        "",
+        vec![
+            overload(&["A"], one),
+            overload(&["B"], "```{fk:auto-function} g\n```"),
+        ],
+    );
+    let g = json!({"kind": "function", "path": ["pkg", "g"], "docs": "Right."});
+    let sub = json!({"kind": "module", "path": ["pkg", "sub"], "members": [
+        {"kind": "function", "path": ["pkg", "sub", "g"], "docs": "Wrong."}
+    ]});
+    let out = run("plain", vec![f, g, sub], PLACE).await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(lines(&out, "fk.pkg.g"), ["|g()", "Right."]);
+    // No marks are left.
+    let text = format!("{:?}", out.documents[0].0);
+    assert!(!text.contains("api-overload") && !text.contains("api-scope"));
+}
+
+/// The tags of the comments not shown of an item declared several times.
+#[tokio::test]
+async fn tags_of_merged_comments_count() {
+    let mut twice = json!({"kind": "class", "path": ["pkg", "K"], "docs": "K."});
+    twice["merged_docs"] = json!(["Also.\n\n:group: more"]);
+    let out = run("plain", vec![twice], "```{fk:auto-group} more\n```\n").await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(lines(&out, "fk.pkg.K")[1..], ["K."]);
 }

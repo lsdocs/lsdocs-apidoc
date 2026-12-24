@@ -55,10 +55,7 @@ pub(crate) fn items<F: Family>(
     }
     diagnostics.extend(copies::expand(family, options, ctx, &mut items)?);
     if !options.private {
-        items.retain(|i| i.visibility == Visibility::Public);
-        for item in &mut items {
-            item.retain(&|i| i.visibility == Visibility::Public);
-        }
+        lsdocs_apidoc::retain(&mut items, &|i| i.visibility == Visibility::Public);
     }
     names::set_aside(family, &mut items);
     for item in &mut items {

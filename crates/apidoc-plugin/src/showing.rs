@@ -274,6 +274,42 @@ pub(crate) fn placed(custom: &Custom) -> Option<Placed> {
     })
 }
 
+const OVERLOAD: &str = "api-overload";
+
+/// The documentation of one overload, `nodes`, for as long as its page is
+/// being put together: a doc comment of its own, with its own place.
+pub(crate) fn overload(nodes: Vec<Node>, written: &Written) -> Node {
+    Node::Custom(Custom {
+        span: None,
+        kind: OVERLOAD.to_owned(),
+        attrs: [(WRITTEN.to_owned(), json!(written))].into(),
+        children: nodes,
+    })
+}
+
+/// Where the doc comment is that `custom`, an [`overload`], holds.
+pub(crate) fn written_of_overload(custom: &Custom) -> Option<Written> {
+    let written = custom
+        .attrs
+        .get(WRITTEN)
+        .filter(|_| custom.kind == OVERLOAD)?;
+    serde_json::from_value(written.clone()).ok()
+}
+
+/// Puts what the [`overload`]s among `nodes` hold in their place.
+fn unwrap_overloads(nodes: &mut Vec<Node>) {
+    let is_overload = |n: &Node| matches!(n, Node::Custom(c) if c.kind == OVERLOAD);
+    if !nodes.iter().any(is_overload) {
+        return;
+    }
+    for node in std::mem::take(nodes) {
+        match node {
+            Node::Custom(c) if c.kind == OVERLOAD => nodes.extend(c.children),
+            node => nodes.push(node),
+        }
+    }
+}
+
 /// Settles a page's placed items: links go to the first showing marked for
 /// it, and the others lose their ids (their own, not those of the items
 /// placed in them). The marks go.
@@ -282,6 +318,7 @@ pub(crate) fn settle(nodes: &mut Vec<Node>) {
 }
 
 fn settle_in(nodes: &mut Vec<Node>, strip: bool, seen: &mut BTreeSet<String>) {
+    unwrap_overloads(nodes);
     if strip {
         nodes.retain(|n| !matches!(n, Node::ObjectTarget(_) | Node::Anchor(_)));
     }

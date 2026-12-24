@@ -1415,13 +1415,16 @@ impl<F: Family> RunProject for Generate<F> {
                     let pieces = renderer.parse_docs(&[one], &page, page_parsed).await;
                     page_parsed.extend(pieces);
                     let again = !walked.insert((page.clone(), key.clone()));
-                    // Its pieces in document order, as `place` walks them.
-                    let nodes: Vec<Node> = renderer
-                        .piece_keys(one)
-                        .iter()
-                        .filter_map(|k| page_parsed.get(k))
-                        .flatten()
-                        .cloned()
+                    // The pieces of each of its doc comments in document
+                    // order, as `place` walks them, and its file.
+                    let comments: Vec<(Option<String>, Vec<Node>)> = one
+                        .declarations()
+                        .map(|declared| {
+                            let keys = renderer.piece_keys(declared);
+                            let pieces = keys.iter().filter_map(|k| page_parsed.get(k));
+                            let nodes = pieces.flatten().cloned().collect();
+                            (renderer.file(declared), nodes)
+                        })
                         .collect();
                     // What the doc comment describes and places, in the
                     // scope of its item, for every domain of the family.
@@ -1429,7 +1432,15 @@ impl<F: Family> RunProject for Generate<F> {
                         readings.iter().any(|(p, _)| *p == placement.preset.0)
                     });
                     for language in languages {
-                        let (described, mut placed) = domain::found_in(language, &nodes, &one.path);
+                        let mut described = Vec::new();
+                        let mut placed = Vec::new();
+                        let mut files = Vec::new();
+                        for (file, nodes) in &comments {
+                            let found = domain::found_in(language, nodes, &one.path);
+                            described.extend(found.0);
+                            files.extend(found.1.iter().map(|_| file.clone()));
+                            placed.extend(found.1);
+                        }
                         for p in &mut placed {
                             p.preset.0 = p.preset.0.or(placement.preset.0);
                             p.generated = placement.generated;
@@ -1482,10 +1493,10 @@ impl<F: Family> RunProject for Generate<F> {
                         }
                         // Shown before, so was all it places.
                         let again = again || owners.0.contains_key(&key);
-                        nested.extend(placed.into_iter().map(|p| Queued {
+                        nested.extend(placed.into_iter().zip(files).map(|(p, file)| Queued {
                             by_group: by_group || p.group,
-                            // Its span is in the item's file.
-                            file: p.span.0.and(renderer.file(one)),
+                            // Its span is in the doc comment's file.
+                            file: p.span.0.and(file),
                             placement: p,
                             page: page.clone(),
                             grouped,

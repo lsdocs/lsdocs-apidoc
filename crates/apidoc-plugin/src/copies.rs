@@ -175,6 +175,7 @@ impl<F: Family> Sources<'_, F> {
             let key = file
                 .as_ref()
                 .map(|f| syntax::file_key(self.root.as_deref(), f));
+            let shown = private || one.visibility == Visibility::Public;
             let parameters = one.signature.iter().flat_map(|s| &s.params);
             self.all.push(Source {
                 domain: domain.to_owned(),
@@ -186,7 +187,7 @@ impl<F: Family> Sources<'_, F> {
                 nodes: one.docs_nodes.clone(),
                 syntax: syntax(key.as_deref()),
                 file,
-                documented,
+                documented: documented && shown,
                 parameters: parameters
                     .filter(|p| p.kind != ParamKind::Receiver)
                     .map(|p| p.ty.clone().unwrap_or_default())
@@ -269,10 +270,11 @@ impl<F: Family> Sources<'_, F> {
     }
 
     /// The overload of the item at `i` with `parameters`: the one that
-    /// writes them so, else the only one that does but for qualifiers.
+    /// writes them so, else but for their names, else the only one that
+    /// does but for qualifiers. Of several, one with a comment.
     fn overload(&self, i: usize, parameters: &[String]) -> Option<usize> {
-        let fits = |same: &dyn Fn(&str, &str) -> bool| {
-            let mut found = self.all[i].overloads.clone().filter(|&i| {
+        let fits = |same: &dyn Fn(&str, &str) -> bool| -> Vec<usize> {
+            let found = self.all[i].overloads.clone().filter(|&i| {
                 let own = &self.all[i].parameters;
                 own.len() == parameters.len()
                     && own
@@ -280,15 +282,31 @@ impl<F: Family> Sources<'_, F> {
                         .zip(parameters)
                         .all(|(own, given)| same(own, given))
             });
-            (found.next(), found.next())
+            found.collect()
         };
-        match fits(&|own, given| is_type(own, given, str::to_owned)) {
-            (Some(found), _) => Some(found),
-            _ => match fits(&|own, given| is_type(own, given, unqualified)) {
-                (Some(found), None) => Some(found),
-                _ => None,
-            },
+        let documented = |found: &[usize]| {
+            let mut with = found.iter().filter(|&&i| self.says_something(i));
+            with.next().or(found.first()).copied()
+        };
+        let same = |own: &str, given: &str| words(own) == words(type_of(given));
+        documented(&fits(&same))
+            .or_else(|| documented(&fits(&|own, given| is_type(own, given))))
+            .or_else(|| {
+                let found = fits(&|own, given| is_type(&unqualified(own), &unqualified(given)));
+                <[usize; 1]>::try_from(found).ok().map(|[only]| only)
+            })
+    }
+
+    /// What says something for the overload at `at` of the item at `i`:
+    /// it, or the comment it is shown with.
+    fn shown_with(&self, i: usize, at: usize) -> usize {
+        if self.says_something(at) || self.says_something(i) {
+            return if self.says_something(at) { at } else { i };
         }
+        (self.all[i].overloads.start..at)
+            .rev()
+            .find(|&before| self.says_something(before))
+            .unwrap_or_else(|| self.first_of(i))
     }
 
     /// What says something for the item at `i`: it, or the first overload
@@ -390,9 +408,17 @@ impl<F: Family> Sources<'_, F> {
             let target = match &tag.target {
                 None => match self.overridden(i) {
                     Target::Item(target) => {
-                        let same = self.overload(target, &self.all[i].parameters);
-                        let same = same.filter(|&same| self.says_something(same));
-                        Target::Item(same.unwrap_or_else(|| self.first_of(target)))
+                        let source = &self.all[i];
+                        // An introduction has no parameters.
+                        let introduces =
+                            source.overloads.start == i + 1 && !source.overloads.is_empty();
+                        let same = (!introduces)
+                            .then(|| self.overload(target, &source.parameters))
+                            .flatten();
+                        Target::Item(same.map_or_else(
+                            || self.first_of(target),
+                            |same| self.shown_with(target, same),
+                        ))
                     }
                     target => target,
                 },
@@ -400,23 +426,46 @@ impl<F: Family> Sources<'_, F> {
                     let source = &self.all[i];
                     let name = name_of(written, &source.nodes);
                     let parameters = parameters_of(written, &source.nodes);
-                    // Another overload of its own function.
-                    let own = parameters.is_some() && !source.overloads.is_empty();
-                    match self.find(i, &name, &source.path, own) {
+                    // Another overload of its own function, or else what
+                    // it would be without overloads.
+                    let siblings = &source.overloads;
+                    let of_own = parameters
+                        .as_deref()
+                        .filter(|_| !siblings.is_empty())
+                        .map(|p| (p, self.find(i, &name, &source.path, true)));
+                    let sibling = match of_own {
+                        Some((p, Target::Item(own))) if own + 1 == siblings.start => {
+                            Some((own, self.overload(own, p)))
+                        }
+                        _ => None,
+                    };
+                    let found = match sibling {
+                        Some((own, Some(other))) if other != i => Target::Item(own),
+                        _ => match (self.find(i, &name, &source.path, false), sibling) {
+                            (Target::Missing, Some((own, _))) => Target::Item(own),
+                            (found, _) => found,
+                        },
+                    };
+                    match found {
                         Target::Item(target) => {
                             let given = parameters.as_deref();
                             let named = given.and_then(|p| self.overload(target, p));
+                            let to_copy = named.map_or_else(
+                                || self.first_of(target),
+                                |named| self.shown_with(target, named),
+                            );
                             let missing = named.is_none()
+                                && to_copy != i
                                 && self.all[target].overloads.len() > 1
                                 && given.is_some_and(|p| !p.is_empty());
                             if missing {
                                 let problem = format!(
-                                    "no overload `{name}({})`, so the documentation of the first one that has any is copied",
+                                    "no single overload matches `{name}({})`, so the documentation of the first one that has any is copied",
                                     given.unwrap_or_default().join(", ")
                                 );
                                 self.report(i, tag, &problem);
                             }
-                            Target::Item(named.unwrap_or_else(|| self.first_of(target)))
+                            Target::Item(to_copy)
                         }
                         target => target,
                     }
@@ -564,7 +613,18 @@ impl<F: Family> Sources<'_, F> {
 /// is without parameters, template arguments and TSDoc's selectors
 /// (`(run:instance)`) and package. In JSDoc, `#` names a member.
 fn name_of(written: &str, nodes: &[RecordedNode]) -> String {
-    let name = target_of(written, nodes);
+    let name = without_selectors(&target_of(written, nodes));
+    let name = without_parameters(&name);
+    let name = if name.contains("operator") {
+        name.to_owned()
+    } else {
+        without_arguments(name)
+    };
+    name.trim_start_matches('#').replace('#', ".")
+}
+
+/// `name` without TSDoc's selectors and package.
+fn without_selectors(name: &str) -> String {
     // `@scope/package#name`, `package/path#name`.
     let name = match name.split_once('#') {
         Some((package, name)) if package.contains('/') => name,
@@ -583,31 +643,36 @@ fn name_of(written: &str, nodes: &[RecordedNode]) -> String {
         rest = after;
     }
     out.push_str(rest);
-    let name = without_parameters(&out);
-    let name = if name.contains("operator") {
-        name.to_owned()
-    } else {
-        without_arguments(name)
-    };
-    name.trim_start_matches('#').replace('#', ".")
+    out
 }
 
-/// What the name a tag gives was read as a reference to, or that name.
-fn target_of<'n>(written: &'n str, nodes: &'n [RecordedNode]) -> &'n str {
-    match token_at(written).and_then(|(i, _)| nodes.get(i)) {
-        Some(RecordedNode {
-            node: DocNode::Role { target, .. },
-            ..
-        }) => target,
-        _ => written,
+/// What the name a tag gives was read as a reference to, with the
+/// parameters after it, or that name.
+fn target_of<'n>(written: &'n str, nodes: &'n [RecordedNode]) -> Cow<'n, str> {
+    let read = token_at(written).and_then(|(i, len)| Some((nodes.get(i)?, &written[len..])));
+    match read {
+        Some((
+            RecordedNode {
+                node: DocNode::Role { target, .. },
+                ..
+            },
+            after,
+        )) => {
+            if after.starts_with('(') && without_parameters(target) == target {
+                Cow::Owned(format!("{target}{after}"))
+            } else {
+                Cow::Borrowed(target)
+            }
+        }
+        _ => Cow::Borrowed(written),
     }
 }
 
 /// The parameters the name a tag gives has, as they are written.
 fn parameters_of(written: &str, nodes: &[RecordedNode]) -> Option<Vec<String>> {
-    let target = target_of(written, nodes);
+    let target = without_selectors(&target_of(written, nodes));
     let inside = target
-        .strip_prefix(without_parameters(target))?
+        .strip_prefix(without_parameters(&target))?
         .strip_prefix('(')?
         .strip_suffix(')')?;
     let mut out = vec![String::new()];
@@ -633,29 +698,48 @@ fn parameters_of(written: &str, nodes: &[RecordedNode]) -> Option<Vec<String>> {
     })
 }
 
-/// Whether the parameter `given`, which may have a name and a default, is
-/// of the type `own`, both read by `simplify`.
-fn is_type(own: &str, given: &str, simplify: fn(&str) -> String) -> bool {
-    let words = |text: &str| -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut in_word = false;
-        for c in simplify(text).chars() {
-            let word = c.is_alphanumeric() || c == '_';
-            match out.last_mut() {
-                Some(last) if word && in_word => last.push(c),
-                _ if c.is_whitespace() => {}
-                _ => out.push(c.to_string()),
-            }
-            in_word = word;
+/// The words and signs of a type.
+fn words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_word = false;
+    for c in text.chars() {
+        let word = c.is_alphanumeric() || c == '_';
+        match out.last_mut() {
+            Some(last) if word && in_word => last.push(c),
+            _ if c.is_whitespace() => {}
+            _ => out.push(c.to_string()),
         }
-        out
-    };
-    let own = words(own);
-    let given = words(given.split('=').next().unwrap_or_default());
-    let named = given.split_last().is_some_and(|(name, ty)| {
-        name.starts_with(|c: char| c.is_alphabetic() || c == '_') && ty == own
-    });
-    own == given || !own.is_empty() && named
+        in_word = word;
+    }
+    out
+}
+
+/// A parameter without its default.
+fn type_of(parameter: &str) -> &str {
+    parameter.split('=').next().unwrap_or_default()
+}
+
+/// The words of types that name no parameter.
+const TYPE_WORDS: [&str; 14] = [
+    "auto", "bool", "char", "const", "double", "float", "int", "long", "short", "signed",
+    "unsigned", "void", "volatile", "wchar_t",
+];
+
+/// Whether the parameter `given` is of the type `own` but for one word, its
+/// name: `T n`, `T (*n)(U)`, `T n[3]`.
+fn is_type(own: &str, given: &str) -> bool {
+    let (own, given) = (words(own), words(type_of(given)));
+    if own == given {
+        return true;
+    }
+    if own.is_empty() || given.len() != own.len() + 1 {
+        return false;
+    }
+    let at = own.iter().zip(&given).take_while(|(a, b)| a == b).count();
+    let name = &given[at];
+    name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && !TYPE_WORDS.contains(&name.as_str())
+        && own[at..] == given[at + 1..]
 }
 
 /// `ty` without `const`, `struct` and the like, and the scopes of names.

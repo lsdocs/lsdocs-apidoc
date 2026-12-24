@@ -159,15 +159,9 @@ impl<'a, L: Language> Renderer<'a, L> {
         }
     }
 
-    /// The keys of the pieces of `item`'s doc comments, its overloads'
-    /// included, in document order.
+    /// The keys of the pieces of `item`'s own doc comment, in document
+    /// order.
     pub fn piece_keys(&self, item: &Item) -> Vec<PieceKey> {
-        item.declarations()
-            .flat_map(|one| self.piece_keys_of(one))
-            .collect()
-    }
-
-    fn piece_keys_of(&self, item: &Item) -> Vec<PieceKey> {
         let Some(docs) = self.docs(item) else {
             return Vec::new();
         };
@@ -222,7 +216,10 @@ impl<'a, L: Language> Renderer<'a, L> {
     pub fn groups(&self, item: &Item) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for one in item.declarations() {
-            let tagged = self.text(one).unwrap_or_default().1;
+            let merged = one.merged_docs.iter();
+            let merged = merged.flat_map(|docs| self.without_tags(one, docs).1);
+            let tagged = self.text(one).unwrap_or_default().1.into_iter();
+            let tagged = tagged.chain(merged);
             for group in one.groups.iter().cloned().chain(tagged) {
                 if !out.contains(&group) {
                     out.push(group);
@@ -334,8 +331,8 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 
     /// Parses the doc comment pieces of `items` and their overloads, as
-    /// part of `page`. The spans of their nodes are in the items' files, where known.
-    /// Pieces already in `known` are not parsed again.
+    /// part of `page`. The spans of their nodes are in the items' files,
+    /// where known. Pieces already in `known` are not parsed again.
     pub async fn parse_docs(&self, items: &[&Item], page: &str, known: &Parsed) -> Parsed {
         let mut pieces_of = Vec::new();
         for item in items.iter().flat_map(|item| item.declarations()) {
@@ -478,19 +475,16 @@ impl<'a, L: Language> Renderer<'a, L> {
             let Some(one) = documented else {
                 continue;
             };
-            let file = self.file(one);
-            let elsewhere = file != written.file;
+            if std::ptr::eq(one, item) {
+                children.extend(self.documentation(one, page, parsed, &state.index.0, &written));
+                continue;
+            }
             let written = showing::Written {
-                file,
+                file: self.file(one),
                 ..written.clone()
             };
-            let mut nodes = self.documentation(one, page, parsed, &state.index.0, &written);
-            if elsewhere {
-                // What is read on the page later is taken to be in the
-                // item's file.
-                drop_spans(&mut nodes);
-            }
-            children.extend(nodes);
+            let nodes = self.documentation(one, page, parsed, &state.index.0, &written);
+            children.push(showing::overload(nodes, &written));
         }
         children.extend(self.reexport(item, page, state));
         children.extend(summary);
@@ -1099,15 +1093,6 @@ fn locate(nodes: &mut [Node], text: &str, origin: Option<&Origin>) {
         });
         if let Some(children) = node.children_mut() {
             locate(children, text, origin);
-        }
-    }
-}
-
-fn drop_spans(nodes: &mut [Node]) {
-    for node in nodes {
-        *node.span_mut() = None;
-        if let Some(children) = node.children_mut() {
-            drop_spans(children);
         }
     }
 }
