@@ -10,6 +10,9 @@ mod doc_syntax;
 mod exports;
 mod extraction;
 mod groups;
+mod pages;
+mod pages_layout;
+mod pages_templates;
 mod placed_directives;
 mod reexports;
 
@@ -739,6 +742,7 @@ fn declares_hooks() {
             "members": {"optional": "boolean"},
             "preset": "any",
             "summary": {"optional": "boolean"},
+            "generated": "boolean",
             "span": "any"
         }}
     }});
@@ -783,6 +787,13 @@ fn declares_hooks() {
     assert_eq!(
         serde_json::to_value(&capabilities.hooks).unwrap(),
         json!([
+            {
+                "id": "pages",
+                "scope": "project",
+                "stage": "generate",
+                "reads": [],
+                "writes": [{"documents": {}}],
+            },
             {
                 "id": "collect",
                 "scope": "document",

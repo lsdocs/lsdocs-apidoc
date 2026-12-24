@@ -6,7 +6,11 @@
 /// characters across parts; both may stand for none. The rest stands for
 /// itself, case included.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pattern(Vec<Token>);
+pub struct Pattern {
+    tokens: Vec<Token>,
+    /// What separates parts, as written.
+    separator: Vec<Token>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Token {
@@ -45,12 +49,16 @@ impl Pattern {
             }
             rest = &rest[stars.max(c.len_utf8())..];
         }
-        Ok(Self(tokens))
+        Ok(Self {
+            tokens,
+            separator: separator.chars().map(Token::Char).collect(),
+        })
     }
 
     /// Whether the qualified name `path`, all of it, fits the pattern.
     pub fn matches(&self, path: &[String]) -> bool {
-        // A separator within a part (`Box<std::string>`) is characters.
+        // A separator within a part (`vec.h`, `Box<std::string>`) is
+        // characters: `*` goes over it.
         let mut name = Vec::new();
         for (i, part) in path.iter().enumerate() {
             if i > 0 {
@@ -61,12 +69,20 @@ impl Pattern {
         // Which lengths of the name the pattern so far fits.
         let mut fits = vec![false; name.len() + 1];
         fits[0] = true;
-        for token in &self.0 {
+        for token in &self.tokens {
             match token {
                 Token::Within | Token::Across => {
                     for i in 0..name.len() {
                         let crosses = *token == Token::Across || name[i] != Token::Separator;
                         fits[i + 1] |= fits[i] && crosses;
+                    }
+                }
+                Token::Separator => {
+                    let within = self.separator.len();
+                    for i in (0..=name.len()).rev() {
+                        let after = |n: usize| i.checked_sub(n).filter(|&at| fits[at]);
+                        fits[i] = after(1).is_some_and(|at| name[at] == Token::Separator)
+                            || after(within).is_some_and(|at| name[at..i] == self.separator);
                     }
                 }
                 one => {
@@ -110,6 +126,21 @@ mod tests {
         assert!(!fits("geo::*", "::", &["geo", "Box", "size"]));
         assert!(fits("shapes", ".", &["shapes"]));
         assert!(!fits("shapes", ".", &["shapes", "x"]));
+    }
+
+    /// A part may hold what separates parts: the name of a header.
+    #[test]
+    fn separators_in_a_part() {
+        assert!(fits("geo/vec.h", ".", &["geo/vec.h"]));
+        assert!(fits("*.h", ".", &["geo/vec.h"]));
+        assert!(fits("geo/*", ".", &["geo/vec.h"]));
+        assert!(!fits("geo/vec.h", ".", &["geo/vec.hpp"]));
+        assert!(fits(
+            "geo::Box<std::string>::*",
+            "::",
+            &["geo", "Box<std::string>", "size"]
+        ));
+        assert!(!fits("a::", "::", &["a:"]));
     }
 
     #[test]

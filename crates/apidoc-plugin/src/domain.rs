@@ -230,6 +230,7 @@ fn placement(
         members: either(c, "with-members", "no-members"),
         preset: Opaque(preset(c).unwrap_or_default()),
         summary: either(c, "with-summary", "no-summary"),
+        generated: false,
         span: Opaque(c.span),
     }
 }
@@ -449,7 +450,7 @@ impl<L: Language> Expansion<'_, L> {
 
 /// Gives `nodes` and all below them the span of the directive that placed
 /// them: a doc comment's are in another file.
-fn set_spans(nodes: &mut [Node], span: Option<Span>) {
+pub(crate) fn set_spans(nodes: &mut [Node], span: Option<Span>) {
     for node in nodes {
         *node.span_mut() = span;
         if let Some(children) = node.children_mut() {

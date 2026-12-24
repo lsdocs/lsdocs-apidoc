@@ -13,6 +13,7 @@ use lsdocs_plugin_sdk::testing::{TestRun, context_with_parsers, run};
 use lsdocs_plugin_sdk::{BoxFuture, Context, Event, EventSink, Plugin, Setup};
 use serde_json::{Value, json};
 
+use crate::extraction::{Extract, digest};
 use crate::{Extracted, Language, Run, Vocabulary, plugin, syntax};
 
 /// A gate `extract` waits at until the test opens it.
@@ -383,4 +384,30 @@ async fn progress_reaches_the_host() {
         "{events:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A directory an extractor listed has changed when the names in it have,
+/// not when a file in it has.
+#[test]
+fn directory_is_its_list_of_names() {
+    let dir = workspace("listing", &[("src/a.fk", "a"), ("src/in/b.fk", "b")]);
+    let src = dir.join("project/src");
+    let extract = Extract {
+        files: vec![("src".into(), digest(&src))],
+        ..Extract::default()
+    };
+    let changed = || extract.changed(&dir.join("project"));
+    assert!(digest(&src).is_some());
+    assert!(!changed());
+    std::fs::write(src.join("a.fk"), "other").unwrap();
+    std::fs::write(src.join("in/c.fk"), "c").unwrap();
+    std::fs::write(src.join(".a.fk.swp"), "").unwrap();
+    assert!(!changed());
+    std::fs::write(src.join("d.fk"), "d").unwrap();
+    assert!(changed());
+    std::fs::remove_file(src.join("d.fk")).unwrap();
+    assert!(!changed());
+    std::fs::remove_dir_all(src.join("in")).unwrap();
+    assert!(changed());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
