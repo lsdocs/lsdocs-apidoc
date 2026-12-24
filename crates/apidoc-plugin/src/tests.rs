@@ -1322,6 +1322,45 @@ async fn page_scope_sets_no_scope() {
     );
 }
 
+/// The auto directive of a header takes its name whole, and shows its doc
+/// comment; what it declares keeps names without it.
+#[tokio::test]
+async fn auto_directive_of_a_header() {
+    let items = json!([
+        {
+            "kind": "module", "construct": "header", "domain": "c", "path": ["geo/vec.h"],
+            "signature": {"text": "#include \"geo/vec.h\""},
+            "docs": "All about vectors.",
+            "members": [
+                {"kind": "function", "path": ["add"], "docs": "Adds."},
+                {"kind": "namespace", "path": ["geo"]},
+            ],
+        },
+        {"kind": "function", "domain": "c", "path": ["h"]},
+    ]);
+    let page = "```{c:auto-header} geo/vec.h\n```\n\nSee {c:func}`add`.\n";
+    let out = build_family(&[("a.md", page)], json!({"items": items})).await;
+    let (doc, diagnostics) = out
+        .documents
+        .iter()
+        .find(|(d, _)| d.source == "a.md")
+        .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let text = plain_text(&doc.children);
+    assert!(
+        text.contains("All about vectors.") && text.contains("Adds."),
+        "{text}"
+    );
+    assert_eq!(
+        targets(doc),
+        [
+            ("c.geo/vec.h".to_owned(), "header".to_owned()),
+            ("c.add".to_owned(), "function".to_owned()),
+        ]
+    );
+    assert_eq!(links(&doc.children), ["add() -> #c.add"]);
+}
+
 #[tokio::test]
 async fn auto_checks_construct_then_kind() {
     let items = json!([{
@@ -1568,9 +1607,7 @@ impl Language for Tf {
             Tf::C => Vocabulary {
                 constructs: vec![
                     Construct::new("function", ItemKind::Function, "function"),
-                    Construct::new("header", ItemKind::Module, "header")
-                        .scope(ScopeKind::Page)
-                        .no_auto(),
+                    Construct::new("header", ItemKind::Module, "header").scope(ScopeKind::Page),
                 ],
                 roles: vec![RoleDecl::new("func", &["function"])],
                 ..Vocabulary::default()
@@ -1635,6 +1672,7 @@ fn family_declares_every_language() {
         "c:function",
         "c:auto-function",
         "c:header",
+        "c:auto-header",
         "tl:class",
         "tla:class",
     ] {

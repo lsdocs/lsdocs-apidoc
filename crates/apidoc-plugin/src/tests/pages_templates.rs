@@ -269,32 +269,62 @@ fn problems_in_other_templates() {
 }
 
 #[test]
-fn header_has_no_directive() {
-    let items = json!([
-        {"kind": "module", "construct": "header", "path": ["io.h"], "domain": "c", "members": [
-            {"kind": "function", "path": ["open"]},
-            {"kind": "namespace", "path": ["io"]},
-        ]},
-    ]);
-    // Built in: its items, and links to what has a page.
+fn page_of_a_header() {
+    let header = |domain: &str, kind: &str| {
+        json!([
+            {"kind": "module", "construct": "header", "path": ["io.h"], "domain": domain, "members": [
+                {"kind": kind, "path": ["open"]},
+                {"kind": "namespace", "path": ["io"]},
+            ]},
+        ])
+    };
+    // Built in: it, its items, and links to what has a page.
     // (The test family has no directive for a namespace.)
-    let root = project("header-builtin", &[("t/module.md.jinja", "")]);
-    let out = render(TestFamily, &root, &items, &json!({"templates": "t"})).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
-    assert_eq!(out[2].0, "api/c/io.h/index.md");
+    let page = |items: &Value, settings: Value| {
+        let root = project(
+            "header-builtin",
+            &[("t/module.md.jinja", ""), ("t/module.rst.jinja", "")],
+        );
+        let out = render(TestFamily, &root, items, &settings).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        out[2].clone()
+    };
+    let (path, text) = page(&header("c", "function"), json!({"templates": "t"}));
+    assert_eq!(path, "api/c/io.h/index.md");
     assert!(
-        out[2].1.ends_with(
-            "# `io.h`\n\n- [io](../io/index.md)\n\n```{c:auto-function} open\n:with-members:\n```\n"
+        text.ends_with(
+            "# `io.h`\n\n```{c:auto-header} io.h\n:no-members:\n```\n\n\
+             - [io](../io/index.md)\n\n\
+             ```{c:auto-function} open\n:with-members:\n```\n"
         ),
-        "{}",
-        out[2].1
+        "{text}"
     );
-    let root = project("header", &[("t/c/header.md.jinja", "{{ auto(item) }}")]);
-    let error = render(TestFamily, &root, &items, &json!({"templates": "t"})).unwrap_err();
+    let (_, text) = page(
+        &header("c", "function"),
+        json!({"templates": "t", "markup": "rst"}),
+    );
+    assert!(
+        text.contains("====\n\n.. c:auto-header:: io.h\n   :no-members:\n\n- "),
+        "{text}"
+    );
+    // A language can have no auto directive for a header.
+    let (_, text) = page(&header("tl", "class"), json!({"templates": "t"}));
+    assert!(
+        text.contains("# `io.h`\n\n- [io](../io/index.md)\n"),
+        "{text}"
+    );
+    let root = project("header", &[("t/tl/header.md.jinja", "{{ auto(item) }}")]);
+    let error = render(
+        TestFamily,
+        &root,
+        &header("tl", "class"),
+        &json!({"templates": "t"}),
+    )
+    .unwrap_err();
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(
         error,
-        "t/c/header.md.jinja:1: invalid operation: `auto`: `io.h` is a header, \
+        "t/tl/header.md.jinja:1: invalid operation: `auto`: `io.h` is a header, \
          which has no auto directive; place its `members`"
     );
 }

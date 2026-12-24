@@ -8,7 +8,7 @@ use lsdocs_plugin_sdk::protocol::Diagnostic;
 use crate::anchors::AnchorKey;
 use crate::pages::settings::{PageSettings, Split};
 use crate::prepare::Prepared;
-use crate::{Family, Language, ScopeKind, Vocabulary, warning};
+use crate::{Family, Language, Vocabulary, warning};
 
 /// The longest part of a path, in characters, and in bytes: file systems
 /// take 255, with the construct, a number and the extension.
@@ -237,10 +237,12 @@ impl<'i> Layout<'_, 'i> {
     }
 
     /// Whether the module or header `item` has a page, not only those for
-    /// the namespaces a header opens.
+    /// the namespaces a header opens: one with nothing else and no doc
+    /// comment has none.
     fn is_whole(&self, item: &Item, parent: usize) -> bool {
         !self.is_header(item)
             || item.members.is_empty()
+            || item.docs.is_some()
             || item
                 .members
                 .iter()
@@ -284,9 +286,7 @@ impl<'i> Layout<'_, 'i> {
     }
 
     fn is_header(&self, item: &Item) -> bool {
-        self.vocabulary
-            .construct_of(item)
-            .is_some_and(|c| c.scope == ScopeKind::Page)
+        self.vocabulary.is_page(item)
     }
 
     fn is_module(&self, item: &Item) -> bool {

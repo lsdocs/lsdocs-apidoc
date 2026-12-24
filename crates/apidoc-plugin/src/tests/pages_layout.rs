@@ -397,6 +397,20 @@ fn modules_whose_paths_are_one_directory() {
         of(json!([namespace])),
         ["api/index", "api/c/index", "api/c/geo/index"]
     );
+    // It has one for its doc comment.
+    let documented = json!([{
+        "kind": "module", "construct": "header", "path": ["geo.h"], "domain": "c",
+        "docs": "Shapes.", "members": [namespace],
+    }]);
+    assert_eq!(
+        laid_out(TestFamily, &documented, &json!({}), false, all_stems).0,
+        [
+            "api/index",
+            "api/c/index",
+            "api/c/geo.h/index",
+            "api/c/geo/index"
+        ]
+    );
 }
 
 /// The namespaces a header opens are not the header's: others open them.

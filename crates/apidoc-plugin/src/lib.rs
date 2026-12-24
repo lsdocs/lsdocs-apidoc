@@ -32,7 +32,8 @@
 //! - **generates pages** if the setting `pages` has a `root`: an index
 //!   there, a page for each module (`<root>/<its path>/index`), and with
 //!   `split` for the types in it (`class`) or everything in it (`item`).
-//!   An item in no module is on a page for its header. A family of several
+//!   An item in no module is on a page for its header, below what the
+//!   header's own doc comment says. A family of several
 //!   languages has a directory for each domain. A page is made from a Jinja
 //!   template, built in (in the `markup` `md` or `rst`) or the project's,
 //!   and read by the project's parser, so it holds what an author could

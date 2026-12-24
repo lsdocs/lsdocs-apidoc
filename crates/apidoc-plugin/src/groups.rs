@@ -125,7 +125,8 @@ pub(crate) fn resolve<'i, F: Family>(
             }
         }
         for (item, tagged) in order {
-            if !vocabulary.placeable(item) {
+            // A header is in none: a pattern for functions could match it.
+            if !vocabulary.placeable(item) || vocabulary.is_page(item) {
                 if !tagged.is_empty() {
                     let what = item
                         .construct
