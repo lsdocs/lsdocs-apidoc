@@ -909,7 +909,8 @@ impl<'a> Locator<'a> {
             .collect();
         let mut by_end: Vec<usize> = (0..lines.len()).collect();
         by_end.sort_by(|&a, &b| backwards(lines[a]).cmp(backwards(lines[b])));
-        let ordered = map.windows(2).all(|p| p[0].text[1] <= p[1].text[0]);
+        let ordered = map.iter().all(|p| p.text[0] <= p.text[1])
+            && map.windows(2).all(|p| p[0].text[1] <= p[1].text[0]);
         Self {
             map,
             lines,
@@ -1525,10 +1526,19 @@ mod locate_tests {
         turned.reverse();
         let found = locate(docs, &turned, "b.\nmore");
         assert_eq!(found, locate(docs, &map, "b.\nmore"));
+        // A pair that ends before it starts covers nothing, and hides none.
+        let pair = |text, source| DocSpan { text, source };
+        let odd = [
+            pair([0, 3], [0, 3]),
+            pair([3, 3], [3, 3]),
+            pair([4, 2], [4, 2]),
+            pair([3, 6], [3, 6]),
+        ];
+        assert_eq!(locate("\rabb \r", &odd, "abb").len(), 2);
     }
 
-    /// The time for a piece does not grow with the comment: seconds here
-    /// would be minutes.
+    /// Neither the lines nor the map are read through for each piece, which
+    /// takes far longer than this allows.
     #[test]
     fn many_pieces_are_located_fast() {
         let docs: String = (0..20_000).map(|i| format!("- p{i}: The {i}.\n")).collect();
@@ -1540,6 +1550,6 @@ mod locate_tests {
             assert_eq!(locator.locate(&format!("The {i}.")).len(), 1);
         }
         assert_eq!(locator.locate(&docs).len(), 20_000);
-        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }
