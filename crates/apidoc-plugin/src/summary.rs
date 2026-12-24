@@ -220,7 +220,8 @@ impl<L: Language> Renderer<'_, L> {
         let more = self.parse_pieces(piece, page, parsed).await;
         let key = self.key_of(item, &body, origin.as_ref());
         let nodes = parsed.get(&key).or_else(|| more.get(&key));
-        let nodes = self.put(item, nodes.cloned().unwrap_or_default());
+        let nodes = self.moved(item, nodes.cloned().unwrap_or_default());
+        let nodes = self.put(item, nodes);
         let Some(mut nodes) = first_in(nodes) else {
             return Vec::new();
         };

@@ -267,3 +267,85 @@ async fn warnings_in_a_doc_comment_are_reported_once() {
         .collect();
     assert_eq!(placed, ["a.md", "b.md"]);
 }
+
+/// Each node of `document` that `wanted` takes, as its file and the text it
+/// is at there; `files` are those of the project, `/`-separated.
+fn places<'s>(
+    document: &lsdocs_plugin_sdk::doctree::Document,
+    files: &[(&'static str, &'s str)],
+    wanted: impl Fn(&Node) -> bool,
+) -> Vec<(&'static str, &'s str)> {
+    document
+        .descendants()
+        .filter(|n| wanted(n))
+        .map(|node| {
+            let span = node.span().unwrap_or_else(|| panic!("no span: {node:?}"));
+            let file = document.source_of(span).unwrap();
+            assert!(!file.contains('\\'), "{file}");
+            let (name, text) = files.iter().find(|(f, _)| file.ends_with(f)).unwrap();
+            (*name, &text[span.start as usize..span.end as usize])
+        })
+        .collect()
+}
+
+/// So a later hook's warning about one is in the file to change.
+#[tokio::test]
+async fn placed_nodes_point_into_their_file() {
+    let source = "fk pkg\n# See {fk:func}`missing` and [this](x.md).\n# \n# ```{fk:auto-function} helper\n# ```\n";
+    let helper = "fk helper\n# As {fk:func}`nowhere`.\n";
+    let mut items = pkg_in(source);
+    let docs = "As {fk:func}`nowhere`.";
+    let function = &mut items[0]["members"][0];
+    function["docs"] = json!(docs);
+    function["docs_map"] = json!(lsdocs_apidoc::docs_map_of_lines(docs, &[12]));
+    function["location"] = json!({"file": "src/helper.fk", "line": 1});
+    let guide = format!("# Guide\n\n{PLACE_PKG}");
+    let summary = "```{fk:auto-module} pkg\n:with-summary:\n:no-members:\n```\n";
+    let out = build_run(
+        &[("a.md", &guide), ("b.md", summary)],
+        json!({"items": items}),
+    )
+    .await;
+    let (a, b) = (&out.documents[0].0, &out.documents[1].0);
+    assert_eq!(a.sources.len(), 2, "{:?}", a.sources);
+
+    let files = [
+        ("a.md", guide.as_str()),
+        ("b.md", summary),
+        ("src/pkg.fk", source),
+        ("src/helper.fk", helper),
+    ];
+    let reference = |n: &Node| matches!(n, Node::PendingReference(_));
+    let expected = [
+        ("src/pkg.fk", "{fk:func}`missing`"),
+        ("src/helper.fk", "{fk:func}`nowhere`"),
+    ];
+    assert_eq!(places(a, &files, reference), expected);
+    // On every page that shows them.
+    assert_eq!(places(b, &files, reference), expected);
+    let link = |n: &Node| matches!(n, Node::Link(l) if l.url == "x.md");
+    assert_eq!(places(a, &files, link), [("src/pkg.fk", "[this](x.md)")]);
+
+    // What the plugin wrote is at the directive that placed it, in the doc
+    // comment for `helper`.
+    let signature = |n: &Node| matches!(n, Node::CodeBlock(_));
+    let found = places(a, &files, signature);
+    let found: Vec<_> = found
+        .iter()
+        .map(|(f, text)| (*f, text.trim_end()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("a.md", PLACE_PKG.trim_end()),
+            ("src/pkg.fk", "```{fk:auto-function} helper\n# ```"),
+        ]
+    );
+    // A node the parser gave no place is where the one around it is.
+    let text = |n: &Node| matches!(n, Node::Text(t) if t.value.contains("See"));
+    let [(file, at)] = places(a, &files, text)[..] else {
+        panic!("{a:?}");
+    };
+    assert_eq!(file, "src/pkg.fk");
+    assert!(at.starts_with("See "), "{at}");
+}

@@ -1688,8 +1688,9 @@ impl<F: Family> RewriteDocument for Place<F> {
             let mut placed = false;
             for language in family.languages() {
                 let bare = primary.as_deref() == Some(language.domain());
-                let renderer =
-                    render::Renderer::new(language, &options, &state.syntax.0, ctx).bare(bare);
+                let renderer = render::Renderer::new(language, &options, &state.syntax.0, ctx)
+                    .bare(bare)
+                    .on_page(document);
                 placed |=
                     domain::expand_page(language, state, &renderer, document, &mut diagnostics)
                         .await;

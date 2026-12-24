@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use lsdocs_apidoc::docstring::{self, Docs, Entry, Locator};
 use lsdocs_apidoc::{DocNode, DocStyle, Index, Item, RecordedNode};
 use lsdocs_plugin_sdk::doctree::{
-    Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Emphasis,
-    InlineCode, Link, LinkTarget, Node, Paragraph, PendingReference, Role, Span, Strong,
+    Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Document,
+    Emphasis, InlineCode, Link, LinkTarget, Node, Paragraph, PendingReference, Role, Span, Strong,
     plain_text, text,
 };
-use lsdocs_plugin_sdk::fragment::map_offset;
+use lsdocs_plugin_sdk::fragment::{move_spans, pin_spans, spans_to_origin};
 use lsdocs_plugin_sdk::protocol::{
     Diagnostic, Fragment, FragmentContext, HostParseParams, Origin, OriginSpan, Severity,
 };
@@ -56,6 +56,9 @@ pub(crate) struct Renderer<'a, L: Language> {
     images: Images,
     ctx: &'a Context,
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
+    /// The page items are placed on, without its content: its `sources`
+    /// get the files of the doc comments shown.
+    page: Arc<Mutex<Document>>,
 }
 
 /// Parsed doc comment pieces, by their syntax, text and where they come
@@ -115,7 +118,34 @@ impl<'a, L: Language> Renderer<'a, L> {
             language,
             ctx,
             diagnostics: Arc::default(),
+            page: Arc::default(),
         }
+    }
+
+    /// This renderer, placing items on `page`.
+    pub fn on_page(mut self, page: &Document) -> Self {
+        let mut own = Document::new(page.source.as_str());
+        own.sources.clone_from(&page.sources);
+        self.page = Arc::new(Mutex::new(own));
+        self
+    }
+
+    /// The files the page's content comes from, those of the doc comments
+    /// shown so far added.
+    pub fn sources(&self) -> Vec<String> {
+        let page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+        page.sources.clone()
+    }
+
+    /// `nodes`, a parsed piece of `item`'s doc comment, for the page: their
+    /// spans name the file.
+    pub fn moved(&self, item: &Item, mut nodes: Vec<Node>) -> Vec<Node> {
+        // Without a file, they have none.
+        if let Some(file) = self.file(item) {
+            let mut page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+            move_spans(&mut nodes, &Document::new(file), &mut page);
+        }
+        nodes
     }
 
     /// This renderer, copying the images of the doc comments it parses.
@@ -143,6 +173,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             images: self.images.clone(),
             ctx: self.ctx,
             diagnostics: Arc::clone(&self.diagnostics),
+            page: Arc::clone(&self.page),
         }
     }
 
@@ -404,7 +435,10 @@ impl<'a, L: Language> Renderer<'a, L> {
                     }
                     let mut nodes = result.document.children;
                     self.code_blocks(&mut nodes);
-                    locate(&mut nodes, &text, from.as_ref());
+                    match &from {
+                        Some(origin) => spans_to_origin(&mut nodes, &text, origin),
+                        None => pin_spans(&mut nodes, None),
+                    }
                     let mut problem = |node: &Node, message: String| match &from {
                         Some(origin) => self.push(Diagnostic {
                             source: Some(origin.source.clone()),
@@ -671,7 +705,8 @@ impl<'a, L: Language> Renderer<'a, L> {
         let get = |text: &str| {
             let origin = self.origin(item, &locator, &docs, text);
             let key = self.key_of(item, text, origin.as_ref());
-            self.put(item, parsed.get(&key).cloned().unwrap_or_default())
+            let nodes = parsed.get(&key).cloned().unwrap_or_default();
+            self.put(item, self.moved(item, nodes))
         };
         // Text the framework shows itself, with the references in it.
         let inlines = |text: &str| {
@@ -878,14 +913,18 @@ pub(crate) fn has_fences(syntax: &FileSyntax) -> bool {
 }
 
 /// The path of an item's file for an origin: `file` if absolute, or else
-/// joined to the project `root` with `/`, as both are written (a `\\` from
-/// `Path::join` on Windows would mix separators).
+/// joined to the project `root`; with `/` separators.
 pub(crate) fn origin_path(root: Option<&str>, file: &str) -> String {
-    match root {
+    let path = match root {
         Some(root) if !file.starts_with('/') && !Path::new(file).is_absolute() => {
             format!("{}/{file}", root.trim_end_matches(['/', '\\']))
         }
         _ => file.to_owned(),
+    };
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
     }
 }
 
@@ -1162,22 +1201,6 @@ pub(crate) fn located(mut d: Diagnostic) -> Diagnostic {
         d.severity = Severity::Warning;
     }
     d
-}
-
-/// Gives `nodes`, parsed from `text`, their spans in the file `origin` says
-/// it comes from; none where that is not known.
-fn locate(nodes: &mut [Node], text: &str, origin: Option<&Origin>) {
-    for node in nodes {
-        let span = node.span_mut();
-        *span = span.zip(origin).and_then(|(span, origin)| {
-            let start = map_offset(text, &origin.spans, span.start, false)?;
-            let end = map_offset(text, &origin.spans, span.end, true)?;
-            Some(Span::new(start, end.max(start)))
-        });
-        if let Some(children) = node.children_mut() {
-            locate(children, text, origin);
-        }
-    }
 }
 
 /// The pieces of a doc comment that are markup to parse.

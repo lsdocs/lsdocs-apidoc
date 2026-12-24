@@ -42,10 +42,10 @@ documentation (https://lsdocs.github.io, "API documentation").
   pages count, and those removed by then do not. Those in a page generated
   in a later stage (a late page) are not indexed, nor expanded after
   `place`.
-- A warning about a directive or reference in a placed doc comment points
-  into the source file. Every node the doc comment brings to the page has
-  the span of the directive that placed it, so another plugin's warning
-  about one points there.
+- A node a doc comment brings to a page has its span in the source file,
+  so any plugin's warning about it points there. What the framework writes
+  itself (signatures, titles, types), and text whose place in the file is
+  not known, has the span of the directive that placed the item.
 - Directives of one language plugin inside a doc comment another one
   places are not indexed, and are expanded only if their plugin is
   configured after the other.
