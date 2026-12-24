@@ -320,9 +320,12 @@ struct Expansion<'a, L: Language> {
 
 impl<L: Language> Expansion<'_, L> {
     /// Reports `diagnostic`, on the page or in a doc comment, `written`
-    /// there.
+    /// there: one being placed, or, for what another domain or an earlier
+    /// pass placed, one its span is in.
     fn report(&mut self, written: Option<&Written>, diagnostic: Diagnostic) {
-        self.diagnostics.extend(match written {
+        let in_docs =
+            !self.showing.is_empty() || diagnostic.span.is_some_and(|s| s.source.is_some());
+        self.diagnostics.extend(match written.filter(|_| in_docs) {
             Some(written) => written.locate(diagnostic),
             None => Some(diagnostic),
         });
@@ -338,8 +341,6 @@ impl<L: Language> Expansion<'_, L> {
             let language = self.language;
             let domain = language.domain();
             let mut inner = scope.clone();
-            // Whether they are from doc comments.
-            let in_docs = !self.showing.is_empty();
             let mut problems = Vec::new();
             let nodes = expand(
                 language,
@@ -351,7 +352,7 @@ impl<L: Language> Expansion<'_, L> {
                 &mut problems,
             );
             for (written, problem) in problems {
-                self.report(written.as_ref().filter(|_| in_docs), problem);
+                self.report(written.as_ref(), problem);
             }
             let mut autos = Vec::new();
             collect_autos(domain, &nodes, &mut autos);
@@ -385,7 +386,7 @@ impl<L: Language> Expansion<'_, L> {
                             },
                         };
                         self.report(
-                            written.as_ref().filter(|_| in_docs),
+                            written.as_ref(),
                             warning(span, format!("{domain}:auto-{construct}: {what}")),
                         );
                         rendered.push(Vec::new());

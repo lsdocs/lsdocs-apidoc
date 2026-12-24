@@ -139,7 +139,7 @@ impl<'a, L: Language> Renderer<'a, L> {
 
     /// `nodes`, a parsed piece of `item`'s doc comment, for the page: their
     /// spans name the file.
-    pub fn moved(&self, item: &Item, mut nodes: Vec<Node>) -> Vec<Node> {
+    pub fn for_page(&self, item: &Item, mut nodes: Vec<Node>) -> Vec<Node> {
         // Without a file, they have none.
         if let Some(file) = self.file(item) {
             let mut page = self.page.lock().unwrap_or_else(PoisonError::into_inner);
@@ -706,7 +706,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             let origin = self.origin(item, &locator, &docs, text);
             let key = self.key_of(item, text, origin.as_ref());
             let nodes = parsed.get(&key).cloned().unwrap_or_default();
-            self.put(item, self.moved(item, nodes))
+            self.put(item, self.for_page(item, nodes))
         };
         // Text the framework shows itself, with the references in it.
         let inlines = |text: &str| {

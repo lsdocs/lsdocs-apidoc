@@ -349,3 +349,41 @@ async fn placed_nodes_point_into_their_file() {
     assert_eq!(file, "src/pkg.fk");
     assert!(at.starts_with("See "), "{at}");
 }
+
+/// Directives of another domain in a doc comment, which are expanded after
+/// it is placed: theirs, too, are places in its file.
+#[tokio::test]
+async fn placed_nodes_of_another_domain() {
+    let app =
+        "app\n# ```{c:auto-function} nope\n# ```\n# \n# ```{c:auto-function} lib.add\n# ```\n";
+    let lib = "add\n# As {c:func}`nowhere`.\n";
+    let located = |file: &str, source: &str, mut item: Value| {
+        let from = &pkg_in(source)[0];
+        item["docs"] = from["docs"].clone();
+        item["docs_map"] = from["docs_map"].clone();
+        item["location"] = json!({"file": file, "line": 1});
+        item
+    };
+    let add = json!({"kind": "function", "path": ["lib", "add"]});
+    let items = json!([
+        located("src/app.tl", app, json!({"kind": "module", "path": ["app"], "domain": "tl"})),
+        {"kind": "module", "path": ["lib"], "domain": "c",
+         "members": [located("src/lib.h", lib, add)]},
+    ]);
+    let once = "```{tl:auto-module} app\n```\n";
+    let twice = format!("{once}\n{once}");
+    let out =
+        super::build_family(&[("a.md", &twice), ("b.md", once)], json!({"items": items})).await;
+
+    let found = warnings_at(&out, "no item named", app);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].0.ends_with("src/app.tl"), "{found:?}");
+    let reference = |n: &Node| matches!(n, Node::PendingReference(_));
+    let files = [("src/app.tl", app), ("src/lib.h", lib)];
+    let expected = ("src/lib.h", "{c:func}`nowhere`");
+    assert_eq!(
+        places(&out.documents[0].0, &files, reference),
+        [expected; 2]
+    );
+    assert_eq!(places(&out.documents[1].0, &files, reference), [expected]);
+}
