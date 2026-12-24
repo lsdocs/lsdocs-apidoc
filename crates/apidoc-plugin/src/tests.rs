@@ -11,6 +11,7 @@ mod exports;
 mod extraction;
 mod groups;
 mod pages_layout;
+mod pages_templates;
 mod placed_directives;
 mod reexports;
 

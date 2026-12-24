@@ -1,0 +1,5 @@
+:title: ``{{ item.name }}``
+
+{{ ("``" ~ item.qualified_name ~ "``") | underline("=") }}
+
+{{ auto(item, members=true) }}

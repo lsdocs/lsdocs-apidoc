@@ -1,0 +1,8 @@
+:title: ``{{ item.name }}``
+
+{{ ("``" ~ item.qualified_name ~ "``") | underline("=") }}
+
+{{ auto(item, members=(split == "module"), summary=true) }}
+{% if split != "module" %}{% for member in members if member.directive and not member.page and not member.is_module %}
+{{ auto(member, members=true) }}
+{% endfor %}{% endif %}

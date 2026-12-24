@@ -1,0 +1,8 @@
+:title: ``{{ item.name }}``
+
+{{ ("``" ~ item.name ~ "``") | underline("=") }}
+
+{% for member in members if member.page %}- {{ link(member.page) }}
+{% endfor %}{% for member in members if member.directive and not member.page %}
+{{ auto(member, members=true) }}
+{% endfor %}

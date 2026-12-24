@@ -1,0 +1,6 @@
+:title: ``{{ title }}``
+
+{{ title | underline("=") }}
+
+{% for page in pages %}- {{ link(page) }}
+{% endfor %}

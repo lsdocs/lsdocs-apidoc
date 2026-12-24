@@ -24,6 +24,17 @@ impl Groups {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// The groups of each of `domain`'s items, by its path.
+    pub fn by_path(&self, domain: &str) -> BTreeMap<&[String], Vec<&str>> {
+        let mut out: BTreeMap<&[String], Vec<&str>> = BTreeMap::new();
+        for (name, paths) in self.0.get(domain).into_iter().flatten() {
+            for path in paths {
+                out.entry(path).or_default().push(name);
+            }
+        }
+        out
+    }
+
     fn add(&mut self, domain: &str, name: &str, path: &[String]) {
         self.0
             .entry(domain.to_owned())
