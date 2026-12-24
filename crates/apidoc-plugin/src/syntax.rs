@@ -1,11 +1,18 @@
 //! The syntax of doc comments by the file they are written in: the
 //! `doc_format` and `doc_style` of the entry (a `paths` entry, say) with
-//! the longest path holding the file, else the plugin-wide setting, else
-//! the language's default. Each key resolves on its own.
+//! the longest path holding the file, else the preset the setting
+//! `auto_directive_defaults` gives, else the plugin-wide setting, else
+//! the language's default. Each key resolves on its own, but an entry with
+//! a `doc_style` takes no markup from the preset either.
+
+use std::collections::BTreeMap;
 
 use lsdocs_apidoc::DocStyle;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::defaults::AutoDefaults;
+use crate::{Language, Options};
 
 /// The doc comment syntax of a file: the extension of the parser for its
 /// markup, and its docstring convention.
@@ -15,6 +22,35 @@ pub(crate) struct FileSyntax {
     pub format: String,
     /// The docstring convention.
     pub style: DocStyle,
+    /// The extension set for the markup, whatever a preset says: that of a
+    /// preset whose style is written in any.
+    pub configured: String,
+}
+
+/// The syntax of the doc comments in each file, keyed by [`file_key`], of
+/// each domain: two of one plugin may share a file.
+pub(crate) type FileSyntaxes = BTreeMap<String, BTreeMap<String, FileSyntax>>;
+
+impl FileSyntax {
+    /// This syntax with `preset` picked: its style, and the markup that
+    /// style is written in, if it is always the same one.
+    pub fn with_preset(&self, preset: DocStyle) -> Self {
+        let format = match preset {
+            DocStyle::Sphinx => Some("rst"),
+            DocStyle::Doxygen | DocStyle::Jsdoc => Some("md"),
+            DocStyle::Plain | DocStyle::Google | DocStyle::Numpy => None,
+        };
+        Self {
+            format: format.map_or_else(|| self.configured.clone(), str::to_owned),
+            style: preset,
+            configured: self.configured.clone(),
+        }
+    }
+}
+
+/// The style named `name`; an error says which there are.
+pub(crate) fn style_named(name: &str) -> Result<DocStyle, String> {
+    serde_json::from_value(Value::from(name)).map_err(|_| format!("`{name}` (one of {STYLES})"))
 }
 
 /// One entry's path and the syntax keys it sets.
@@ -83,6 +119,38 @@ pub(crate) fn read_entries(options: &Value, option: &str) -> Result<Entries, Str
 }
 
 impl Entries {
+    /// The syntax of `language`'s doc comments in `file`: as
+    /// [`Entries::resolve`], but the preset `options` give the domain by
+    /// default comes before the plugin-wide settings. An entry with a style
+    /// of its own takes nothing from it.
+    pub fn syntax_of(
+        &self,
+        language: &impl Language,
+        options: &Options,
+        file: Option<&str>,
+    ) -> FileSyntax {
+        let default = (language.doc_format(), language.doc_style());
+        let plugin = (options.doc_format.as_deref(), options.doc_style);
+        let preset = AutoDefaults::of(options, language.domain()).preset;
+        let configured = self.resolve(file, plugin, default);
+        let Some(preset) = preset else {
+            return configured;
+        };
+        let with = self.resolve(None, plugin, default).with_preset(preset);
+        let styled = file.map(normalise).is_some_and(|file| {
+            self.0
+                .iter()
+                .any(|e| e.style.is_some() && holds(&e.path, &file))
+        });
+        if styled {
+            return configured;
+        }
+        FileSyntax {
+            configured: configured.format,
+            ..self.resolve(file, (Some(&with.format), Some(with.style)), default)
+        }
+    }
+
     /// The syntax of the doc comments in `file` (relative to the project
     /// directory; `None` if unknown): each key from the longest entry path
     /// holding the file that sets it, else `plugin` (the plugin-wide
@@ -98,12 +166,14 @@ impl Entries {
             Some(file) => self.0.iter().filter(|e| holds(&e.path, file)).collect(),
             None => Vec::new(),
         };
+        let format = holding
+            .iter()
+            .find_map(|e| e.format.clone())
+            .or_else(|| plugin.0.map(str::to_owned))
+            .unwrap_or_else(|| default.0.to_owned());
         FileSyntax {
-            format: holding
-                .iter()
-                .find_map(|e| e.format.clone())
-                .or_else(|| plugin.0.map(str::to_owned))
-                .unwrap_or_else(|| default.0.to_owned()),
+            configured: format.clone(),
+            format,
             style: holding
                 .iter()
                 .find_map(|e| e.style)

@@ -1,12 +1,13 @@
 //! Items to document nodes, for the items auto directives place in
 //! hand-written pages.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lsdocs_apidoc::docstring::{self, Docs, Entry, Locator};
-use lsdocs_apidoc::{DocNode, Index, Item, RecordedNode};
+use lsdocs_apidoc::{DocNode, DocStyle, Index, Item, RecordedNode};
 use lsdocs_plugin_sdk::doctree::{
     Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Emphasis,
     InlineCode, Link, LinkTarget, Node, Paragraph, Role, Span, Strong, text,
@@ -18,24 +19,40 @@ use lsdocs_plugin_sdk::protocol::{
 use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
 
-use crate::syntax::{FileSyntax, file_key};
+use crate::defaults::AutoDefaults;
+use crate::syntax::{Entries, FileSyntax, FileSyntaxes, file_key};
 use crate::{Language, Options, State, domain, names, showing, warning};
+
+/// What an item's block has besides its own documentation.
+pub(crate) struct Block {
+    /// Whether its members' blocks are in it.
+    pub members: bool,
+    /// Whether a group placed it.
+    pub grouped: bool,
+    /// What comes before the members.
+    pub summary: Vec<Node>,
+}
 
 /// Renders items, parsing doc comments through the host.
 pub(crate) struct Renderer<'a, L: Language> {
     pub language: &'a L,
     /// The language's vocabulary, built once.
-    vocabulary: crate::Vocabulary,
+    vocabulary: Arc<crate::Vocabulary>,
     /// Whether unprefixed roles are this domain's (`primary`).
     bare: bool,
-    /// The doc comment syntax of each item's file, keyed by
+    /// The doc comment syntax of each file the domain's items are in, by
     /// [`crate::syntax::file_key`].
-    files: &'a BTreeMap<String, FileSyntax>,
+    files: Option<&'a BTreeMap<String, FileSyntax>>,
+    /// What the domain's auto directives do unless told otherwise.
+    pub defaults: AutoDefaults,
     /// The syntax of a doc comment whose file is unknown or not in `files`:
     /// the plugin-wide settings, else the language's defaults.
     fallback: FileSyntax,
+    /// The dialect preset the doc comments are read with, whatever their
+    /// files' syntax is.
+    preset: Option<DocStyle>,
     ctx: &'a Context,
-    pub diagnostics: Mutex<Vec<Diagnostic>>,
+    diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
 }
 
 /// Parsed doc comment pieces, by their syntax, text and where they come
@@ -81,24 +98,49 @@ impl<'a, L: Language> Renderer<'a, L> {
     pub fn new(
         language: &'a L,
         options: &Options,
-        files: &'a BTreeMap<String, FileSyntax>,
+        files: &'a FileSyntaxes,
         ctx: &'a Context,
     ) -> Self {
         Self {
-            files,
-            fallback: FileSyntax {
-                format: options
-                    .doc_format
-                    .clone()
-                    .unwrap_or_else(|| language.doc_format().to_owned()),
-                style: options.doc_style.unwrap_or_else(|| language.doc_style()),
-            },
-            vocabulary: language.vocabulary(),
+            files: files.get(language.domain()),
+            fallback: Entries::default().syntax_of(language, options, None),
+            defaults: AutoDefaults::of(options, language.domain()),
+            vocabulary: Arc::new(language.vocabulary()),
+            preset: None,
             bare: true,
             language,
             ctx,
-            diagnostics: Mutex::default(),
+            diagnostics: Arc::default(),
         }
+    }
+
+    /// This renderer, reading doc comments with `preset` if there is one.
+    /// The problems it finds are this one's.
+    pub fn with_preset(&self, preset: Option<DocStyle>) -> Self {
+        Self {
+            language: self.language,
+            vocabulary: Arc::clone(&self.vocabulary),
+            bare: self.bare,
+            files: self.files,
+            defaults: self.defaults,
+            fallback: self.fallback.clone(),
+            preset,
+            ctx: self.ctx,
+            diagnostics: Arc::clone(&self.diagnostics),
+        }
+    }
+
+    /// This renderer, the problems it finds left aside.
+    pub fn quiet(&self) -> Self {
+        Self {
+            diagnostics: Arc::default(),
+            ..self.with_preset(self.preset)
+        }
+    }
+
+    /// The language's vocabulary.
+    pub fn vocabulary(&self) -> &crate::Vocabulary {
+        &self.vocabulary
     }
 
     fn warn(&self, message: String) {
@@ -129,7 +171,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             .into_iter()
             .map(|text| {
                 key(
-                    syntax,
+                    &syntax,
                     &text,
                     self.origin(item, &locator, &docs, &text).as_ref(),
                 )
@@ -147,12 +189,22 @@ impl<'a, L: Language> Renderer<'a, L> {
         )
     }
 
-    /// The doc comment syntax of `item`'s file.
-    fn syntax_of(&self, item: &Item) -> &FileSyntax {
+    /// The syntax `item`'s doc comment is read in: its file's, or the
+    /// preset's.
+    pub fn syntax_of(&self, item: &Item) -> Cow<'_, FileSyntax> {
+        let of_file = self.syntax_of_file(item);
+        match self.preset {
+            Some(preset) => Cow::Owned(of_file.with_preset(preset)),
+            None => Cow::Borrowed(of_file),
+        }
+    }
+
+    /// The syntax the settings give `item`'s file.
+    fn syntax_of_file(&self, item: &Item) -> &FileSyntax {
         item.location
             .as_ref()
             .and_then(|l| {
-                self.files
+                self.files?
                     .get(&file_key(self.ctx.project().root.as_deref(), &l.file))
             })
             .unwrap_or(&self.fallback)
@@ -178,20 +230,27 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 
     /// `item`'s doc comment without its group tags, and their groups.
-    fn text(&self, item: &Item) -> Option<(String, Vec<String>)> {
+    pub fn text(&self, item: &Item) -> Option<(String, Vec<String>)> {
         Some(self.without_tags(item, item.docs.as_deref()?))
     }
 
     /// `docs`, a doc comment of `item`, without its group tags, and their
-    /// groups.
+    /// groups: those the settings read. What a preset reads as a tag too
+    /// is not shown, but names no group.
     fn without_tags(&self, item: &Item, docs: &str) -> (String, Vec<String>) {
-        let syntax = self.syntax_of(item);
-        docstring::take_groups(docs, syntax.style, has_fences(syntax))
+        let take = |docs: &str, syntax: &FileSyntax| {
+            docstring::take_groups(docs, syntax.style, has_fences(syntax))
+        };
+        let (docs, groups) = take(docs, self.syntax_of_file(item));
+        match self.preset {
+            Some(_) => (take(&docs, &self.syntax_of(item)).0, groups),
+            None => (docs, groups),
+        }
     }
 
     /// What `item`'s doc comment and its extractor say; `None` for
     /// nothing.
-    fn docs(&self, item: &Item) -> Option<Docs> {
+    pub fn docs(&self, item: &Item) -> Option<Docs> {
         let written = self
             .text(item)
             .filter(|(d, _)| !d.trim().is_empty())
@@ -210,7 +269,7 @@ impl<'a, L: Language> Renderer<'a, L> {
                     })
                     .collect();
                 let syntax = self.syntax_of(item);
-                docstring::parse_in(&lines.join("\n"), syntax.style, has_fences(syntax))
+                docstring::parse_in(&lines.join("\n"), syntax.style, has_fences(&syntax))
             });
         if written.is_none() && item.deprecated.is_none() && item.sections.is_empty() {
             return None;
@@ -226,7 +285,7 @@ impl<'a, L: Language> Renderer<'a, L> {
     /// Where `piece`, a part of `docs` (what `item`'s doc comment says),
     /// comes from: its file and the spans `locator`, of the comment
     /// without its group tags, finds. `None` if unknown.
-    fn origin(
+    pub fn origin(
         &self,
         item: &Item,
         locator: &Locator<'_>,
@@ -287,9 +346,20 @@ impl<'a, L: Language> Renderer<'a, L> {
                 }
             }
         }
+        self.parse_pieces(pieces_of, page, known).await
+    }
+
+    /// Parses `pieces` of doc comments, each with its syntax and origin,
+    /// as [`Renderer::parse_docs`] does those of items.
+    pub async fn parse_pieces(
+        &self,
+        pieces: Vec<(Cow<'_, FileSyntax>, String, Option<Origin>)>,
+        page: &str,
+        known: &Parsed,
+    ) -> Parsed {
         let mut parsed = Parsed::new();
-        for (syntax, text, origin) in pieces_of {
-            let key = key(syntax, &text, origin.as_ref());
+        for (syntax, text, origin) in pieces {
+            let key = key(&syntax, &text, origin.as_ref());
             if text.trim().is_empty() || parsed.contains_key(&key) || known.contains_key(&key) {
                 continue;
             }
@@ -358,20 +428,24 @@ impl<'a, L: Language> Renderer<'a, L> {
         }
     }
 
-    /// `item` for a hand-written page (`<domain>:auto`): a block with its
-    /// signature, documentation and, if `members`, its members' blocks (no
-    /// heading). `grouped` is whether a group placed it. It has an anchor
+    /// `item` for a hand-written page (`<domain>:auto`), with what `shown`
+    /// says: a block with its signature, documentation, summary and
+    /// members' blocks (no heading). It has an anchor
     /// where links go to it.
     /// The doc comments come parsed, as `generate` parsed them for `page`.
     pub fn auto(
         &self,
         item: &Item,
-        members: bool,
-        grouped: bool,
+        shown: Block,
         page: &str,
         state: &State,
         parsed: &Parsed,
     ) -> Node {
+        let Block {
+            members,
+            grouped,
+            summary,
+        } = shown;
         let domain = self.language.domain();
         let owner = state
             .owners
@@ -383,6 +457,7 @@ impl<'a, L: Language> Renderer<'a, L> {
         let written = showing::Written {
             file: self.file(item),
             elsewhere: owner.is_some_and(|owner| owner.page != page),
+            preset: self.preset,
         };
         let mut children = Vec::new();
         if target {
@@ -398,9 +473,15 @@ impl<'a, L: Language> Renderer<'a, L> {
         children.push(self.signature(item));
         children.extend(self.documentation(item, page, parsed, &state.index.0, &written));
         children.extend(self.reexport(item, page, state));
+        children.extend(summary);
         if members {
-            for member in state.listing().listed(item, domain) {
-                children.push(self.auto(member, true, grouped, page, state, parsed));
+            for member in state.listing(self.preset).listed(item, domain) {
+                let shown = Block {
+                    members,
+                    grouped,
+                    summary: Vec::new(),
+                };
+                children.push(self.auto(member, shown, page, state, parsed));
             }
         }
         let mut block = api_item(domain, item, children);
@@ -438,6 +519,47 @@ impl<'a, L: Language> Renderer<'a, L> {
         })
     }
 
+    /// What `text`, a piece of `item`'s doc comment from `origin`, is
+    /// parsed as.
+    pub fn key_of(&self, item: &Item, text: &str, origin: Option<&Origin>) -> PieceKey {
+        key(&self.syntax_of(item), text, origin)
+    }
+
+    /// `nodes`, a parsed piece of `item`'s doc comment, with the nodes its
+    /// extractor recorded in place.
+    pub fn put(&self, item: &Item, nodes: Vec<Node>) -> Vec<Node> {
+        if item.docs_nodes.is_empty() {
+            return nodes;
+        }
+        let (nodes, diagnostics) = put_nodes(nodes, &item.docs_nodes);
+        for d in diagnostics {
+            self.push(d);
+        }
+        nodes
+    }
+
+    /// Resolves the references in `nodes`, of `item`'s doc comment shown on
+    /// `page`, against the plugin's index: this domain, then its fallbacks
+    /// (every domain of the family is indexed before pages render).
+    pub fn resolve(
+        &self,
+        nodes: &mut Vec<Node>,
+        item: &Item,
+        page: &str,
+        index: &Index,
+    ) -> Vec<Diagnostic> {
+        let mut problems = Vec::new();
+        domain::resolve_roles(
+            self.language,
+            &domain::Lookup::new(index, &self.vocabulary.fallback).bare(self.bare),
+            nodes,
+            page,
+            &item.path,
+            &mut problems,
+        );
+        problems
+    }
+
     /// An item's documentation: its doc comment's parts, with references
     /// in them resolved from the item.
     fn documentation(
@@ -454,20 +576,9 @@ impl<'a, L: Language> Renderer<'a, L> {
         let without_tags = self.text(item).unwrap_or_default().0;
         let locator = Locator::new(&without_tags, &item.docs_map);
         let get = |text: &str| {
-            let key = key(
-                self.syntax_of(item),
-                text,
-                self.origin(item, &locator, &docs, text).as_ref(),
-            );
-            let nodes = parsed.get(&key).cloned().unwrap_or_default();
-            if item.docs_nodes.is_empty() {
-                return nodes;
-            }
-            let (nodes, diagnostics) = put_nodes(nodes, &item.docs_nodes);
-            for d in diagnostics {
-                self.push(d);
-            }
-            nodes
+            let origin = self.origin(item, &locator, &docs, text);
+            let key = self.key_of(item, text, origin.as_ref());
+            self.put(item, parsed.get(&key).cloned().unwrap_or_default())
         };
         // Text the framework shows itself, with the references in it.
         let inlines = |text: &str| {
@@ -594,17 +705,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             out.push(field_title("See also"));
             out.extend(self.related(&docs.see_also, &get));
         }
-        let mut problems = Vec::new();
-        // Against the plugin's index: this domain, then its fallbacks
-        // (every domain of the family is indexed before pages render).
-        domain::resolve_roles(
-            self.language,
-            &domain::Lookup::new(index, &self.vocabulary.fallback).bare(self.bare),
-            &mut out,
-            page,
-            &item.path,
-            &mut problems,
-        );
+        let problems = self.resolve(&mut out, item, page, index);
         for problem in problems.into_iter().filter_map(|p| place.locate(p)) {
             self.push(problem);
         }
@@ -1087,7 +1188,7 @@ pub(crate) fn api_item(domain: &str, item: &Item, children: Vec<Node>) -> Node {
     })
 }
 
-fn field_title(title: &str) -> Node {
+pub(crate) fn field_title(title: &str) -> Node {
     Node::Paragraph(Paragraph {
         span: None,
         children: vec![Node::Strong(Strong {

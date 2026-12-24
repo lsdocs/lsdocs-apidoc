@@ -25,6 +25,7 @@ fn resolve(entries: &Entries, file: Option<&str>) -> FileSyntax {
 fn syntax_of(format: &str, style: DocStyle) -> FileSyntax {
     FileSyntax {
         format: format.to_owned(),
+        configured: format.to_owned(),
         style,
     }
 }

@@ -20,7 +20,16 @@
 //!   text parsed by the project's parser for the doc markup
 //!   (`host/parse`), so Markdown or reStructuredText in a docstring
 //!   becomes real document nodes. A member the item's own doc comment
-//!   places is shown there, and not again in the list of members;
+//!   places is shown there, and not again in the list of members.
+//!   `:with-summary:` puts tables of the direct members before them, one
+//!   for each kind, each with a link and the first paragraph of its doc
+//!   comment; with `:no-members:`, only those. `:dialect-preset: name`
+//!   reads the doc comments shown in that `doc_style`, whatever the
+//!   settings say, and in the markup that style is written in: `sphinx`
+//!   in reStructuredText, `doxygen` and `jsdoc` in Markdown, the others in
+//!   the one set. The directives in those doc comments take it on, unless
+//!   they set their own. What is read before any directive, the groups
+//!   tags name and `\copydoc`, goes by the settings;
 //! - **groups items**: `.. <domain>:auto-group:: name` places every item
 //!   of the domain in a group, in the order they were extracted, and in a
 //!   doc comment those among the members of its item. A doc comment tags
@@ -74,12 +83,32 @@
 //! | `doc_style` | the language's | Docstring sections: `plain`, `google`, `numpy`, `sphinx`, `doxygen`, `jsdoc` (TSDoc too). |
 //! | `primary` | `false` | Also take the domain's roles without their prefix (`:func:` for `:py:func:`), as Sphinx's `primary_domain` does. In a plugin of several languages, the domain whose roles they are (`"cpp"`). |
 //! | `groups` | none | Patterns of the names in each group, for items without a group tag: `groups = { helpers = ["shapes.to_*"] }`. `*` stands for any characters within one part of a name, `**` across parts. |
+//! | `auto_directive_defaults` | none | Defaults for options of the auto directives, below. |
+//!
+//! `auto_directive_defaults` gives options of the auto directives another
+//! default, for every domain of the plugin or for one, whose own come
+//! first:
+//!
+//! ```toml
+//! [auto_directive_defaults]
+//! with-summary = true
+//!
+//! [auto_directive_defaults.cpp]
+//! dialect-preset = "doxygen"
+//! ```
+//!
+//! It takes `no-members`, `with-summary` and `dialect-preset`. A directive
+//! deviates with `:with-members:`, `:no-summary:` or a preset of its own.
+//! The default preset is a setting like `doc_style`, which it comes before:
+//! the group tags and `\copydoc` go by it too, and an entry for a path with
+//! a `doc_style` of its own does not take it.
 //!
 //! `doc_format` and `doc_style` may also be set per path, on a table entry
 //! of the package's entries setting ([`Language::entries_option`], such as
 //! `paths = [{ path = "src/legacy", doc_style = "numpy" }]`): a doc comment
 //! takes each from the longest entry path holding its file, else the
-//! plugin-wide setting, else the language's default.
+//! default preset, else the plugin-wide setting, else the language's
+//! default.
 //!
 //! The styles `doxygen` and `jsdoc` are dialects: beside the section tags
 //! read here, their comments have markup of their own (`\c word`,
@@ -143,6 +172,7 @@
 //! and ext-ref read later in that stage.
 
 mod copies;
+mod defaults;
 mod domain;
 mod extraction;
 mod family;
@@ -153,6 +183,7 @@ pub mod reexports;
 mod render;
 mod showing;
 mod stash_cache;
+mod summary;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -301,6 +332,7 @@ pub const FRAMEWORK_SETTINGS: &[(&str, lsdocs_plugin_sdk::config::Kind)] = {
         ("doc_style", Kind::String),
         ("primary", Kind::Bool),
         ("groups", Kind::Table),
+        ("auto_directive_defaults", Kind::Table),
     ]
 };
 
@@ -315,6 +347,8 @@ pub(crate) struct Options {
     pub primary: Value,
     /// The patterns of each group's items, for those without a tag.
     pub groups: BTreeMap<String, Vec<String>>,
+    /// Read by [`defaults::AutoDefaults::of`].
+    pub auto_directive_defaults: serde_json::Map<String, Value>,
 }
 
 impl Options {
@@ -350,9 +384,8 @@ pub(crate) struct State {
     pub extracted: Opaque<Index>,
     /// The extracted items (top-level, each with its members), for `auto`.
     pub items: Opaque<items::Items>,
-    /// The doc comment syntax of each file an extracted item is in, keyed
-    /// by [`syntax::file_key`].
-    pub syntax: Opaque<BTreeMap<String, syntax::FileSyntax>>,
+    /// The doc comment syntax of each file an extracted item is in.
+    pub syntax: Opaque<syntax::FileSyntaxes>,
     /// The placed doc comments, parsed once by `generate` for each page
     /// placing them, by page: what `place` shows.
     pub parsed: Opaque<BTreeMap<String, Vec<ParsedPiece>>>,
@@ -418,12 +451,13 @@ impl State {
         }
     }
 
-    /// What an auto directive shows.
-    pub fn listing(&self) -> showing::Listing<'_, '_> {
+    /// What an auto directive shows, doc comments read with `preset`.
+    pub fn listing(&self, preset: Option<DocStyle>) -> showing::Listing<'_, '_> {
         showing::Listing {
             items: &self.items.0,
             names: &self.names.0,
             laid_out: &self.laid_out.0,
+            preset,
             in_place: &self.in_place.0,
         }
     }
@@ -468,10 +502,33 @@ pub(crate) struct Placement {
     pub within: Option<Vec<String>>,
     /// The scope it is written in.
     pub scope: Vec<String>,
-    /// Whether its members are placed with it.
-    pub members: bool,
+    /// Whether its members are placed with it, if it says.
+    pub members: Option<bool>,
+    /// The dialect preset the doc comments are read with, if it has one.
+    pub preset: Opaque<Option<DocStyle>>,
+    /// Whether tables of its members, or of the group's items, come first,
+    /// if it says.
+    pub summary: Option<bool>,
     /// Where the directive is.
     pub span: Opaque<Option<lsdocs_plugin_sdk::doctree::Span>>,
+}
+
+impl Placement {
+    /// Sets what the directive leaves to `defaults`.
+    fn fill(&mut self, defaults: &defaults::AutoDefaults) {
+        self.members = self.members.or(defaults.no_members.map(|no| !no));
+        self.summary = self.summary.or(defaults.with_summary);
+    }
+
+    /// Whether its members are placed with it.
+    pub(crate) fn has_members(&self) -> bool {
+        self.members.unwrap_or(true)
+    }
+
+    /// Whether it has a summary.
+    pub(crate) fn has_summary(&self) -> bool {
+        self.summary.unwrap_or(false)
+    }
 }
 
 /// The `link-targets` collection, which the site's resolver
@@ -826,6 +883,34 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
             })
             .collect()
     };
+    // Those of every auto directive.
+    let auto_options = |no_members: &str| {
+        options(&[
+            ("no-members", OptionSyntax::Flag, no_members),
+            (
+                "with-members",
+                OptionSyntax::Flag,
+                "Shows the members where the settings leave them out by default.",
+            ),
+            (
+                "with-summary",
+                OptionSyntax::Flag,
+                "Lists the members in tables first, each with a link and the first \
+                 paragraph of its doc comment. With `no-members`, only that.",
+            ),
+            (
+                "no-summary",
+                OptionSyntax::Flag,
+                "Shows no summary where the settings add one by default.",
+            ),
+            (
+                "dialect-preset",
+                OptionSyntax::Required,
+                "How the doc comments are read, whatever the settings say: `plain`, \
+                 `google`, `numpy`, `sphinx`, `doxygen` or `jsdoc`.",
+            ),
+        ])
+    };
     let vocabulary = language.vocabulary();
     let mut directives: Vec<(String, DirectiveSyntax)> = Vec::new();
     for construct in &vocabulary.constructs {
@@ -872,11 +957,7 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
                         "Inserts the extracted documentation of {what}.\n\nArgument: its name."
                     )),
                     required_arguments: 1,
-                    options: options(&[(
-                        "no-members",
-                        OptionSyntax::Flag,
-                        "Leaves out the item's members.",
-                    )]),
+                    options: auto_options("Leaves out the item's members."),
                     argument: ArgumentSyntax::Text,
                     ..DirectiveSyntax::default()
                 },
@@ -892,11 +973,7 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
             )),
             required_arguments: 1,
             final_argument_whitespace: true,
-            options: options(&[(
-                "no-members",
-                OptionSyntax::Flag,
-                "Leaves out the members of each item.",
-            )]),
+            options: auto_options("Leaves out the members of each item."),
             argument: ArgumentSyntax::Text,
             ..DirectiveSyntax::default()
         },
@@ -1016,11 +1093,13 @@ impl<F: Family> InspectDocument for Collect<F> {
         out: &mut DocumentOutput,
         ctx: &Context,
     ) -> PluginResult<()> {
-        read_options(&*self.family, ctx.settings())?;
+        let (options, _) = read_options(&*self.family, ctx.settings())?;
         // Every build needs the extraction: start it now, on the first page.
         self.extractor.start(ctx);
         for language in self.family.languages() {
-            for placement in domain::placed(language, doc) {
+            let defaults = defaults::AutoDefaults::of(&options, language.domain());
+            for mut placement in domain::placed(language, doc) {
+                placement.fill(&defaults);
                 out.add(&self.placed, placement)?;
             }
             for (path, kind, construct) in domain::described(language, doc) {
@@ -1127,12 +1206,9 @@ impl<F: Family> RunProject for Generate<F> {
             for item in top.walk() {
                 if let Some(location) = &item.location {
                     let key = syntax::file_key(root.as_deref(), &location.file);
-                    let found = entries.resolve(
-                        Some(&key),
-                        (options.doc_format.as_deref(), options.doc_style),
-                        (language.doc_format(), language.doc_style()),
-                    );
-                    state.syntax.0.insert(key, found);
+                    let found = entries.syntax_of(language, &options, Some(&key));
+                    let of_domain = state.syntax.0.entry(domain.to_owned()).or_default();
+                    of_domain.insert(key, found);
                 }
                 if state.names.0.stands_for(domain, &item.path).is_some() {
                     continue; // A name of the item it stands for.
@@ -1261,6 +1337,7 @@ impl<F: Family> RunProject for Generate<F> {
             else {
                 continue;
             };
+            let renderer = &renderer.with_preset(placement.preset.0);
             let found = match &known {
                 Some(path) => state.items.0.at(&domain, path).collect(),
                 None => match showing::resolve(&state, vocabulary, &placement) {
@@ -1335,8 +1412,15 @@ impl<F: Family> RunProject for Generate<F> {
                         .collect();
                     // What the doc comment describes and places, in the
                     // scope of its item, for every domain of the family.
+                    let read_before = laid_out.0.get(&key).is_some_and(|readings| {
+                        readings.iter().any(|(p, _)| *p == placement.preset.0)
+                    });
                     for language in languages {
-                        let (described, placed) = domain::found_in(language, &nodes, &one.path);
+                        let (described, mut placed) = domain::found_in(language, &nodes, &one.path);
+                        for p in &mut placed {
+                            p.preset.0 = p.preset.0.or(placement.preset.0);
+                            p.fill(&defaults::AutoDefaults::of(&options, language.domain()));
+                        }
                         // At the item's own: where links to it go.
                         for (path, kind, construct) in described
                             .into_iter()
@@ -1353,7 +1437,7 @@ impl<F: Family> RunProject for Generate<F> {
                             });
                         }
                         // The members it places are not listed after it.
-                        if language.domain() == domain && !laid_out.0.contains_key(&key) {
+                        if language.domain() == domain && !read_before {
                             // By what they place: a re-export its item.
                             let direct: BTreeMap<&[String], &[String]> = one
                                 .members
@@ -1371,7 +1455,8 @@ impl<F: Family> RunProject for Generate<F> {
                                 .map(|path| path.to_vec())
                                 .collect();
                             if !members.is_empty() {
-                                laid_out.0.insert(key.clone(), members);
+                                let of_item = laid_out.0.entry(key.clone()).or_default();
+                                of_item.push((placement.preset.0, members));
                             }
                         }
                         // Shown before, so was all it places.
@@ -1389,11 +1474,12 @@ impl<F: Family> RunProject for Generate<F> {
                             item: None,
                         }));
                     }
-                    if placement.members {
+                    if placement.has_members() {
                         let listing = showing::Listing {
                             items: &state.items.0,
                             names: &state.names.0,
                             laid_out: &laid_out,
+                            preset: placement.preset.0,
                             in_place: &state.in_place.0,
                         };
                         let members = listing.listed(one, &domain);

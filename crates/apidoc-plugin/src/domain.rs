@@ -2,7 +2,7 @@
 //! `module`, `auto`, and references.
 
 use lsdocs_apidoc::index::{Resolved, split_name};
-use lsdocs_apidoc::{Index, Item, ItemKind};
+use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{
     Custom, Directive as DirectiveNode, Document, Node, PendingReference, Span, Text,
 };
@@ -10,8 +10,9 @@ use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use crate::render::{Renderer, api_item, code, link};
+use crate::render::{Block, Renderer, api_item, code, link};
 use crate::showing::{self, Key, Placed, Written};
+use crate::syntax::style_named;
 use crate::{
     Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, reexports, warning,
 };
@@ -225,9 +226,31 @@ fn placement(
         construct: construct.unwrap_or_else(|| "group".to_owned()),
         scope: scope.to_vec(),
         within: within.map(<[String]>::to_vec),
-        members: !flag(c, "no-members"),
+        members: either(c, "with-members", "no-members"),
+        preset: Opaque(preset(c).unwrap_or_default()),
+        summary: either(c, "with-summary", "no-summary"),
         span: Opaque(c.span),
     }
+}
+
+/// Whether the directive `c` has the flag `yes` or the flag `no`, which
+/// comes first; `None` for neither.
+fn either(c: &DirectiveNode, yes: &str, no: &str) -> Option<bool> {
+    if flag(c, no) {
+        Some(false)
+    } else {
+        flag(c, yes).then_some(true)
+    }
+}
+
+/// The dialect preset the auto directive `c` sets; an error says it is
+/// none.
+fn preset(c: &DirectiveNode) -> Result<Option<DocStyle>, String> {
+    let name = c.options.get("dialect-preset").and_then(Value::as_str);
+    name.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(style_named)
+        .transpose()
 }
 
 /// The name of a scope construct written `argument` in the content of
@@ -331,11 +354,12 @@ impl<L: Language> Expansion<'_, L> {
             let mut rendered = Vec::new();
             for auto in autos {
                 let Auto {
-                    placement,
+                    mut placement,
                     grouped,
                     inside,
                     written,
                 } = auto;
+                placement.fill(&self.renderer.defaults);
                 let (span, construct, name) =
                     (placement.span.0, &placement.construct, &placement.name);
                 let items = match showing::resolve(self.state, &self.vocabulary, &placement) {
@@ -364,7 +388,15 @@ impl<L: Language> Expansion<'_, L> {
                         continue;
                     }
                 };
+                let renderer = self.renderer.with_preset(placement.preset.0);
                 let mut blocks = Vec::new();
+                if placement.has_summary() && placement.group {
+                    let (page, state) = (self.page, self.state);
+                    blocks = renderer
+                        .group_summary(&items, page, state, &self.parsed)
+                        .await;
+                    set_spans(&mut blocks, span);
+                }
                 for item in items {
                     // Placed inside its own doc comment: not shown again.
                     let own = |p: &Vec<String>| *p == item.path;
@@ -374,19 +406,27 @@ impl<L: Language> Expansion<'_, L> {
                         continue;
                     }
                     self.placed = true;
-                    let shown = self
-                        .state
-                        .listing()
-                        .placed_items(item, domain, placement.members);
-                    let more = self
-                        .renderer
-                        .parse_docs(&shown, self.page, &self.parsed)
-                        .await;
-                    self.parsed.extend(more);
-                    let block = self.renderer.auto(
+                    let shown = self.state.listing(placement.preset.0).placed_items(
                         item,
-                        placement.members,
-                        grouped,
+                        domain,
+                        placement.has_members(),
+                    );
+                    let more = renderer.parse_docs(&shown, self.page, &self.parsed).await;
+                    self.parsed.extend(more);
+                    let summary = if placement.has_summary() && !placement.group {
+                        renderer
+                            .member_summary(item, self.page, self.state, &self.parsed)
+                            .await
+                    } else {
+                        Vec::new()
+                    };
+                    let block = renderer.auto(
+                        item,
+                        Block {
+                            members: placement.has_members(),
+                            grouped,
+                            summary,
+                        },
                         self.page,
                         self.state,
                         &self.parsed,
@@ -689,13 +729,20 @@ fn expand(
                     _ => None,
                 };
                 let within = inside.last().map(|p| p.key.1.as_slice());
-                let placement = placement(language, c, construct, scope, within);
+                let mut placement = placement(language, c, construct, scope, within);
+                let written = inside.last().map(|p| p.written.clone());
+                if let Err(unknown) = preset(c) {
+                    let message = format!("{}: unknown `dialect-preset` {unknown}", c.name);
+                    diagnostics.push((written.clone(), warning(c.span, message)));
+                }
+                let around = written.as_ref().and_then(|w| w.preset);
+                placement.preset.0 = placement.preset.0.or(around);
                 let auto = Auto {
                     // What a doc comment places ranks as its item.
                     grouped: inside.last().map_or(placement.group, |p| p.grouped),
                     placement,
                     inside: inside.iter().map(|p| p.key.clone()).collect(),
-                    written: inside.last().map(|p| p.written.clone()),
+                    written,
                 };
                 out.push(Node::Custom(Custom {
                     span: c.span,

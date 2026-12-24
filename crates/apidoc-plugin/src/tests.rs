@@ -2,6 +2,7 @@
 
 mod copies;
 mod dialects;
+mod directive_options;
 mod doc_headings;
 mod doc_nodes;
 mod doc_syntax;
@@ -734,7 +735,9 @@ fn declares_hooks() {
             "group": "boolean",
             "within": {"optional": {"list": "string"}},
             "scope": {"list": "string"},
-            "members": "boolean",
+            "members": {"optional": "boolean"},
+            "preset": "any",
+            "summary": {"optional": "boolean"},
             "span": "any"
         }}
     }});

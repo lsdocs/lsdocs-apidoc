@@ -84,7 +84,7 @@ documentation (https://lsdocs.github.io, "API documentation").
 
 ## TODO
 
-- [ ] Generated pages and summaries, built on the auto directives.
-- [ ] A directive to set the doc style within a page (#44).
+- [ ] Generated pages, built on the auto directives.
+- [ ] Dialect presets a project defines, for `:dialect-preset:`.
 - [ ] A cache for parsed doc comments that keeps only the costly
   results, in place of the index carrying all of them.
