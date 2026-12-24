@@ -125,7 +125,7 @@
 //! An image in a doc comment may be an absolute path too, whatever
 //! `image_root` says. One that is not in the docs' source directory is
 //! copied to `_images/<domain>/` in the output, and named to the link
-//! checker in the collection `link-files`. This is for the images the
+//! checker in the collection `static-files`. This is for the images the
 //! parser reads: not those of raw HTML, nor of a directive's content that
 //! it leaves unparsed.
 //!
@@ -618,15 +618,15 @@ pub struct LinkRoleEntry {
     pub domains: Vec<String>,
 }
 
-/// The `link-files` collection, which the site's link checker
+/// The `static-files` collection, which the site's link checker
 /// (transform-links) reads: files that are not in the source directory,
 /// but in the output.
-pub const LINK_FILES: Collection<LinkFileEntry> = Collection::new("link-files");
+pub const STATIC_FILES: Collection<StaticFileEntry> = Collection::new("static-files");
 
-/// An entry of [`LINK_FILES`]: a file links and images may point at. The
+/// An entry of [`STATIC_FILES`]: a file links and images may point at. The
 /// shape is the one the link checker defines.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Shape)]
-pub struct LinkFileEntry {
+pub struct StaticFileEntry {
     /// Its path in the output.
     pub path: OutputPath,
 }
@@ -848,7 +848,7 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
                 .writes(&index)
                 .writes(&LINK_TARGETS)
                 .writes(&LINK_ROLES)
-                .writes(&LINK_FILES)
+                .writes(&STATIC_FILES)
                 .writes(&FILES),
             Generate {
                 family: Arc::clone(&family),
@@ -1641,7 +1641,7 @@ impl<F: Family> RunProject for Generate<F> {
             }
             for path in found.known {
                 let path = OutputPath(path);
-                out.add(&LINK_FILES, LinkFileEntry { path })?;
+                out.add(&STATIC_FILES, StaticFileEntry { path })?;
             }
             for (path, content) in found.copied {
                 out.add(&FILES, FileEntry::new(path, FileContent::Bytes(content)))?;

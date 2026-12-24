@@ -103,7 +103,7 @@ async fn images_outside_the_docs_are_copied() {
         copied.iter().map(of).collect::<Vec<_>>(),
         [ab.replace("%20", " "), logo.clone()]
     );
-    let known = values(&run, "link-files");
+    let known = values(&run, "static-files");
     assert_eq!(
         known.iter().map(of).collect::<Vec<_>>(),
         copied.iter().map(of).collect::<Vec<_>>()
@@ -178,7 +178,7 @@ async fn missing_images() {
     );
     // The link checker need not say so again.
     assert_eq!(
-        values(&run, "link-files"),
+        values(&run, "static-files"),
         [json!({"path": "_images/fk/no.png"})]
     );
     assert!(values(&run, "files").is_empty());
@@ -228,7 +228,7 @@ async fn missing_absolute_images() {
         ["in a doc comment: no image `/no/such.png`"]
     );
     assert_eq!(
-        values(&run, "link-files"),
+        values(&run, "static-files"),
         [json!({"path": "_images/fk/such.png"})]
     );
 }

@@ -772,8 +772,8 @@ fn declares_hooks() {
             "domains": {"list": "string"}
         }}
     }});
-    let link_files = json!({"collection": {
-        "name": "link-files",
+    let static_files = json!({"collection": {
+        "name": "static-files",
         "shape": {"record": {"path": "output-path"}}
     }});
     let files = json!({"collection": {
@@ -823,7 +823,7 @@ fn declares_hooks() {
                 "stage": "generate",
                 "priority": 800,
                 "reads": [described, placed],
-                "writes": [index, link_targets, link_roles, link_files, files]
+                "writes": [index, link_targets, link_roles, static_files, files]
             },
             {
                 "id": "place",
