@@ -179,8 +179,9 @@
 //!   of the domains' directives.
 //! - `apply` (document, `edit`, priority 300): resolves every domain's
 //!   roles, each in the scopes its own domain writes. Sent only pages with
-//!   a role, an `api-item` or an `api-scope` (the marker of a scope, which
-//!   it removes). A role whose target is not in the index becomes a
+//!   a role, an `api-item`, an `api-scope` (the marker of a scope, which it
+//!   removes) or an `api-mention` (a name in a doc comment that becomes a
+//!   link if an item has it, and text if not). A role whose target is not in the index becomes a
 //!   `pending_reference` (domain, role, target, scope), for the site's
 //!   resolver to look up in `link-targets` (inventories of other sites).
 //!
@@ -646,11 +647,11 @@ pub(crate) fn link_target(language: &impl Language, entry: &Entry) -> LinkTarget
 }
 
 /// The custom node kinds the plugin inserts that are not its directives'
-/// own: hand-placed items (`auto` and object directives), and the markers
-/// of the scope later roles resolve in, from `place` to `apply`, which
-/// removes them. Every apidoc plugin inserts them, so each defines them as
+/// own: hand-placed items (`auto` and object directives), the markers of
+/// the scope later roles resolve in, and names in doc comments that may be
+/// references; the last two from `place` to `apply`, which removes them. Every apidoc plugin inserts them, so each defines them as
 /// an override: two language plugins in one project do not clash.
-const NODES: &[&str] = &["api-item", "api-scope"];
+const NODES: &[&str] = &["api-item", "api-scope", render::MENTION];
 
 /// The `collect` hook.
 struct Collect<F> {
@@ -868,7 +869,7 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
                     Kind::InlineCode,
                     Kind::Text,
                 ])
-                .writes_custom(&["api-scope"]),
+                .writes_custom(&["api-scope", render::MENTION]),
             Apply { family, index },
         )
         .cacheable()

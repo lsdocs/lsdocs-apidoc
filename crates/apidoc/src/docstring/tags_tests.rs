@@ -24,6 +24,20 @@ fn section(title: &str, text: &str) -> (String, String) {
     (title.to_owned(), text.to_owned())
 }
 
+/// A heading ends a tag's text, and is body text itself.
+#[test]
+fn doxygen_sections_end_tags() {
+    let docs = doxygen(
+        "Adds.\n\\see sub(), mul\n\\section how How\nSo.\n\\note Slow.\n@subsection a B\n@paragraph c D",
+    );
+    assert_eq!(docs.see_also, ["sub()", "mul"]);
+    assert_eq!(docs.sections, [("Note".to_owned(), "Slow.".to_owned())]);
+    assert_eq!(
+        docs.body,
+        "Adds.\n\n\\section how How\nSo.\n\n@subsection a B\n\n@paragraph c D"
+    );
+}
+
 #[test]
 fn doxygen_tags() {
     for mark in ['\\', '@'] {

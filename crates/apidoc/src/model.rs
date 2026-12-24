@@ -287,7 +287,8 @@ pub fn placeholder(i: usize) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum DocNode {
-    /// A reference to an item, resolved as a role written by hand.
+    /// A reference to an item, resolved as a role written by hand; or, as
+    /// `ref` of the domain `std`, to a label.
     Role {
         /// The domain: `ts`, `rs`, `cpp`.
         domain: String,
@@ -298,6 +299,20 @@ pub enum DocNode {
         /// The text shown, if the construct gives one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+    },
+    /// What may be a reference: a name in the text, as `run()` in a Doxygen
+    /// comment. It links to the item it names from where it is written (in
+    /// a scope around it, not by the end of its name), and is the text as
+    /// written if there is none.
+    Mention {
+        /// The domain: `cpp`.
+        domain: String,
+        /// The name. With `()`, it is that of something callable.
+        target: String,
+        /// The path of the item it was written for, if the doc comment is
+        /// a copy of that item's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<Vec<String>>,
     },
     /// A link to a URL.
     Link {
@@ -595,6 +610,11 @@ mod doc_node_tests {
             DocNode::Link {
                 url: "https://x".into(),
                 title: Some("x".into()),
+            },
+            DocNode::Mention {
+                domain: "cpp".into(),
+                target: "run()".into(),
+                scope: Some(vec!["A".into()]),
             },
             DocNode::CodeBlock {
                 language: Some("c".into()),

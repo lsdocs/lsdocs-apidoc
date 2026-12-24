@@ -10,7 +10,8 @@ use lsdocs_apidoc::docstring::{self, Docs, Entry, Locator};
 use lsdocs_apidoc::{DocNode, DocStyle, Index, Item, RecordedNode};
 use lsdocs_plugin_sdk::doctree::{
     Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Emphasis,
-    InlineCode, Link, LinkTarget, Node, Paragraph, Role, Span, Strong, text,
+    InlineCode, Link, LinkTarget, Node, Paragraph, PendingReference, Role, Span, Strong,
+    plain_text, text,
 };
 use lsdocs_plugin_sdk::fragment::map_offset;
 use lsdocs_plugin_sdk::protocol::{
@@ -838,6 +839,10 @@ fn is_markup(related: &str) -> bool {
     !docstring::is_name(related) && !docstring::is_url(related)
 }
 
+/// The kind of a [`DocNode::Mention`], until `apply` resolves it: its
+/// `domain`, `target` and `scope`, and the text as written.
+pub(crate) const MENTION: &str = "api-mention";
+
 /// The character a placeholder token starts with.
 const TOKEN: char = '\u{E000}';
 
@@ -864,7 +869,7 @@ pub(crate) fn origin_path(root: Option<&str>, file: &str) -> String {
 /// written role is (resolved later as one), and the others their doctree
 /// nodes. A block alone in a paragraph replaces the paragraph; one inside
 /// a sentence is shown as written, with a warning. So is one in verbatim
-/// text (code, math, a directive's argument), without a warning. A token
+/// text (code, math, a link's title), without a warning. A token
 /// whose index has no node stays as it is.
 pub(crate) fn put_nodes(
     nodes: Vec<Node>,
@@ -881,7 +886,7 @@ fn put(nodes: Vec<Node>, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>)
         if let Node::Paragraph(p) = &node
             && let Some(recorded) = lone_block(&p.children, docs_nodes)
         {
-            put_down.push(block_node(&recorded.node));
+            put_down.push(block_node(recorded));
             continue;
         }
         if let Node::Text(t) = &node {
@@ -906,11 +911,35 @@ fn restore_verbatim(node: &mut Node, docs_nodes: &[RecordedNode]) {
             *text = as_written(text, docs_nodes);
         }
     };
+    // The parser has encoded a URL, tokens too.
+    let restore_url = |url: &mut String| {
+        if url.contains("%EE%80%80") {
+            *url = url
+                .replace("%EE%80%80", "\u{E000}")
+                .replace("%EE%80%81", "\u{E001}");
+        }
+        restore(url);
+    };
     match node {
+        // The title of the heading it is for, as that is shown.
+        Node::ObjectTarget(n) => {
+            if let Some(title) = n.display.as_mut().filter(|t| t.contains(TOKEN)) {
+                *title = plain_text(&split_text(title, docs_nodes, &mut Vec::new()));
+            }
+        }
         Node::CodeBlock(n) => restore(&mut n.value),
         Node::InlineCode(n) => restore(&mut n.value),
         Node::Raw(n) => restore(&mut n.value),
         Node::Math(n) => restore(&mut n.value),
+        Node::Image(n) => {
+            restore(&mut n.alt);
+            restore_url(&mut n.url);
+            n.title.iter_mut().for_each(restore);
+        }
+        Node::Link(n) => {
+            restore_url(&mut n.url);
+            n.title.iter_mut().for_each(restore);
+        }
         Node::Directive(n) => {
             n.argument.iter_mut().for_each(restore);
             n.content.iter_mut().for_each(restore);
@@ -1003,7 +1032,7 @@ fn split_text(text: &str, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>
         if !plain.is_empty() {
             nodes.push(text_node(&std::mem::take(&mut plain)));
         }
-        nodes.push(inline_node(&recorded.node));
+        nodes.push(inline_node(recorded));
     }
     plain.push_str(rest);
     if !plain.is_empty() {
@@ -1013,8 +1042,36 @@ fn split_text(text: &str, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>
 }
 
 /// The doctree form of an inline doc node.
-fn inline_node(node: &DocNode) -> Node {
-    match node {
+fn inline_node(recorded: &RecordedNode) -> Node {
+    match &recorded.node {
+        DocNode::Role {
+            domain,
+            role,
+            target,
+            title,
+        } if domain == "std" => Node::PendingReference(PendingReference {
+            domain: domain.clone(),
+            role: role.clone(),
+            target: target.clone(),
+            explicit: title.is_some(),
+            children: title.iter().map(|t| text_node(t)).collect(),
+            ..PendingReference::default()
+        }),
+        DocNode::Mention {
+            domain,
+            target,
+            scope,
+        } => Node::Custom(Custom {
+            span: None,
+            kind: MENTION.to_owned(),
+            attrs: [
+                ("domain".to_owned(), json!(domain)),
+                ("target".to_owned(), json!(target)),
+                ("scope".to_owned(), json!(scope)),
+            ]
+            .into(),
+            children: vec![text_node(&recorded.original)],
+        }),
         DocNode::Role {
             domain,
             role,
@@ -1045,13 +1102,13 @@ fn inline_node(node: &DocNode) -> Node {
             value: text.clone(),
             ..InlineCode::default()
         }),
-        DocNode::CodeBlock { .. } | DocNode::Paragraph { .. } => block_node(node),
+        DocNode::CodeBlock { .. } | DocNode::Paragraph { .. } => block_node(recorded),
     }
 }
 
 /// The doctree form of a block doc node.
-fn block_node(node: &DocNode) -> Node {
-    match node {
+fn block_node(recorded: &RecordedNode) -> Node {
+    match &recorded.node {
         DocNode::CodeBlock { language, code } => Node::CodeBlock(CodeBlock {
             language: language.clone(),
             value: code.clone(),
@@ -1061,9 +1118,9 @@ fn block_node(node: &DocNode) -> Node {
             span: None,
             children: vec![text_node(text)],
         }),
-        inline => Node::Paragraph(Paragraph {
+        _ => Node::Paragraph(Paragraph {
             span: None,
-            children: vec![inline_node(inline)],
+            children: vec![inline_node(recorded)],
         }),
     }
 }

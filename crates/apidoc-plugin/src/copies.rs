@@ -550,6 +550,10 @@ impl<F: Family> Sources<'_, F> {
         let (to, from) = (&self.all[to], &self.all[from]);
         let mut nodes = from.nodes.clone();
         for recorded in &mut nodes {
+            if let DocNode::Mention { scope, .. } = &mut recorded.node {
+                scope.get_or_insert_with(|| from.path.clone());
+                continue;
+            }
             let DocNode::Role {
                 domain,
                 target,
@@ -659,7 +663,7 @@ fn target_of<'n>(written: &'n str, nodes: &'n [RecordedNode]) -> Cow<'n, str> {
     match read {
         Some((
             RecordedNode {
-                node: DocNode::Role { target, .. },
+                node: DocNode::Role { target, .. } | DocNode::Mention { target, .. },
                 ..
             },
             after,

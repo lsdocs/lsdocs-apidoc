@@ -270,3 +270,217 @@ async fn deprecation_and_sections_from_the_source() {
             .any(|n| matches!(n, Node::Admonition(a) if a.kind == "deprecated"))
     );
 }
+
+/// `f`'s doc comment `docs` with mentions of `targets` at its tokens, each
+/// written `<target>`: the links in it, and its text.
+async fn mentions(docs: &str, targets: &[&str]) -> (Vec<String>, String) {
+    let nodes: Vec<Value> = targets
+        .iter()
+        .map(|target| {
+            json!({
+                "node": {"kind": "mention", "domain": "fk", "target": target},
+                "original": format!("<{target}>"),
+            })
+        })
+        .collect();
+    let mut items = items_with(docs, json!(nodes));
+    let members = items[0]["members"].as_array_mut().unwrap();
+    members.push(json!({"kind": "class", "path": ["pkg", "Box"], "members": [
+        {"kind": "method", "path": ["pkg", "Box", "open"]},
+    ]}));
+    // Documented nowhere.
+    members.push(json!({"kind": "function", "path": ["pkg", "unplaced"]}));
+    let place = format!("{PLACE}\n```{{fk:auto-class}} pkg.Box\n```\n");
+    let out = build(&[("guide.md", &place)], json!({"items": items})).await;
+    let (guide, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(
+        !guide
+            .descendants()
+            .any(|n| matches!(n, Node::Custom(c) if c.kind == "api-mention"))
+    );
+    let f = block(guide, "fk.pkg.f");
+    let text = f.descendants().find_map(|n| match n {
+        Node::Paragraph(p) => Some(plain_text(&p.children)),
+        _ => None,
+    });
+    (links(f.children()), text.unwrap())
+}
+
+/// What may be a reference is one if it names an item from where it is,
+/// and otherwise the text as written, with no warning.
+#[tokio::test]
+async fn mentions_link_what_they_name() {
+    let (found, text) = mentions(
+        &format!("See {}, {}.", placeholder(0), placeholder(1)),
+        &["helper()", "Box.open"],
+    )
+    .await;
+    assert_eq!(
+        found,
+        ["helper() -> #fk.pkg.helper", "Box.open -> #fk.pkg.Box.open"]
+    );
+    assert_eq!(text, "See helper(), Box.open.");
+    let (found, text) = mentions(
+        &format!(
+            "See {}, {}, {}, {}.",
+            placeholder(0),
+            placeholder(1),
+            placeholder(2),
+            placeholder(3)
+        ),
+        // Unknown; not in scope; no function; not on a page.
+        &["nothing()", "open()", "Box()", "unplaced()"],
+    )
+    .await;
+    assert_eq!(found, [""; 0]);
+    assert_eq!(text, "See <nothing()>, <open()>, <Box()>, <unplaced()>.");
+}
+
+/// One written elsewhere is seen from there.
+#[tokio::test]
+async fn mentions_are_seen_from_their_scope() {
+    let docs = format!("See {}.", placeholder(0));
+    let nodes = json!([{
+        "node": {"kind": "mention", "domain": "fk", "target": "open()", "scope": ["pkg", "Box"]},
+        "original": "open()",
+    }]);
+    let mut items = items_with(&docs, nodes);
+    let members = items[0]["members"].as_array_mut().unwrap();
+    members.push(json!({"kind": "class", "path": ["pkg", "Box"], "members": [
+        {"kind": "method", "path": ["pkg", "Box", "open"]},
+    ]}));
+    let place = format!("{PLACE}\n```{{fk:auto-class}} pkg.Box\n```\n");
+    let out = build(&[("guide.md", &place)], json!({"items": items})).await;
+    let f = block(&out[0].0, "fk.pkg.f");
+    assert_eq!(links(f.children()), ["open() -> #fk.pkg.Box.open"]);
+}
+
+/// Text no parser reads has what the doc comment had there.
+#[tokio::test]
+async fn tokens_in_attributes_are_restored() {
+    let docs = format!(
+        "![the {} x](a.png), [t](https://x.org \"see {} x\") and [u][r].\n\n[r]: {}",
+        placeholder(0),
+        placeholder(1),
+        placeholder(2)
+    );
+    let node = json!({
+        "node": {"kind": "mention", "domain": "fk", "target": "helper()"},
+        "original": "helper()",
+    });
+    let out = build(
+        &[("guide.md", PLACE)],
+        json!({"items": items_with(&docs, json!([node, node, {"node": node["node"], "original": "#helper"}]))}),
+    )
+    .await;
+    let f = block(&out[0].0, "fk.pkg.f");
+    let found: Vec<String> = f
+        .descendants()
+        .filter_map(|n| match n {
+            Node::Image(i) => Some(i.alt.clone()),
+            Node::Link(l) => Some(l.title.clone().unwrap_or_else(|| l.url.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found, ["the helper() x", "see helper() x", "#helper"]);
+}
+
+/// The title of a label is its heading's as shown, by which copies are told.
+#[tokio::test]
+async fn labels_have_titles_without_tokens() {
+    let node = |target: &str| {
+        json!({
+            "node": {"kind": "mention", "domain": "fk", "target": target},
+            "original": target,
+        })
+    };
+    let title = |i: usize| format!("(how)=\n## Using {}\n", placeholder(i));
+    let docs = format!("See {}.\n\n{}", placeholder(0), title(1));
+    let mut items = items_with(&docs, json!([node("f()"), node("helper()")]));
+    items[0]["members"][0]["docs"] = json!(title(0));
+    items[0]["members"][0]["docs_nodes"] = json!([node("helper()")]);
+    let out = build(&[("guide.md", PLACE)], json!({"items": items})).await;
+    let (guide, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let labels: Vec<_> = guide
+        .descendants()
+        .filter_map(|n| match n {
+            Node::ObjectTarget(t) if t.domain == "std" => t.display.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["Using helper()"]);
+}
+
+/// A copy of a doc comment has the same labels: the first shown keeps them.
+#[tokio::test]
+async fn copied_labels_are_given_once() {
+    let docs = "Text.\n\n(how)=\n## How\n\nSo.\n\n(here)=\n\nThere.";
+    let mut items = items_with(docs, json!([]));
+    items[0]["members"][0]["docs"] = json!(docs);
+    let out = build(&[("guide.md", PLACE)], json!({"items": items})).await;
+    let (guide, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let ids = |id: &str| -> Vec<Option<&str>> {
+        block(guide, id)
+            .descendants()
+            .filter_map(|n| match n {
+                Node::Section(s) => Some(s.id.as_deref()),
+                Node::ObjectTarget(t) if t.domain == "std" => Some(Some(t.id.as_str())),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(ids("fk.pkg.f"), [Some("how"), Some("how"), Some("here")]);
+    assert_eq!(ids("fk.pkg.helper"), [None]);
+}
+
+/// A link holds no other.
+#[tokio::test]
+async fn mentions_in_a_link_are_text() {
+    let (found, text) = mentions(
+        &format!("See [*the {}*](https://x.org).", placeholder(0)),
+        &["helper()"],
+    )
+    .await;
+    assert_eq!(found, ["the <helper()> -> https://x.org"]);
+    assert_eq!(text, "See the <helper()>.");
+}
+
+/// A `std:ref` is no role of a plugin's: the site's resolver has the labels.
+#[tokio::test]
+async fn references_to_labels() {
+    let node = |title: Value| {
+        json!({
+            "node": {"kind": "role", "domain": "std", "role": "ref", "target": "use", "title": title},
+            "original": "\\ref use",
+        })
+    };
+    let docs = format!("See {} and {}.", placeholder(0), placeholder(1));
+    let out = build(
+        &[("guide.md", PLACE)],
+        json!({"items": items_with(&docs, json!([node(Value::Null), node(json!("How"))]))}),
+    )
+    .await;
+    let (guide, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let found: Vec<_> = block(guide, "fk.pkg.f")
+        .descendants()
+        .filter_map(|n| match n {
+            Node::PendingReference(r) => Some((
+                format!("{}:{} {}", r.domain, r.role, r.target),
+                r.explicit,
+                plain_text(&r.children),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("std:ref use".to_owned(), false, String::new()),
+            ("std:ref use".to_owned(), true, "How".to_owned()),
+        ]
+    );
+}

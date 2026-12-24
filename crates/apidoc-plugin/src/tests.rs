@@ -783,6 +783,7 @@ fn declares_hooks() {
     applying.extend([
         json!({"node": "custom:api-item"}),
         json!({"node": "custom:api-scope"}),
+        json!({"node": "custom:api-mention"}),
         index.clone(),
     ]);
     assert_eq!(
@@ -829,7 +830,8 @@ fn declares_hooks() {
                     {"node": "pending_reference"},
                     {"node": "inline_code"},
                     {"node": "text"},
-                    {"node": "custom:api-scope"}
+                    {"node": "custom:api-scope"},
+                    {"node": "custom:api-mention"}
                 ]
             }
         ])
@@ -840,7 +842,8 @@ fn declares_hooks() {
         defines["nodes"],
         json!([
             {"name": "custom:api-item", "override": true},
-            {"name": "custom:api-scope", "override": true}
+            {"name": "custom:api-scope", "override": true},
+            {"name": "custom:api-mention", "override": true}
         ])
     );
     // The directives and roles are the syntax the legacy declaration gave

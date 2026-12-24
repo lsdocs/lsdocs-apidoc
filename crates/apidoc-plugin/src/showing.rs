@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lsdocs_apidoc::{DocStyle, Item};
-use lsdocs_plugin_sdk::doctree::{Custom, Node};
+use lsdocs_plugin_sdk::doctree::{Custom, Node, plain_text};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -312,18 +312,37 @@ fn unwrap_overloads(nodes: &mut Vec<Node>) {
 
 /// Settles a page's placed items: links go to the first showing marked for
 /// it, and the others lose their ids (their own, not those of the items
-/// placed in them). The marks go.
+/// placed in them). So do the labels in a copy of a doc comment. The marks
+/// go.
 pub(crate) fn settle(nodes: &mut Vec<Node>) {
-    settle_in(nodes, false, &mut BTreeSet::new());
+    settle_in(nodes, false, false, &mut Seen::default());
 }
 
-fn settle_in(nodes: &mut Vec<Node>, strip: bool, seen: &mut BTreeSet<String>) {
+/// What a page has shown.
+#[derive(Default)]
+struct Seen {
+    /// Items, by their anchors.
+    items: BTreeSet<String>,
+    /// Sections in doc comments, by id and title.
+    sections: BTreeSet<(String, String)>,
+    /// Labels in doc comments, by id and title.
+    labels: BTreeSet<(String, String)>,
+}
+
+/// `inside` is whether `nodes` are in a placed item, and `strip` whether
+/// that lost its ids.
+fn settle_in(nodes: &mut Vec<Node>, inside: bool, strip: bool, seen: &mut Seen) {
     unwrap_overloads(nodes);
-    if strip {
-        nodes.retain(|n| !matches!(n, Node::ObjectTarget(_) | Node::Anchor(_)));
-    }
+    nodes.retain(|n| match n {
+        Node::ObjectTarget(_) | Node::Anchor(_) if strip => false,
+        Node::ObjectTarget(t) if inside && t.domain == "std" => {
+            let title = t.display.clone().unwrap_or_default();
+            seen.labels.insert((t.id.clone(), title))
+        }
+        _ => true,
+    });
     for node in nodes {
-        let mut strip = strip;
+        let (mut inside, mut strip) = (inside, strip);
         match node {
             Node::Custom(custom) => {
                 if placed(custom).is_some() {
@@ -333,16 +352,26 @@ fn settle_in(nodes: &mut Vec<Node>, strip: bool, seen: &mut BTreeSet<String>) {
                     };
                     custom.attrs.remove(GROUPED);
                     custom.attrs.remove(WRITTEN);
-                    strip = !target.is_some_and(|anchor| seen.insert(anchor));
+                    strip = !target.is_some_and(|anchor| seen.items.insert(anchor));
+                    inside = true;
                 }
             }
             Node::Section(n) if strip => n.id = None,
+            Node::Section(n) if inside => {
+                let title = match n.children.first() {
+                    Some(Node::Heading(h)) => plain_text(&h.children),
+                    _ => String::new(),
+                };
+                n.id =
+                    n.id.take()
+                        .filter(|id| seen.sections.insert((id.clone(), title)));
+            }
             Node::Heading(n) if strip => n.id = None,
             Node::Figure(n) if strip => n.id = None,
             _ => {}
         }
         if let Some(children) = node.children_mut() {
-            settle_in(children, strip, seen);
+            settle_in(children, inside, strip, seen);
         }
     }
 }

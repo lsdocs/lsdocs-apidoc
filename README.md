@@ -53,9 +53,9 @@ documentation (https://lsdocs.github.io, "API documentation").
   their directive and role definitions clash, and the collections
   `apidoc-<domain>-described`, `apidoc-<domain>-placed` and
   `apidoc-<domain>-index`, named by domain, mix both instances' entries.
-  The node kinds `custom:api-item` and `custom:api-scope` are shared by
-  every language plugin, so each defines them as an override (the host logs which one wins at
-  `info`).
+  The node kinds `custom:api-item`, `custom:api-scope` and
+  `custom:api-mention` are shared by every language plugin, so each
+  defines them as an override (the host logs which one wins at `info`).
 - Roles resolve in `apply` against the plugin's own index (scoped, then
   as the end of a qualified name); only what it does not find becomes a
   `pending_reference` for transform-links' `link-targets` lookup, which

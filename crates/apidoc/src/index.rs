@@ -137,6 +137,26 @@ impl Index {
         &self.entries
     }
 
+    /// What `name` is in `scope`, or else in the nearest scope around it that
+    /// has it: the first part of [`Index::resolve`].
+    pub fn in_scope(
+        &self,
+        domain: &str,
+        name: &str,
+        scope: &[String],
+        accept: &dyn Fn(&Entry) -> bool,
+    ) -> Option<&Entry> {
+        let parts = split_name(name);
+        if parts.is_empty() {
+            return None;
+        }
+        (0..=scope.len()).rev().find_map(|depth| {
+            let mut full = scope[..depth].to_vec();
+            full.extend(parts.iter().cloned());
+            self.at(domain, &full).find(|e| accept(e))
+        })
+    }
+
     /// Resolves `name` (`Class.method`, `pkg::f`) in `domain`, seen from
     /// `scope` (the qualified name of the module or type the reference is
     /// in): first relative to the scope and each scope around it, then as
@@ -156,12 +176,8 @@ impl Index {
         let Some(last) = parts.last() else {
             return Resolved::Missing;
         };
-        for depth in (0..=scope.len()).rev() {
-            let mut full = scope[..depth].to_vec();
-            full.extend(parts.iter().cloned());
-            if let Some(entry) = self.at(domain, &full).find(|e| accept(e)) {
-                return Resolved::Found(entry);
-            }
+        if let Some(entry) = self.in_scope(domain, name, scope, accept) {
+            return Resolved::Found(entry);
         }
         // Whatever the name is the end of ends with its last part.
         let candidates: Vec<&Entry> = self

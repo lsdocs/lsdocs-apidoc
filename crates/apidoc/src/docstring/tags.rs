@@ -21,6 +21,8 @@ enum Tag {
     Raises,
     /// Body text, where it is.
     Body,
+    /// A heading in the body, for the parser: the tag stays.
+    Heading,
     Example,
     Default,
     Since,
@@ -56,6 +58,7 @@ fn doxygen(name: &str) -> Option<Tag> {
         "retval" => Tag::ReturnValue,
         "throw" | "throws" | "exception" => Tag::Raises,
         "brief" | "short" | "details" => Tag::Body,
+        "section" | "subsection" | "subsubsection" | "paragraph" => Tag::Heading,
         "pre" => Tag::Section("Precondition".into()),
         "post" => Tag::Section("Postcondition".into()),
         "note" | "warning" | "attention" | "remark" | "remarks" | "invariant" | "todo" | "bug"
@@ -206,6 +209,10 @@ pub(super) fn parse(text: &str, style: DocStyle, fences: bool) -> Docs {
             into = match tag {
                 Tag::Body => {
                     body.push(vec![rest]);
+                    Into::Body(true)
+                }
+                Tag::Heading => {
+                    body.push(vec![line]);
                     Into::Body(true)
                 }
                 Tag::Modifier => match braces(0, rest) {
@@ -359,7 +366,7 @@ fn add(docs: &mut Docs, tag: Tag, lines: &[&str], style: DocStyle) {
             docs.sections
                 .push((title, block(lines.get(1..).unwrap_or_default())));
         }
-        Tag::Body | Tag::Hidden | Tag::Modifier => {}
+        Tag::Body | Tag::Heading | Tag::Hidden | Tag::Modifier => {}
     }
 }
 
