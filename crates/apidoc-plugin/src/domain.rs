@@ -226,10 +226,20 @@ fn placement(
         construct: construct.unwrap_or_else(|| "group".to_owned()),
         scope: scope.to_vec(),
         within: within.map(<[String]>::to_vec),
-        members: !flag(c, "no-members"),
+        members: either(c, "with-members", "no-members"),
         preset: Opaque(preset(c).unwrap_or_default()),
-        summary: flag(c, "with-summary"),
+        summary: either(c, "with-summary", "no-summary"),
         span: Opaque(c.span),
+    }
+}
+
+/// Whether the directive `c` has the flag `yes` or the flag `no`, which
+/// comes first; `None` for neither.
+fn either(c: &DirectiveNode, yes: &str, no: &str) -> Option<bool> {
+    if flag(c, no) {
+        Some(false)
+    } else {
+        flag(c, yes).then_some(true)
     }
 }
 
@@ -344,11 +354,12 @@ impl<L: Language> Expansion<'_, L> {
             let mut rendered = Vec::new();
             for auto in autos {
                 let Auto {
-                    placement,
+                    mut placement,
                     grouped,
                     inside,
                     written,
                 } = auto;
+                placement.fill(&self.renderer.defaults);
                 let (span, construct, name) =
                     (placement.span.0, &placement.construct, &placement.name);
                 let items = match showing::resolve(self.state, &self.vocabulary, &placement) {
@@ -379,7 +390,7 @@ impl<L: Language> Expansion<'_, L> {
                 };
                 let renderer = self.renderer.with_preset(placement.preset.0);
                 let mut blocks = Vec::new();
-                if placement.summary && placement.group {
+                if placement.has_summary() && placement.group {
                     let (page, state) = (self.page, self.state);
                     blocks = renderer
                         .group_summary(&items, page, state, &self.parsed)
@@ -398,11 +409,11 @@ impl<L: Language> Expansion<'_, L> {
                     let shown = self.state.listing(placement.preset.0).placed_items(
                         item,
                         domain,
-                        placement.members,
+                        placement.has_members(),
                     );
                     let more = renderer.parse_docs(&shown, self.page, &self.parsed).await;
                     self.parsed.extend(more);
-                    let summary = if placement.summary && !placement.group {
+                    let summary = if placement.has_summary() && !placement.group {
                         renderer
                             .member_summary(item, self.page, self.state, &self.parsed)
                             .await
@@ -412,7 +423,7 @@ impl<L: Language> Expansion<'_, L> {
                     let block = renderer.auto(
                         item,
                         Block {
-                            members: placement.members,
+                            members: placement.has_members(),
                             grouped,
                             summary,
                         },

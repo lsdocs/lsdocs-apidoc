@@ -735,9 +735,9 @@ fn declares_hooks() {
             "group": "boolean",
             "within": {"optional": {"list": "string"}},
             "scope": {"list": "string"},
-            "members": "boolean",
+            "members": {"optional": "boolean"},
             "preset": "any",
-            "summary": "boolean",
+            "summary": {"optional": "boolean"},
             "span": "any"
         }}
     }});

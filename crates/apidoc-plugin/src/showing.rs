@@ -160,7 +160,7 @@ pub(crate) fn resolve<'s>(
         .filter_map(|p| by_path.get(p.as_slice()).copied())
         .collect();
     // An item another one of them shows is not placed again.
-    let inside: BTreeSet<&[String]> = if placement.members {
+    let inside: BTreeSet<&[String]> = if placement.has_members() {
         let whole = LaidOut::default();
         let listing = Listing {
             laid_out: &whole,

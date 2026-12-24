@@ -100,11 +100,7 @@ pub(crate) fn expand<F: Family>(
         let entries = syntax::read_entries(ctx.settings(), language.entries_option())
             .map_err(PluginError::new)?;
         sources.add(top, domain, options.private, true, &|file| {
-            entries.resolve(
-                file,
-                (options.doc_format.as_deref(), options.doc_style),
-                (language.doc_format(), language.doc_style()),
-            )
+            entries.syntax_of(language, options, file)
         });
     }
     sources.add_names(&Names::read(family, items));

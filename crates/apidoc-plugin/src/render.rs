@@ -19,7 +19,8 @@ use lsdocs_plugin_sdk::protocol::{
 use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
 
-use crate::syntax::{FileSyntax, file_key};
+use crate::defaults::AutoDefaults;
+use crate::syntax::{Entries, FileSyntax, FileSyntaxes, file_key};
 use crate::{Language, Options, State, domain, names, showing, warning};
 
 /// What an item's block has besides its own documentation.
@@ -39,9 +40,11 @@ pub(crate) struct Renderer<'a, L: Language> {
     vocabulary: Arc<crate::Vocabulary>,
     /// Whether unprefixed roles are this domain's (`primary`).
     bare: bool,
-    /// The doc comment syntax of each item's file, keyed by
+    /// The doc comment syntax of each file the domain's items are in, by
     /// [`crate::syntax::file_key`].
-    files: &'a BTreeMap<String, FileSyntax>,
+    files: Option<&'a BTreeMap<String, FileSyntax>>,
+    /// What the domain's auto directives do unless told otherwise.
+    pub defaults: AutoDefaults,
     /// The syntax of a doc comment whose file is unknown or not in `files`:
     /// the plugin-wide settings, else the language's defaults.
     fallback: FileSyntax,
@@ -95,18 +98,13 @@ impl<'a, L: Language> Renderer<'a, L> {
     pub fn new(
         language: &'a L,
         options: &Options,
-        files: &'a BTreeMap<String, FileSyntax>,
+        files: &'a FileSyntaxes,
         ctx: &'a Context,
     ) -> Self {
         Self {
-            files,
-            fallback: FileSyntax {
-                format: options
-                    .doc_format
-                    .clone()
-                    .unwrap_or_else(|| language.doc_format().to_owned()),
-                style: options.doc_style.unwrap_or_else(|| language.doc_style()),
-            },
+            files: files.get(language.domain()),
+            fallback: Entries::default().syntax_of(language, options, None),
+            defaults: AutoDefaults::of(options, language.domain()),
             vocabulary: Arc::new(language.vocabulary()),
             preset: None,
             bare: true,
@@ -124,6 +122,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             vocabulary: Arc::clone(&self.vocabulary),
             bare: self.bare,
             files: self.files,
+            defaults: self.defaults,
             fallback: self.fallback.clone(),
             preset,
             ctx: self.ctx,
@@ -205,7 +204,7 @@ impl<'a, L: Language> Renderer<'a, L> {
         item.location
             .as_ref()
             .and_then(|l| {
-                self.files
+                self.files?
                     .get(&file_key(self.ctx.project().root.as_deref(), &l.file))
             })
             .unwrap_or(&self.fallback)

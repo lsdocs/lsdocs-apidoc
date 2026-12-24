@@ -372,3 +372,148 @@ async fn group_tags_are_not_shown_under_a_preset() {
     let text = plain_text(block(&out[0].0, "fk.pkg.f").children());
     assert!(text.contains("F.") && !text.contains("group"), "{text}");
 }
+
+const MODULE: &str = "```{fk:auto-module} pkg\n```\n";
+
+/// The summary of `pkg`, and how many members are shown, with `defaults`
+/// set and `flags` on the directive.
+async fn shown_by_default(defaults: Value, flags: &str) -> (bool, usize) {
+    let mut options = module();
+    options["auto_directive_defaults"] = defaults;
+    let page = MODULE.replace("\n```", &format!("\n{flags}```"));
+    let out = build(&[("guide.md", &page)], options).await;
+    let (guide, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let shown = block(guide, "fk.pkg").children();
+    let members = shown.iter().filter(|n| matches!(n, Node::Custom(_)));
+    (!summary(shown).is_empty(), members.count())
+}
+
+#[tokio::test]
+async fn flags_have_defaults_a_directive_deviates_from() {
+    let on = || json!({"with-summary": true, "no-members": true});
+    assert_eq!(shown_by_default(json!({}), "").await, (false, 3));
+    assert_eq!(shown_by_default(on(), "").await, (true, 0));
+    assert_eq!(shown_by_default(on(), ":no-summary:\n").await, (false, 0));
+    assert_eq!(shown_by_default(on(), ":with-members:\n").await, (true, 3));
+    // A domain's own come before those of all.
+    let own = json!({"with-summary": true, "fk": {"with-summary": false, "no-members": true}});
+    assert_eq!(shown_by_default(own, "").await, (false, 0));
+    let own = json!({"with-summary": true, "fk": {"no-members": true}});
+    assert_eq!(shown_by_default(own, "").await, (true, 0));
+}
+
+#[tokio::test]
+async fn default_flags_hold_in_doc_comments() {
+    let mut options = module();
+    options["auto_directive_defaults"] = json!({"with-summary": true});
+    options["items"][0]["docs"] = json!("The package.\n\n```{fk:auto-class} C\n```\n");
+    let out = build(&[("guide.md", MODULE)], options).await;
+    let class = block(&out[0].0, "fk.pkg.C").children();
+    assert_eq!(summary(class), ["Methods:", "m() | Goes."]);
+}
+
+/// From the most to the least specific: the directive, the file's entry,
+/// the default, the plugin-wide style.
+#[tokio::test]
+async fn default_preset_ranks_between_the_settings() {
+    let shown = |settings: Value, flags: &'static str| async move {
+        let mut options = settings;
+        options["items"] = function("Reads _a_.\n\n@param x The _x_.\n\nArgs:\n    y: Y.");
+        options["items"][0]["members"][0]["location"] = json!({"file": "src/a.fk", "line": 1});
+        let out = build(&[("guide.md", &place(flags))], options).await;
+        assert!(out[0].1.is_empty(), "{:?}", out[0].1);
+        marks(block(&out[0].0, "fk.pkg.f"))
+    };
+    let set = |more: Value| {
+        let mut all = json!({
+            "doc_format": "rst", "doc_style": "google",
+            "auto_directive_defaults": {"dialect-preset": "jsdoc"},
+        });
+        for (key, value) in more.as_object().unwrap() {
+            all[key] = value.clone();
+        }
+        all
+    };
+    let google = ["**Parameters**", "**y**"];
+    // Its markup too: Markdown, not the reStructuredText set.
+    let jsdoc = shown(set(json!({})), "").await;
+    assert_eq!(jsdoc[..4], ["*a*", "**Parameters**", "**x**", "*x*"]);
+    // A path with a style of its own takes nothing from the default.
+    let entry = set(json!({"paths": [{"path": "src", "doc_style": "google"}]}));
+    assert_eq!(shown(entry, "").await, google);
+    // One with only a format takes the style.
+    let entry = set(json!({"paths": [{"path": "src", "doc_format": "rst"}]}));
+    assert_eq!(shown(entry, "").await[..2], ["**Parameters**", "**x**"]);
+    // `google` says nothing of the markup.
+    let on_it = shown(set(json!({})), ":dialect-preset: google").await;
+    assert_eq!(on_it[on_it.len() - 2..], google);
+    // The groups the default's tags name exist.
+    let mut options = set(json!({}));
+    options["items"] = function("F.\n\n@group Main");
+    let page = "```{fk:auto-group} Main\n```\n";
+    let out = build(&[("guide.md", page)], options).await;
+    block(&out[0].0, "fk.pkg.f");
+}
+
+/// Two domains of one plugin, in one file.
+#[tokio::test]
+async fn default_preset_of_one_domain() {
+    let item = |domain: &str, kind: &str| {
+        json!({"kind": kind, "path": [domain], "domain": domain,
+               "docs": "M.\n\n@param x X.", "location": {"file": "lib.h", "line": 1}})
+    };
+    let options = json!({
+        "doc_style": "plain",
+        "items": [item("c", "function"), item("tl", "module")],
+        "auto_directive_defaults": {"dialect-preset": "jsdoc", "c": {"dialect-preset": "plain"}},
+    });
+    let page = "```{c:auto-function} c\n```\n\n```{tl:auto-module} tl\n```\n";
+    let out = super::build_family(&[("guide.md", page)], options).await;
+    let (guide, diagnostics) = &out.documents[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(marks(shown_block(guide, &["c"])).is_empty());
+    assert_eq!(
+        marks(shown_block(guide, &["tl"])),
+        ["**Parameters**", "**x**"]
+    );
+}
+
+#[test]
+fn wrong_defaults_are_errors() {
+    let check = |defaults: Value| {
+        let settings = json!({"auto_directive_defaults": defaults});
+        crate::family::check_settings(&super::TestFamily, &settings)
+    };
+    assert_eq!(
+        check(json!({"with-summary": true, "c": {"no-members": false}})),
+        Ok(())
+    );
+    for (wrong, message) in [
+        (
+            json!({"summary": true}),
+            "`auto_directive_defaults`: unknown option `summary` (one of `no-members`, \
+             `with-summary`, `dialect-preset`, or a table for a domain: `tl`, `c`)",
+        ),
+        (
+            json!({"c": {"tl": {}}}),
+            "`auto_directive_defaults.c`: unknown option `tl` (one of `no-members`, \
+             `with-summary`, `dialect-preset`)",
+        ),
+        (
+            json!({"no-members": "yes"}),
+            "`auto_directive_defaults`: `no-members` must be `true` or `false`, not `\"yes\"`",
+        ),
+        (
+            json!({"c": {"dialect-preset": "rustdoc"}}),
+            "`auto_directive_defaults.c`: unknown `dialect-preset` `rustdoc` (one of `plain`, \
+             `google`, `numpy`, `sphinx`, `doxygen`, `jsdoc`)",
+        ),
+        (
+            json!({"c": true}),
+            "`auto_directive_defaults`: `c` must be a table, not `true`",
+        ),
+    ] {
+        assert_eq!(check(wrong), Err(message.to_owned()));
+    }
+}

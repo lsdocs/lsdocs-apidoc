@@ -1,11 +1,17 @@
 //! The syntax of doc comments by the file they are written in: the
 //! `doc_format` and `doc_style` of the entry (a `paths` entry, say) with
-//! the longest path holding the file, else the plugin-wide setting, else
+//! the longest path holding the file, else the preset the setting
+//! `auto_directive_defaults` gives, else the plugin-wide setting, else
 //! the language's default. Each key resolves on its own.
+
+use std::collections::BTreeMap;
 
 use lsdocs_apidoc::DocStyle;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::defaults::AutoDefaults;
+use crate::{Language, Options};
 
 /// The doc comment syntax of a file: the extension of the parser for its
 /// markup, and its docstring convention.
@@ -16,6 +22,10 @@ pub(crate) struct FileSyntax {
     /// The docstring convention.
     pub style: DocStyle,
 }
+
+/// The syntax of the doc comments in each file, keyed by [`file_key`], of
+/// each domain: two of one plugin may share a file.
+pub(crate) type FileSyntaxes = BTreeMap<String, BTreeMap<String, FileSyntax>>;
 
 impl FileSyntax {
     /// This syntax with `preset` picked: its style, and the markup that
@@ -104,6 +114,35 @@ pub(crate) fn read_entries(options: &Value, option: &str) -> Result<Entries, Str
 }
 
 impl Entries {
+    /// The syntax of `language`'s doc comments in `file`: as
+    /// [`Entries::resolve`], but the preset `options` give the domain by
+    /// default comes before the plugin-wide settings. An entry with a style
+    /// of its own takes nothing from it.
+    pub fn syntax_of(
+        &self,
+        language: &impl Language,
+        options: &Options,
+        file: Option<&str>,
+    ) -> FileSyntax {
+        let default = (language.doc_format(), language.doc_style());
+        let plugin = (options.doc_format.as_deref(), options.doc_style);
+        let preset = AutoDefaults::of(options, language.domain()).preset;
+        let Some(preset) = preset else {
+            return self.resolve(file, plugin, default);
+        };
+        let with = self.resolve(None, plugin, default).with_preset(preset);
+        let styled = file.map(normalise).is_some_and(|file| {
+            self.0
+                .iter()
+                .any(|e| e.style.is_some() && holds(&e.path, &file))
+        });
+        if styled {
+            self.resolve(file, plugin, default)
+        } else {
+            self.resolve(file, (Some(&with.format), Some(with.style)), default)
+        }
+    }
+
     /// The syntax of the doc comments in `file` (relative to the project
     /// directory; `None` if unknown): each key from the longest entry path
     /// holding the file that sets it, else `plugin` (the plugin-wide
