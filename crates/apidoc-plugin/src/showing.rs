@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lsdocs_apidoc::Item;
+use lsdocs_apidoc::{DocStyle, Item};
 use lsdocs_plugin_sdk::doctree::{Custom, Node};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde::{Deserialize, Serialize};
@@ -202,6 +202,8 @@ pub(crate) struct Written {
     /// Whether another page reports the problems in it: the one links to
     /// the item go to.
     pub elsewhere: bool,
+    /// The dialect preset it is read with, which what it places takes on.
+    pub preset: Option<DocStyle>,
 }
 
 impl Written {

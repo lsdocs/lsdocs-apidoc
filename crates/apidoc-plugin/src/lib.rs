@@ -20,7 +20,16 @@
 //!   text parsed by the project's parser for the doc markup
 //!   (`host/parse`), so Markdown or reStructuredText in a docstring
 //!   becomes real document nodes. A member the item's own doc comment
-//!   places is shown there, and not again in the list of members;
+//!   places is shown there, and not again in the list of members.
+//!   `:with-summary:` puts tables of the direct members before them, one
+//!   for each kind, each with a link and the first paragraph of its doc
+//!   comment; with `:no-members:`, only those. `:dialect-preset: name`
+//!   reads the doc comments shown in that `doc_style`, whatever the
+//!   settings say, and in the markup that style is written in: `sphinx`
+//!   in reStructuredText, `doxygen` and `jsdoc` in Markdown, the others in
+//!   the one set. The directives in those doc comments take it on, unless
+//!   they set their own. What is read before any directive, the group tags
+//!   and `\copydoc`, goes by the settings;
 //! - **groups items**: `.. <domain>:auto-group:: name` places every item
 //!   of the domain in a group, in the order they were extracted, and in a
 //!   doc comment those among the members of its item. A doc comment tags
@@ -153,6 +162,7 @@ pub mod reexports;
 mod render;
 mod showing;
 mod stash_cache;
+mod summary;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -470,6 +480,10 @@ pub(crate) struct Placement {
     pub scope: Vec<String>,
     /// Whether its members are placed with it.
     pub members: bool,
+    /// The dialect preset the doc comments are read with, if it has one.
+    pub preset: Opaque<Option<DocStyle>>,
+    /// Whether tables of its members, or of the group's items, come first.
+    pub summary: bool,
     /// Where the directive is.
     pub span: Opaque<Option<lsdocs_plugin_sdk::doctree::Span>>,
 }
@@ -826,6 +840,24 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
             })
             .collect()
     };
+    // Those of every auto directive.
+    let auto_options = |no_members: &str| {
+        options(&[
+            ("no-members", OptionSyntax::Flag, no_members),
+            (
+                "with-summary",
+                OptionSyntax::Flag,
+                "Lists the members in tables first, each with a link and the first \
+                 paragraph of its doc comment. With `no-members`, only that.",
+            ),
+            (
+                "dialect-preset",
+                OptionSyntax::Required,
+                "How the doc comments are read, whatever the settings say: `plain`, \
+                 `google`, `numpy`, `sphinx`, `doxygen` or `jsdoc`.",
+            ),
+        ])
+    };
     let vocabulary = language.vocabulary();
     let mut directives: Vec<(String, DirectiveSyntax)> = Vec::new();
     for construct in &vocabulary.constructs {
@@ -872,11 +904,7 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
                         "Inserts the extracted documentation of {what}.\n\nArgument: its name."
                     )),
                     required_arguments: 1,
-                    options: options(&[(
-                        "no-members",
-                        OptionSyntax::Flag,
-                        "Leaves out the item's members.",
-                    )]),
+                    options: auto_options("Leaves out the item's members."),
                     argument: ArgumentSyntax::Text,
                     ..DirectiveSyntax::default()
                 },
@@ -892,11 +920,7 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
             )),
             required_arguments: 1,
             final_argument_whitespace: true,
-            options: options(&[(
-                "no-members",
-                OptionSyntax::Flag,
-                "Leaves out the members of each item.",
-            )]),
+            options: auto_options("Leaves out the members of each item."),
             argument: ArgumentSyntax::Text,
             ..DirectiveSyntax::default()
         },
@@ -1261,6 +1285,7 @@ impl<F: Family> RunProject for Generate<F> {
             else {
                 continue;
             };
+            let renderer = &renderer.with_preset(placement.preset.0);
             let found = match &known {
                 Some(path) => state.items.0.at(&domain, path).collect(),
                 None => match showing::resolve(&state, vocabulary, &placement) {
@@ -1336,7 +1361,10 @@ impl<F: Family> RunProject for Generate<F> {
                     // What the doc comment describes and places, in the
                     // scope of its item, for every domain of the family.
                     for language in languages {
-                        let (described, placed) = domain::found_in(language, &nodes, &one.path);
+                        let (described, mut placed) = domain::found_in(language, &nodes, &one.path);
+                        for p in &mut placed {
+                            p.preset.0 = p.preset.0.or(placement.preset.0);
+                        }
                         // At the item's own: where links to it go.
                         for (path, kind, construct) in described
                             .into_iter()

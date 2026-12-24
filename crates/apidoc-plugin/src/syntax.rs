@@ -17,6 +17,27 @@ pub(crate) struct FileSyntax {
     pub style: DocStyle,
 }
 
+impl FileSyntax {
+    /// This syntax with `preset` picked: its style, and the markup that
+    /// style is written in, if it is always the same one.
+    pub fn with_preset(&self, preset: DocStyle) -> Self {
+        let format = match preset {
+            DocStyle::Sphinx => Some("rst"),
+            DocStyle::Doxygen | DocStyle::Jsdoc => Some("md"),
+            DocStyle::Plain | DocStyle::Google | DocStyle::Numpy => None,
+        };
+        Self {
+            format: format.map_or_else(|| self.format.clone(), str::to_owned),
+            style: preset,
+        }
+    }
+}
+
+/// The style named `name`; an error says which there are.
+pub(crate) fn style_named(name: &str) -> Result<DocStyle, String> {
+    serde_json::from_value(Value::from(name)).map_err(|_| format!("`{name}` (one of {STYLES})"))
+}
+
 /// One entry's path and the syntax keys it sets.
 #[derive(Debug, Clone)]
 struct Entry {

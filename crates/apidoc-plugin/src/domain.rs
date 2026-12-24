@@ -2,7 +2,7 @@
 //! `module`, `auto`, and references.
 
 use lsdocs_apidoc::index::{Resolved, split_name};
-use lsdocs_apidoc::{Index, Item, ItemKind};
+use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{
     Custom, Directive as DirectiveNode, Document, Node, PendingReference, Span, Text,
 };
@@ -10,8 +10,9 @@ use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use crate::render::{Renderer, api_item, code, link};
+use crate::render::{Block, Renderer, api_item, code, link};
 use crate::showing::{self, Key, Placed, Written};
+use crate::syntax::style_named;
 use crate::{
     Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, reexports, warning,
 };
@@ -226,8 +227,20 @@ fn placement(
         scope: scope.to_vec(),
         within: within.map(<[String]>::to_vec),
         members: !flag(c, "no-members"),
+        preset: Opaque(preset(c).unwrap_or_default()),
+        summary: flag(c, "with-summary"),
         span: Opaque(c.span),
     }
+}
+
+/// The dialect preset the auto directive `c` sets; an error says it is
+/// none.
+fn preset(c: &DirectiveNode) -> Result<Option<DocStyle>, String> {
+    let name = c.options.get("dialect-preset").and_then(Value::as_str);
+    name.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(style_named)
+        .transpose()
 }
 
 /// The name of a scope construct written `argument` in the content of
@@ -364,7 +377,15 @@ impl<L: Language> Expansion<'_, L> {
                         continue;
                     }
                 };
+                let renderer = self.renderer.with_preset(placement.preset.0);
                 let mut blocks = Vec::new();
+                if placement.summary && placement.group {
+                    let (page, state) = (self.page, self.state);
+                    blocks = renderer
+                        .group_summary(&items, page, state, &self.parsed)
+                        .await;
+                    set_spans(&mut blocks, span);
+                }
                 for item in items {
                     // Placed inside its own doc comment: not shown again.
                     let own = |p: &Vec<String>| *p == item.path;
@@ -378,15 +399,22 @@ impl<L: Language> Expansion<'_, L> {
                         .state
                         .listing()
                         .placed_items(item, domain, placement.members);
-                    let more = self
-                        .renderer
-                        .parse_docs(&shown, self.page, &self.parsed)
-                        .await;
+                    let more = renderer.parse_docs(&shown, self.page, &self.parsed).await;
                     self.parsed.extend(more);
-                    let block = self.renderer.auto(
+                    let summary = if placement.summary && !placement.group {
+                        renderer
+                            .member_summary(item, self.page, self.state, &self.parsed)
+                            .await
+                    } else {
+                        Vec::new()
+                    };
+                    let block = renderer.auto(
                         item,
-                        placement.members,
-                        grouped,
+                        Block {
+                            members: placement.members,
+                            grouped,
+                            summary,
+                        },
                         self.page,
                         self.state,
                         &self.parsed,
@@ -689,13 +717,20 @@ fn expand(
                     _ => None,
                 };
                 let within = inside.last().map(|p| p.key.1.as_slice());
-                let placement = placement(language, c, construct, scope, within);
+                let mut placement = placement(language, c, construct, scope, within);
+                let written = inside.last().map(|p| p.written.clone());
+                if let Err(unknown) = preset(c) {
+                    let message = format!("{}: unknown `dialect-preset` {unknown}", c.name);
+                    diagnostics.push((written.clone(), warning(c.span, message)));
+                }
+                let around = written.as_ref().and_then(|w| w.preset);
+                placement.preset.0 = placement.preset.0.or(around);
                 let auto = Auto {
                     // What a doc comment places ranks as its item.
                     grouped: inside.last().map_or(placement.group, |p| p.grouped),
                     placement,
                     inside: inside.iter().map(|p| p.key.clone()).collect(),
-                    written: inside.last().map(|p| p.written.clone()),
+                    written,
                 };
                 out.push(Node::Custom(Custom {
                     span: c.span,
