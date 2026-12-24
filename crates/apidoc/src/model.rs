@@ -309,6 +309,10 @@ pub enum DocNode {
         domain: String,
         /// The name. With `()`, it is that of something callable.
         target: String,
+        /// The path of the item it was written for, if the doc comment is
+        /// a copy of that item's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<Vec<String>>,
     },
     /// A link to a URL.
     Link {
@@ -610,6 +614,7 @@ mod doc_node_tests {
             DocNode::Mention {
                 domain: "cpp".into(),
                 target: "run()".into(),
+                scope: Some(vec!["A".into()]),
             },
             DocNode::CodeBlock {
                 language: Some("c".into()),

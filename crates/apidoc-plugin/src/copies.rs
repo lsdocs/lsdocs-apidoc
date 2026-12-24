@@ -245,13 +245,6 @@ impl<F: Family> Sources<'_, F> {
             })
     }
 
-    /// The path of what `name` is in `scope` or a scope around it.
-    fn in_scope(&self, domain: &str, name: &str, scope: &[String]) -> Option<&Vec<String>> {
-        let last = split_name(name).pop()?;
-        let index = self.indexes.get(&last)?;
-        Some(&index.in_scope(domain, name, scope, &|_| true)?.path)
-    }
-
     /// The item at `path` in `domain`, of `kind` if one is given: the first
     /// with documentation, or else the first.
     fn item_at(&self, domain: &str, path: &[String], kind: Option<&ItemKind>) -> Option<usize> {
@@ -557,19 +550,8 @@ impl<F: Family> Sources<'_, F> {
         let (to, from) = (&self.all[to], &self.all[from]);
         let mut nodes = from.nodes.clone();
         for recorded in &mut nodes {
-            if let DocNode::Mention { domain, target } = &recorded.node {
-                let name = target.trim_end_matches("()");
-                let find = |scope: &[String]| self.in_scope(domain, name, scope);
-                if let Some(path) = find(&from.path)
-                    && find(&to.path) != Some(path)
-                {
-                    recorded.node = DocNode::Role {
-                        domain: domain.clone(),
-                        role: "obj".to_owned(),
-                        target: path.join(self.separator(domain)),
-                        title: Some(target.clone()),
-                    };
-                }
+            if let DocNode::Mention { scope, .. } = &mut recorded.node {
+                scope.get_or_insert_with(|| from.path.clone());
                 continue;
             }
             let DocNode::Role {

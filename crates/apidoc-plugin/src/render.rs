@@ -839,7 +839,7 @@ fn is_markup(related: &str) -> bool {
 }
 
 /// The kind of a [`DocNode::Mention`], until `apply` resolves it: its
-/// `domain` and `target`, and the text as written.
+/// `domain`, `target` and `scope`, and the text as written.
 pub(crate) const MENTION: &str = "api-mention";
 
 /// The character a placeholder token starts with.
@@ -868,7 +868,7 @@ pub(crate) fn origin_path(root: Option<&str>, file: &str) -> String {
 /// written role is (resolved later as one), and the others their doctree
 /// nodes. A block alone in a paragraph replaces the paragraph; one inside
 /// a sentence is shown as written, with a warning. So is one in verbatim
-/// text (code, math, a directive's argument), without a warning. A token
+/// text (code, math, a link's title), without a warning. A token
 /// whose index has no node stays as it is.
 pub(crate) fn put_nodes(
     nodes: Vec<Node>,
@@ -915,6 +915,15 @@ fn restore_verbatim(node: &mut Node, docs_nodes: &[RecordedNode]) {
         Node::InlineCode(n) => restore(&mut n.value),
         Node::Raw(n) => restore(&mut n.value),
         Node::Math(n) => restore(&mut n.value),
+        Node::Image(n) => {
+            restore(&mut n.alt);
+            restore(&mut n.url);
+            n.title.iter_mut().for_each(restore);
+        }
+        Node::Link(n) => {
+            restore(&mut n.url);
+            n.title.iter_mut().for_each(restore);
+        }
         Node::Directive(n) => {
             n.argument.iter_mut().for_each(restore);
             n.content.iter_mut().for_each(restore);
@@ -1032,12 +1041,17 @@ fn inline_node(recorded: &RecordedNode) -> Node {
             children: title.iter().map(|t| text_node(t)).collect(),
             ..PendingReference::default()
         }),
-        DocNode::Mention { domain, target } => Node::Custom(Custom {
+        DocNode::Mention {
+            domain,
+            target,
+            scope,
+        } => Node::Custom(Custom {
             span: None,
             kind: MENTION.to_owned(),
             attrs: [
                 ("domain".to_owned(), json!(domain)),
                 ("target".to_owned(), json!(target)),
+                ("scope".to_owned(), json!(scope)),
             ]
             .into(),
             children: vec![text_node(&recorded.original)],

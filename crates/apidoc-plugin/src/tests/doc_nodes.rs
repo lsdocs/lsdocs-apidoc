@@ -337,6 +337,77 @@ async fn mentions_link_what_they_name() {
     assert_eq!(text, "See <nothing()>, <open()>, <Box()>, <unplaced()>.");
 }
 
+/// One written elsewhere is seen from there.
+#[tokio::test]
+async fn mentions_are_seen_from_their_scope() {
+    let docs = format!("See {}.", placeholder(0));
+    let nodes = json!([{
+        "node": {"kind": "mention", "domain": "fk", "target": "open()", "scope": ["pkg", "Box"]},
+        "original": "open()",
+    }]);
+    let mut items = items_with(&docs, nodes);
+    let members = items[0]["members"].as_array_mut().unwrap();
+    members.push(json!({"kind": "class", "path": ["pkg", "Box"], "members": [
+        {"kind": "method", "path": ["pkg", "Box", "open"]},
+    ]}));
+    let place = format!("{PLACE}\n```{{fk:auto-class}} pkg.Box\n```\n");
+    let out = build(&[("guide.md", &place)], json!({"items": items})).await;
+    let f = block(&out[0].0, "fk.pkg.f");
+    assert_eq!(links(f.children()), ["open() -> #fk.pkg.Box.open"]);
+}
+
+/// Text no parser reads has what the doc comment had there.
+#[tokio::test]
+async fn tokens_in_attributes_are_restored() {
+    let docs = format!(
+        "![the {} x](a.png) and [t](https://x.org \"see {} x\").",
+        placeholder(0),
+        placeholder(1)
+    );
+    let node = json!({
+        "node": {"kind": "mention", "domain": "fk", "target": "helper()"},
+        "original": "helper()",
+    });
+    let out = build(
+        &[("guide.md", PLACE)],
+        json!({"items": items_with(&docs, json!([node, node]))}),
+    )
+    .await;
+    let f = block(&out[0].0, "fk.pkg.f");
+    let found: Vec<String> = f
+        .descendants()
+        .filter_map(|n| match n {
+            Node::Image(i) => Some(i.alt.clone()),
+            Node::Link(l) => l.title.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found, ["the helper() x", "see helper() x"]);
+}
+
+/// A copy of a doc comment has the same labels: the first shown keeps them.
+#[tokio::test]
+async fn copied_labels_are_given_once() {
+    let docs = "Text.\n\n(how)=\n## How\n\nSo.\n\n(here)=\n\nThere.";
+    let mut items = items_with(docs, json!([]));
+    items[0]["members"][0]["docs"] = json!(docs);
+    let out = build(&[("guide.md", PLACE)], json!({"items": items})).await;
+    let (guide, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let ids = |id: &str| -> Vec<Option<&str>> {
+        block(guide, id)
+            .descendants()
+            .filter_map(|n| match n {
+                Node::Section(s) => Some(s.id.as_deref()),
+                Node::ObjectTarget(t) if t.domain == "std" => Some(Some(t.id.as_str())),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(ids("fk.pkg.f"), [Some("how"), Some("how"), Some("here")]);
+    assert_eq!(ids("fk.pkg.helper"), [None]);
+}
+
 /// A link holds no other.
 #[tokio::test]
 async fn mentions_in_a_link_are_text() {

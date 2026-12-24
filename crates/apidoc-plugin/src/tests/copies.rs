@@ -251,6 +251,21 @@ async fn mentions_are_copied() {
         links(block(&out.documents[0].0, "fk.pkg.f").children()),
         ["stop() -> #fk.pkg.A.stop", "f() -> #fk.pkg.f"]
     );
+    // What is on no page stays text.
+    let mut a = class("A", &[], "", &[("run", ""), ("stop", "Stops.")]);
+    a["members"][0]["docs"] = json!(format!("Not {}.", placeholder(0)));
+    a["members"][0]["docs_nodes"] = json!([node("stop()")]);
+    let mut f = function(&["pkg", "f"], &format!("\\copydoc {}", placeholder(0)));
+    f["docs_nodes"] = json!([node("A.run()")]);
+    let out = run("doxygen", vec![a, f], PLACE_F).await;
+    assert_eq!(warnings(&out), [""; 0]);
+    let f = block(&out.documents[0].0, "fk.pkg.f");
+    assert!(
+        !f.descendants()
+            .any(|n| matches!(n, Node::PendingReference(_))),
+        "{f:?}"
+    );
+    assert_eq!(lines(&out, "fk.pkg.f"), ["Not stop()."]);
 }
 
 #[tokio::test]

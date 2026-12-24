@@ -1063,8 +1063,8 @@ pub(crate) fn resolve_roles(
     strip_scope_markers(nodes, &[language.domain()]);
 }
 
-/// A link to what `mention`, a [`MENTION`], names in a scope around it, or
-/// its text.
+/// A link to what `mention`, a [`MENTION`], names in a scope around it (its
+/// own, or else `scope`), or its text.
 fn mention(
     lookup: &Lookup<'_>,
     domain: &str,
@@ -1077,6 +1077,11 @@ fn mention(
     let Some(target) = target else {
         return written;
     };
+    let own: Option<Vec<String>> = mention
+        .attrs
+        .get("scope")
+        .and_then(|s| serde_json::from_value(s.clone()).ok());
+    let scope = own.as_deref().unwrap_or(scope);
     let name = target.strip_suffix("()");
     let accept =
         |e: &lsdocs_apidoc::index::Entry| name.is_none() || e.kind.links_with_parentheses();
