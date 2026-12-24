@@ -78,6 +78,23 @@ async fn each_is_placed_on_its_own() {
     );
 }
 
+/// A header `rect.h` and the member `h` of `rect` are written alike: the
+/// member keeps the anchor.
+#[tokio::test]
+async fn header_named_like_a_member() {
+    let items = json!({"items": [{
+        "kind": "module", "construct": "header", "domain": "c", "path": ["rect.h"],
+        "docs": "Boxes.",
+        "members": [{"kind": "function", "path": ["rect", "h"], "docs": "The height."}],
+    }]});
+    let md = "```{c:auto-header} rect.h\n```\n\n{c:func}`h <rect.h>`\n";
+    let out = super::build_family(&[("guide.md", md)], items).await;
+    let (doc, diagnostics) = &out.documents[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(ids(doc), ["c.rect.h-header", "c.rect.h"]);
+    assert_eq!(links(&doc.children), ["h -> #c.rect.h"]);
+}
+
 /// A module has the plain anchor, wherever it is in the source.
 #[tokio::test]
 async fn function_of_a_modules_name() {

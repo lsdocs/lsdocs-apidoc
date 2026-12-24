@@ -1360,7 +1360,7 @@ async fn auto_directive_of_a_header() {
     assert_eq!(
         targets(doc),
         [
-            ("c.rect.h".to_owned(), "header".to_owned()),
+            ("c.rect.h-header".to_owned(), "header".to_owned()),
             ("c.geo/vec.h".to_owned(), "header".to_owned()),
             ("c.add".to_owned(), "function".to_owned()),
         ]
