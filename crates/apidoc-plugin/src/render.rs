@@ -21,6 +21,7 @@ use lsdocs_plugin_sdk::{Context, relative_path};
 use serde_json::json;
 
 use crate::defaults::AutoDefaults;
+use crate::images::Images;
 use crate::syntax::{Entries, FileSyntax, FileSyntaxes, file_key};
 use crate::{Language, Options, State, domain, names, showing, warning};
 
@@ -52,6 +53,7 @@ pub(crate) struct Renderer<'a, L: Language> {
     /// The dialect preset the doc comments are read with, whatever their
     /// files' syntax is.
     preset: Option<DocStyle>,
+    images: Images,
     ctx: &'a Context,
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
 }
@@ -109,10 +111,22 @@ impl<'a, L: Language> Renderer<'a, L> {
             vocabulary: Arc::new(language.vocabulary()),
             preset: None,
             bare: true,
+            images: Images::new(options, ctx),
             language,
             ctx,
             diagnostics: Arc::default(),
         }
+    }
+
+    /// This renderer, copying the images of the doc comments it parses.
+    pub fn copying_images(mut self) -> Self {
+        self.images = self.images.copying();
+        self
+    }
+
+    /// The images of the doc comments parsed.
+    pub fn images(&self) -> &Images {
+        &self.images
     }
 
     /// This renderer, reading doc comments with `preset` if there is one.
@@ -126,6 +140,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             defaults: self.defaults,
             fallback: self.fallback.clone(),
             preset,
+            images: self.images.clone(),
             ctx: self.ctx,
             diagnostics: Arc::clone(&self.diagnostics),
         }
@@ -390,6 +405,17 @@ impl<'a, L: Language> Renderer<'a, L> {
                     let mut nodes = result.document.children;
                     self.code_blocks(&mut nodes);
                     locate(&mut nodes, &text, from.as_ref());
+                    let mut problem = |node: &Node, message: String| match &from {
+                        Some(origin) => self.push(Diagnostic {
+                            source: Some(origin.source.clone()),
+                            code: Some("broken-link".to_owned()),
+                            ..warning(node.span(), message)
+                        }),
+                        None => self.warn(format!("in a doc comment: {message}")),
+                    };
+                    let domain = self.language.domain();
+                    self.images
+                        .place(&mut nodes, domain, page, self.ctx, &mut problem);
                     nodes
                 }
                 Err(e) => {

@@ -102,6 +102,7 @@
 //! | `primary` | `false` | Also take the domain's roles without their prefix (`:func:` for `:py:func:`), as Sphinx's `primary_domain` does. In a plugin of several languages, the domain whose roles they are (`"cpp"`). |
 //! | `groups` | none | Patterns of the names in each group, for items without a group tag: `groups = { helpers = ["shapes.to_*"] }`. `*` stands for any characters within one part of a name, `**` across parts. |
 //! | `auto_directive_defaults` | none | Defaults for options of the auto directives, below. |
+//! | `image_root` | none | The directory of the images doc comments name by a relative path: absolute, or relative to the project. Without it, they are relative to the page. |
 //!
 //! `auto_directive_defaults` gives options of the auto directives another
 //! default, for every domain of the plugin or for one, whose own come
@@ -120,6 +121,11 @@
 //! The default preset is a setting like `doc_style`, which it comes before:
 //! the group tags and `\copydoc` go by it too, and an entry for a path with
 //! a `doc_style` of its own does not take it.
+//!
+//! An image in a doc comment may be an absolute path too, whatever
+//! `image_root` says. One that is not in the docs' source directory is
+//! copied to `_images/<domain>/` in the output, and named to the link
+//! checker in the collection `link-files`.
 //!
 //! `doc_format` and `doc_style` may also be set per path, on a table entry
 //! of the package's entries setting ([`Language::entries_option`], such as
@@ -200,6 +206,7 @@ mod domain;
 mod extraction;
 mod family;
 mod groups;
+mod images;
 mod items;
 mod names;
 mod pages;
@@ -230,11 +237,11 @@ use lsdocs_plugin_sdk::hooks::{
     RewriteDocument, RunProject,
 };
 use lsdocs_plugin_sdk::protocol::{
-    ArgumentSyntax, ContentSyntax, Defines, Definition, Diagnostic, DirectiveSyntax,
-    NodeDefinition, OptionSpec, OptionSyntax, RoleSyntax, Severity, Stage, Syntax,
+    ArgumentSyntax, ContentSyntax, Defines, Definition, Diagnostic, DirectiveSyntax, FileContent,
+    FileEntry, NodeDefinition, OptionSpec, OptionSyntax, RoleSyntax, Severity, Stage, Syntax,
 };
-use lsdocs_plugin_sdk::shape::{Inline, NamedShape, Shape as ShapeOf, Shaped, Target};
-use lsdocs_plugin_sdk::{Context, Plugin, PluginError, PluginResult, Setup, Shape};
+use lsdocs_plugin_sdk::shape::{Inline, NamedShape, OutputPath, Shape as ShapeOf, Shaped, Target};
+use lsdocs_plugin_sdk::{Context, FILES, Plugin, PluginError, PluginResult, Setup, Shape};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use vocabulary::{Alias, AliasOf, Construct, RoleDecl, ScopeKind, Vocabulary, object_type};
@@ -359,6 +366,7 @@ pub const FRAMEWORK_SETTINGS: &[(&str, lsdocs_plugin_sdk::config::Kind)] = {
         ("primary", Kind::Bool),
         ("groups", Kind::Table),
         ("auto_directive_defaults", Kind::Table),
+        ("image_root", Kind::String),
         ("pages", Kind::Table),
     ]
 };
@@ -376,6 +384,8 @@ pub(crate) struct Options {
     pub groups: BTreeMap<String, Vec<String>>,
     /// Read by [`defaults::AutoDefaults::of`].
     pub auto_directive_defaults: serde_json::Map<String, Value>,
+    /// Where the relative images of doc comments are.
+    pub image_root: Option<String>,
     /// Read by [`pages::settings::PageSettings::read`].
     pub pages: serde_json::Map<String, Value>,
 }
@@ -606,6 +616,19 @@ pub struct LinkRoleEntry {
     pub domains: Vec<String>,
 }
 
+/// The `link-files` collection, which the site's link checker
+/// (transform-links) reads: files that are not in the source directory,
+/// but in the output.
+pub const LINK_FILES: Collection<LinkFileEntry> = Collection::new("link-files");
+
+/// An entry of [`LINK_FILES`]: a file links and images may point at. The
+/// shape is the one the link checker defines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Shape)]
+pub struct LinkFileEntry {
+    /// Its path in the output.
+    pub path: OutputPath,
+}
+
 /// The `link-roles` entries of `language`'s vocabulary: every role and
 /// role alias, under the domain and under its alias.
 pub(crate) fn link_roles(language: &impl Language) -> Vec<LinkRoleEntry> {
@@ -822,7 +845,9 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
                 .reads(&placed)
                 .writes(&index)
                 .writes(&LINK_TARGETS)
-                .writes(&LINK_ROLES),
+                .writes(&LINK_ROLES)
+                .writes(&LINK_FILES)
+                .writes(&FILES),
             Generate {
                 family: Arc::clone(&family),
                 extractor: Arc::clone(&extractor),
@@ -1258,7 +1283,7 @@ impl<F: Family> RunProject for Generate<F> {
         let renderers: Vec<_> = languages
             .iter()
             .map(|l| {
-                let renderer = render::Renderer::new(l, &options, &syntax, ctx);
+                let renderer = render::Renderer::new(l, &options, &syntax, ctx).copying_images();
                 (l, l.vocabulary(), renderer)
             })
             .collect();
@@ -1597,6 +1622,19 @@ impl<F: Family> RunProject for Generate<F> {
                     reported.push(diagnostic.clone());
                     out.diagnostic(diagnostic);
                 }
+            }
+        }
+        for (_, _, renderer) in &renderers {
+            let found = renderer.images().take();
+            for file in found.files {
+                out.depends_on(file);
+            }
+            for path in found.known {
+                let path = OutputPath(path);
+                out.add(&LINK_FILES, LinkFileEntry { path })?;
+            }
+            for (path, content) in found.copied {
+                out.add(&FILES, FileEntry::new(path, FileContent::Bytes(content)))?;
             }
         }
         state.laid_out = Opaque(laid_out);
