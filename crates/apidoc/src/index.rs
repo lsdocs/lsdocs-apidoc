@@ -11,7 +11,7 @@ use crate::model::ItemKind;
 /// The anchor id of the item at `path` in `domain`: `py.pkg.mod.Class`.
 /// Ids keep their case, since names differ only by case in many languages.
 /// They hold no whitespace, which HTML does not allow in one: `Map<K, V>` is
-/// `Map<K,V>`, `operator bool` is `operator_bool`.
+/// `Map<K,V>`, `operator bool` is `operator-bool`.
 pub fn anchor(domain: &str, path: &[String]) -> String {
     let mut id = String::from(domain);
     for part in path {
@@ -19,7 +19,7 @@ pub fn anchor(domain: &str, path: &[String]) -> String {
         let part = part.replace(", ", ",");
         id.extend(
             part.chars()
-                .map(|c| if c.is_whitespace() { '_' } else { c }),
+                .map(|c| if c.is_whitespace() { '-' } else { c }),
         );
     }
     id
@@ -230,7 +230,7 @@ mod tests {
         let path = ["geo", "Map<K, V>", "operator unsigned int"].map(str::to_owned);
         assert_eq!(
             anchor("cpp", &path),
-            "cpp.geo.Map<K,V>.operator_unsigned_int"
+            "cpp.geo.Map<K,V>.operator-unsigned-int"
         );
     }
 

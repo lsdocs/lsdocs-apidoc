@@ -262,15 +262,6 @@ impl<'a, L: Language> Renderer<'a, L> {
         })
     }
 
-    /// `diagnostic`, about a node of `item`'s doc comment, in the item's
-    /// file if it has a span: that is where the node is written.
-    pub fn in_file(&self, item: &Item, mut diagnostic: Diagnostic) -> Diagnostic {
-        if diagnostic.span.is_some() {
-            diagnostic.source = self.file(item);
-        }
-        diagnostic
-    }
-
     /// The path of `item`'s file, as an origin names it.
     pub fn file(&self, item: &Item) -> Option<String> {
         let location = item.location.as_ref()?;
@@ -382,13 +373,17 @@ impl<'a, L: Language> Renderer<'a, L> {
         parsed: &Parsed,
     ) -> Node {
         let domain = self.language.domain();
-        let target = state
+        let owner = state
             .owners
             .0
             .0
-            .get(&(domain.to_owned(), item.path.clone()))
-            .is_some_and(|owner| owner.page == page && owner.grouped == grouped)
+            .get(&(domain.to_owned(), item.path.clone()));
+        let target = owner.is_some_and(|owner| owner.page == page && owner.grouped == grouped)
             && !names::is_aside(&item.path);
+        let written = showing::Written {
+            file: self.file(item),
+            elsewhere: owner.is_some_and(|owner| owner.page != page),
+        };
         let mut children = Vec::new();
         if target {
             children.push(crate::object_target(
@@ -401,7 +396,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             ));
         }
         children.push(self.signature(item));
-        children.extend(self.documentation(item, page, parsed, &state.index.0));
+        children.extend(self.documentation(item, page, parsed, &state.index.0, &written));
         children.extend(self.reexport(item, page, state));
         if members {
             for member in state.listing().listed(item, domain) {
@@ -409,7 +404,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             }
         }
         let mut block = api_item(domain, item, children);
-        showing::mark(&mut block, target, grouped);
+        showing::mark(&mut block, target, grouped, &written);
         block
     }
 
@@ -445,7 +440,14 @@ impl<'a, L: Language> Renderer<'a, L> {
 
     /// An item's documentation: its doc comment's parts, with references
     /// in them resolved from the item.
-    fn documentation(&self, item: &Item, page: &str, parsed: &Parsed, index: &Index) -> Vec<Node> {
+    fn documentation(
+        &self,
+        item: &Item,
+        page: &str,
+        parsed: &Parsed,
+        index: &Index,
+        place: &showing::Written,
+    ) -> Vec<Node> {
         let Some(docs) = self.docs(item) else {
             return Vec::new();
         };
@@ -603,8 +605,8 @@ impl<'a, L: Language> Renderer<'a, L> {
             &item.path,
             &mut problems,
         );
-        for problem in problems {
-            self.push(self.in_file(item, problem));
+        for problem in problems.into_iter().filter_map(|p| place.locate(p)) {
+            self.push(problem);
         }
         out
     }

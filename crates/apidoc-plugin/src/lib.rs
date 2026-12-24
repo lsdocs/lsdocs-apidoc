@@ -1374,6 +1374,8 @@ impl<F: Family> RunProject for Generate<F> {
                                 laid_out.0.insert(key.clone(), members);
                             }
                         }
+                        // Shown before, so was all it places.
+                        let again = again || owners.0.contains_key(&key);
                         nested.extend(placed.into_iter().map(|p| Queued {
                             by_group: by_group || p.group,
                             // Its span is in the item's file.
@@ -1522,15 +1524,15 @@ impl<F: Family> RewriteDocument for Place<F> {
             }
         }
         showing::settle(&mut document.children);
-        // A doc comment shown many times has its problems reported once: its
-        // own have no place on the page.
-        let mut unplaced: Vec<Diagnostic> = Vec::new();
+        // A doc comment shown many times has its problems reported once:
+        // theirs are the ones not at a place on the page.
+        let mut in_docs: Vec<Diagnostic> = Vec::new();
         for diagnostic in diagnostics {
-            if diagnostic.span.is_none() {
-                if unplaced.contains(&diagnostic) {
+            if diagnostic.span.is_none() || diagnostic.source.is_some() {
+                if in_docs.contains(&diagnostic) {
                     continue;
                 }
-                unplaced.push(diagnostic.clone());
+                in_docs.push(diagnostic.clone());
             }
             out.diagnostic(diagnostic);
         }

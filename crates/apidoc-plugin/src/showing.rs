@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lsdocs_apidoc::Item;
 use lsdocs_plugin_sdk::doctree::{Custom, Node};
+use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -179,28 +180,70 @@ pub(crate) fn resolve<'s>(
 }
 
 /// Marks `node`, a placed item, for as long as its page is being put
-/// together: whether links go to this showing, and whether a group placed
-/// it (see [`Owner::grouped`]).
-pub(crate) fn mark(node: &mut Node, target: bool, grouped: bool) {
+/// together: whether links go to this showing, whether a group placed it
+/// (see [`Owner::grouped`]), and where its doc comment is.
+pub(crate) fn mark(node: &mut Node, target: bool, grouped: bool, written: &Written) {
     if let Node::Custom(c) = node {
         c.attrs.insert(TARGET.to_owned(), json!(target));
         c.attrs.insert(GROUPED.to_owned(), json!(grouped));
+        c.attrs.insert(WRITTEN.to_owned(), json!(written));
     }
 }
 
 const TARGET: &str = "target";
 const GROUPED: &str = "grouped";
+const WRITTEN: &str = "written";
 
-/// The placed item `custom` is, and whether a group placed it; `None` for
-/// anything else, an item described by hand included.
-pub(crate) fn placed(custom: &Custom) -> Option<(Key, bool)> {
+/// Where the doc comment of a shown item is written.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Written {
+    /// Its file, if known.
+    pub file: Option<String>,
+    /// Whether another page reports the problems in it: the one links to
+    /// the item go to.
+    pub elsewhere: bool,
+}
+
+impl Written {
+    /// `diagnostic`, about a node of the doc comment: in its file if it has
+    /// a span, which is in that file, and then only on one page.
+    pub fn locate(&self, mut diagnostic: Diagnostic) -> Option<Diagnostic> {
+        if diagnostic.span.is_some() {
+            if self.elsewhere {
+                return None;
+            }
+            diagnostic.source.clone_from(&self.file);
+        }
+        Some(diagnostic)
+    }
+}
+
+/// An item shown on a page.
+#[derive(Debug, Clone)]
+pub(crate) struct Placed {
+    pub key: Key,
+    /// Whether a group placed it.
+    pub grouped: bool,
+    pub written: Written,
+}
+
+/// The placed item `custom` is; `None` for anything else, an item
+/// described by hand included.
+pub(crate) fn placed(custom: &Custom) -> Option<Placed> {
     if custom.kind != "api-item" || !custom.attrs.contains_key(TARGET) {
         return None;
     }
     let grouped = custom.attrs.get(GROUPED).and_then(Value::as_bool);
     let domain = custom.attrs.get("domain").and_then(Value::as_str)?;
     let path = serde_json::from_value(custom.attrs.get("scope")?.clone()).ok()?;
-    Some(((domain.to_owned(), path), grouped.unwrap_or(false)))
+    let written = custom.attrs.get(WRITTEN).cloned();
+    Some(Placed {
+        key: (domain.to_owned(), path),
+        grouped: grouped.unwrap_or(false),
+        written: written
+            .and_then(|w| serde_json::from_value(w).ok())
+            .unwrap_or_default(),
+    })
 }
 
 /// Settles a page's placed items: links go to the first showing marked for
@@ -218,9 +261,10 @@ fn settle_in(nodes: &mut Vec<Node>, strip: bool, seen: &mut BTreeSet<Key>) {
         let mut strip = strip;
         match node {
             Node::Custom(custom) => {
-                if let Some((key, _)) = placed(custom) {
+                if let Some(Placed { key, .. }) = placed(custom) {
                     let target = custom.attrs.remove(TARGET) == Some(Value::Bool(true));
                     custom.attrs.remove(GROUPED);
+                    custom.attrs.remove(WRITTEN);
                     strip = !(target && seen.insert(key));
                 }
             }

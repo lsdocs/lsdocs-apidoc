@@ -224,3 +224,46 @@ async fn placed_nodes_point_at_their_directive() {
     }
     assert_eq!(seen, 2, "{guide_doc:#?}");
 }
+
+/// Items of one name are each in their own file.
+#[tokio::test]
+async fn warning_is_in_the_file_of_the_item_shown() {
+    let source = "fk pkg\n# ```{fk:auto-function} nothing\n# ```\n";
+    let mut items = pkg_in(source);
+    items.as_array_mut().unwrap().push(json!({
+        "kind": "function",
+        "path": ["pkg"],
+        "docs": "Other.",
+        "location": {"file": "src/other.fk", "line": 1},
+    }));
+    let out = build_run(&[("guide.md", PLACE_PKG)], json!({"items": items})).await;
+    let found = warnings_at(&out, "no item named", source);
+    assert_eq!(found.len(), 1, "{out:?}");
+    assert!(found[0].0.ends_with("src/pkg.fk"), "{found:?}");
+}
+
+/// However often the doc comment is shown, on one page or many.
+#[tokio::test]
+async fn warnings_in_a_doc_comment_are_reported_once() {
+    let source = "fk pkg\n# ```{fk:auto-function} nothing\n# ```\n# \n# ```{fk:function} (x)\n# ```\n# \n# ```{fk:auto-function} helper\n# ```\n";
+    let twice = format!("{PLACE_PKG}\n{PLACE_PKG}");
+    let out = build_run(
+        &[("a.md", &twice), ("b.md", PLACE_PKG)],
+        json!({"items": pkg_in(source)}),
+    )
+    .await;
+    for message in ["no item named \"nothing\"", "cannot read the signature"] {
+        assert_eq!(
+            warnings_at(&out, message, source).len(),
+            1,
+            "{message}: {out:?}"
+        );
+    }
+    let placed: Vec<_> = out
+        .project_diagnostics
+        .iter()
+        .filter(|d| d.message.contains("already placed"))
+        .map(|d| d.source.as_deref().unwrap())
+        .collect();
+    assert_eq!(placed, ["a.md", "b.md"]);
+}

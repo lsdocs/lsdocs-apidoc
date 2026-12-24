@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::render::{Renderer, api_item, code, link};
-use crate::showing::{self, Key};
+use crate::showing::{self, Key, Placed, Written};
 use crate::{
     Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, reexports, warning,
 };
@@ -292,14 +292,12 @@ struct Expansion<'a, L: Language> {
 }
 
 impl<L: Language> Expansion<'_, L> {
-    /// Reports `diagnostic`, on the page or in the doc comment of the item
-    /// `within`.
-    fn report(&mut self, within: Option<&Key>, diagnostic: Diagnostic) {
-        let item =
-            within.and_then(|(domain, path)| self.state.items.0.at(domain, path).next_back());
-        self.diagnostics.push(match item {
-            Some(item) => self.renderer.in_file(item, diagnostic),
-            None => diagnostic,
+    /// Reports `diagnostic`, on the page or in a doc comment, `written`
+    /// there.
+    fn report(&mut self, written: Option<&Written>, diagnostic: Diagnostic) {
+        self.diagnostics.extend(match written {
+            Some(written) => written.locate(diagnostic),
+            None => Some(diagnostic),
         });
     }
 
@@ -325,8 +323,8 @@ impl<L: Language> Expansion<'_, L> {
                 &[],
                 &mut problems,
             );
-            for (key, problem) in problems {
-                self.report(key.as_ref().filter(|_| in_docs), problem);
+            for (written, problem) in problems {
+                self.report(written.as_ref().filter(|_| in_docs), problem);
             }
             let mut autos = Vec::new();
             collect_autos(domain, &nodes, &mut autos);
@@ -336,6 +334,7 @@ impl<L: Language> Expansion<'_, L> {
                     placement,
                     grouped,
                     inside,
+                    written,
                 } = auto;
                 let (span, construct, name) =
                     (placement.span.0, &placement.construct, &placement.name);
@@ -358,7 +357,7 @@ impl<L: Language> Expansion<'_, L> {
                             },
                         };
                         self.report(
-                            inside.last().filter(|_| in_docs),
+                            written.as_ref().filter(|_| in_docs),
                             warning(span, format!("{domain}:auto-{construct}: {what}")),
                         );
                         rendered.push(Vec::new());
@@ -532,16 +531,16 @@ fn of_domain(c: &Custom, domain: &str) -> bool {
 
 /// Object and module directives to their nodes; `auto` to placeholders
 /// holding what they place. `inside` is the placed items `nodes` are in,
-/// outermost first, each with whether a group placed it; each diagnostic
-/// comes with the innermost.
+/// outermost first; each diagnostic comes with where the doc comment of the
+/// innermost is.
 fn expand(
     language: &impl Language,
     vocabulary: &Vocabulary,
     nodes: Vec<Node>,
     scope: &mut Vec<String>,
     enclosing: &[String],
-    inside: &[(Key, bool)],
-    diagnostics: &mut Vec<(Option<Key>, Diagnostic)>,
+    inside: &[Placed],
+    diagnostics: &mut Vec<(Option<Written>, Diagnostic)>,
 ) -> Vec<Node> {
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
@@ -648,7 +647,7 @@ fn expand(
                         c.span,
                         format!("{}: cannot read the signature {:?}", c.name, argument(c)),
                     );
-                    diagnostics.push((inside.last().map(|(key, _)| key.clone()), problem));
+                    diagnostics.push((inside.last().map(|p| p.written.clone()), problem));
                     continue;
                 };
                 let mut children = Vec::new();
@@ -689,15 +688,14 @@ fn expand(
                     Directive::Auto(construct) => Some(construct.name),
                     _ => None,
                 };
-                let within = inside.last().map(|((_, path), _)| path.as_slice());
+                let within = inside.last().map(|p| p.key.1.as_slice());
                 let placement = placement(language, c, construct, scope, within);
                 let auto = Auto {
                     // What a doc comment places ranks as its item.
-                    grouped: inside
-                        .last()
-                        .map_or(placement.group, |(_, grouped)| *grouped),
+                    grouped: inside.last().map_or(placement.group, |p| p.grouped),
                     placement,
-                    inside: inside.iter().map(|(key, _)| key.clone()).collect(),
+                    inside: inside.iter().map(|p| p.key.clone()).collect(),
+                    written: inside.last().map(|p| p.written.clone()),
                 };
                 out.push(Node::Custom(Custom {
                     span: c.span,
@@ -736,6 +734,8 @@ struct Auto {
     grouped: bool,
     /// The placed items it is in the doc comments of.
     inside: Vec<Key>,
+    /// Where the innermost's doc comment is.
+    written: Option<Written>,
 }
 
 /// Where a domain's references are looked up: the plugin's index (every
