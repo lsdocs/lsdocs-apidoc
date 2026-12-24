@@ -51,14 +51,25 @@ impl Run {
     }
 }
 
-/// A file's digest: a hash of its bytes.
+/// A file's digest: a hash of its bytes, or of the names in a directory.
 pub(crate) type Digest = u64;
 
-/// The digest of the file at `path`; `None` if it cannot be read.
+/// The digest of the file or directory at `path`; `None` if it cannot be
+/// read. Hidden names in a directory are left out: an editor makes some.
 pub(crate) fn digest(path: &Path) -> Option<Digest> {
-    let bytes = std::fs::read(path).ok()?;
     let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
+    if path.is_dir() {
+        let mut names: Vec<_> = std::fs::read_dir(path)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| !name.to_string_lossy().starts_with('.'))
+            .collect();
+        names.sort();
+        names.hash(&mut hasher);
+    } else {
+        std::fs::read(path).ok()?.hash(&mut hasher);
+    }
     Some(hasher.finish())
 }
 
@@ -67,8 +78,8 @@ pub(crate) fn digest(path: &Path) -> Option<Digest> {
 pub(crate) struct Extract {
     /// Top-level items, each naming its domain or none.
     pub items: Vec<Item>,
-    /// The files read, relative to the project directory (or absolute),
-    /// each with its digest when it was read (`None`: it could not be).
+    /// The files read and directories listed, relative to the project
+    /// directory (or absolute), each with its digest when it was read (`None`: it could not be).
     pub files: Vec<(String, Option<Digest>)>,
     /// Problems found.
     pub diagnostics: Vec<Diagnostic>,

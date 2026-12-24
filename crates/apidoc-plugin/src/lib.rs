@@ -338,7 +338,8 @@ pub trait Language: Send + Sync + 'static {
 pub struct Extracted {
     /// Top-level items, usually modules.
     pub items: Vec<Item>,
-    /// The files read, so the pages are made again when one changes.
+    /// The files read, so the pages are made again when one changes, and
+    /// the directories they were found in, for when one is added.
     pub files: Vec<String>,
     /// Problems found.
     pub diagnostics: Vec<Diagnostic>,
