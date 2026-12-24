@@ -1336,9 +1336,15 @@ async fn auto_directive_of_a_header() {
                 {"kind": "namespace", "path": ["geo"]},
             ],
         },
-        {"kind": "function", "domain": "c", "path": ["h"]},
+        // Not a member of what is named like it.
+        {
+            "kind": "module", "construct": "header", "domain": "c", "path": ["rect.h"],
+            "docs": "All about boxes.",
+        },
+        {"kind": "function", "domain": "c", "path": ["rect", "h"]},
+        {"kind": "function", "domain": "c", "path": ["geo", "rect", "h"]},
     ]);
-    let page = "```{c:auto-header} geo/vec.h\n```\n\nSee {c:func}`add`.\n";
+    let page = "```{c:auto-header} rect.h\n```\n\n```{c:auto-header} geo/vec.h\n```\n\nSee {c:func}`add`.\n";
     let out = build_family(&[("a.md", page)], json!({"items": items})).await;
     let (doc, diagnostics) = out
         .documents
@@ -1354,6 +1360,7 @@ async fn auto_directive_of_a_header() {
     assert_eq!(
         targets(doc),
         [
+            ("c.rect.h".to_owned(), "header".to_owned()),
             ("c.geo/vec.h".to_owned(), "header".to_owned()),
             ("c.add".to_owned(), "function".to_owned()),
         ]
