@@ -484,14 +484,21 @@ pub(crate) fn find_auto<'s>(
     scope: &[String],
     construct: &str,
 ) -> Result<&'s Item, AutoMiss> {
-    let path = split_name(name);
+    let wanted = vocabulary.construct(construct);
+    // A header's name is whole: `rect.h` is not the member `h` of `rect`.
+    let whole = wanted.is_some_and(|c| c.scope == ScopeKind::Page);
+    let path = if whole {
+        vec![name.to_owned()]
+    } else {
+        split_name(name)
+    };
     let mut found = state.find(domain, &path);
     if found.is_empty()
+        && !whole
         && let Resolved::Found(entry) = state.extracted.0.resolve(domain, name, scope, &|_| true)
     {
         found = state.find(domain, &entry.path);
     }
-    let wanted = vocabulary.construct(construct);
     let generic = |wanted: &Construct| {
         vocabulary
             .constructs

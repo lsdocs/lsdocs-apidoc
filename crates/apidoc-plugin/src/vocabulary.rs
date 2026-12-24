@@ -188,6 +188,12 @@ impl Vocabulary {
         self.construct_of(item).is_none_or(|c| c.auto)
     }
 
+    /// Whether `item` is a page's subject that qualifies no name: a header.
+    pub(crate) fn is_page(&self, item: &Item) -> bool {
+        self.construct_of(item)
+            .is_some_and(|c| c.scope == ScopeKind::Page)
+    }
+
     /// The construct `item` is: its own, or the generic one of its kind.
     pub(crate) fn construct_of(&self, item: &Item) -> Option<&Construct> {
         item.construct
