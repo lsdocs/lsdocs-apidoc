@@ -61,6 +61,10 @@ pub struct Index {
     /// The positions of the entries of each path.
     #[serde(skip)]
     by_path: HashMap<Vec<String>, Vec<usize>>,
+    /// The positions of the entries whose path ends with each part, as
+    /// written or with its separators split (`point.h` also by `h`).
+    #[serde(skip)]
+    by_last: HashMap<String, Vec<usize>>,
 }
 
 /// An [`Index`] as it is written.
@@ -97,10 +101,24 @@ impl Index {
     }
 
     fn push(&mut self, entry: Entry) {
-        self.by_path
-            .entry(entry.path.clone())
+        let at = self.entries.len();
+        self.by_path.entry(entry.path.clone()).or_default().push(at);
+        let whole = entry.path.last().cloned();
+        let split = entry
+            .path
+            .iter()
+            .rev()
+            .find_map(|part| split_name(part).pop());
+        if split != whole {
+            self.by_last
+                .entry(split.unwrap_or_default())
+                .or_default()
+                .push(at);
+        }
+        self.by_last
+            .entry(whole.unwrap_or_default())
             .or_default()
-            .push(self.entries.len());
+            .push(at);
         self.entries.push(entry);
     }
 
@@ -135,9 +153,9 @@ impl Index {
         accept: &dyn Fn(&Entry) -> bool,
     ) -> Resolved<'_> {
         let parts = split_name(name);
-        if parts.is_empty() {
+        let Some(last) = parts.last() else {
             return Resolved::Missing;
-        }
+        };
         for depth in (0..=scope.len()).rev() {
             let mut full = scope[..depth].to_vec();
             full.extend(parts.iter().cloned());
@@ -145,9 +163,13 @@ impl Index {
                 return Resolved::Found(entry);
             }
         }
+        // Whatever the name is the end of ends with its last part.
         let candidates: Vec<&Entry> = self
-            .entries
-            .iter()
+            .by_last
+            .get(last)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| self.entries.get(i))
             .filter(|e| e.domain == domain && accept(e))
             .collect();
         let found = lookup(
@@ -294,6 +316,86 @@ mod tests {
             Resolved::Missing
         );
         assert_eq!(index.resolve("py", "", &[], &|_| true), Resolved::Missing);
+    }
+
+    /// What [`Index::resolve`] answers, looking through every entry.
+    fn scan<'a>(index: &'a Index, name: &str, scope: &[String]) -> Resolved<'a> {
+        let parts = split_name(name);
+        let whole = index
+            .entries()
+            .iter()
+            .map(|e| (e, Cow::Borrowed(e.path.as_slice())));
+        let found = lookup(&parts, scope, whole);
+        if !matches!(found, Resolved::Missing) {
+            return found;
+        }
+        let split = index.entries().iter().map(|e| {
+            (
+                e,
+                Cow::Owned(e.path.iter().flat_map(|p| split_name(p)).collect()),
+            )
+        });
+        lookup(&parts, scope, split)
+    }
+
+    #[test]
+    fn suffix_lookup_agrees_with_a_scan() {
+        let mut index = Index::new();
+        for i in 0..300 {
+            let path = format!("pkg.m{}.C{}.f{}", i % 7, i % 11, i % 13);
+            index.add(entry(&path, ItemKind::Method));
+        }
+        for (path, kind) in [
+            ("geo/point.h", ItemKind::Module),
+            ("point", ItemKind::Struct),
+            ("x::", ItemKind::Function),
+        ] {
+            index.add(Entry {
+                path: vec![path.to_owned()],
+                ..entry(path, kind)
+            });
+        }
+        let names = [
+            "f3",
+            "C2.f3",
+            "m1.C2.f3",
+            "m1.C1.f1",
+            "point.h",
+            "geo/point.h",
+            "h",
+            "x",
+            "nope",
+        ];
+        for name in names {
+            for scope in ["", "pkg.m1.C2", "pkg.m1"] {
+                let scope = split_name(scope);
+                assert_eq!(
+                    index.resolve("py", name, &scope, &|_| true),
+                    scan(&index, name, &scope),
+                    "{name} in {scope:?}"
+                );
+            }
+        }
+    }
+
+    /// Slow without an index of the last parts: run by hand.
+    #[test]
+    #[ignore = "a measurement"]
+    fn resolving_does_not_scan() {
+        let mut index = Index::new();
+        for i in 0..50_000 {
+            index.add(entry(&format!("pkg.m{}.f{i}", i % 100), ItemKind::Function));
+        }
+        let started = std::time::Instant::now();
+        for i in 0..50_000 {
+            let name = format!("f{i}");
+            assert!(matches!(
+                index.resolve("py", &name, &[], &|_| true),
+                Resolved::Found(_)
+            ));
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 2, "{took:?}");
     }
 
     /// A name part may hold a separator (a header, `point.h`): it is found

@@ -9,6 +9,7 @@ use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::anchors::{AnchorKey, Anchors};
 use crate::domain::{self, AutoMiss};
 use crate::items::Items;
 use crate::names::Names;
@@ -17,34 +18,41 @@ use crate::{Placement, State, Vocabulary};
 /// An item: its domain and path.
 pub(crate) type Key = (String, Vec<String>);
 
-/// Something known of each item.
+/// Something known by a key, written as a list of pairs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "Vec<(Key, V)>", into = "Vec<(Key, V)>")]
-#[serde(bound(serialize = "V: Clone + Serialize"))]
-pub(crate) struct ByItem<V>(pub BTreeMap<Key, V>);
+#[serde(from = "Vec<(K, V)>", into = "Vec<(K, V)>")]
+#[serde(bound(
+    serialize = "K: Clone + Serialize, V: Clone + Serialize",
+    deserialize = "K: Ord + Deserialize<'de>, V: Deserialize<'de>"
+))]
+pub(crate) struct ByKey<K, V>(pub BTreeMap<K, V>);
 
-impl<V> Default for ByItem<V> {
+/// Something known of each path.
+pub(crate) type ByItem<V> = ByKey<Key, V>;
+
+impl<K, V> Default for ByKey<K, V> {
     fn default() -> Self {
         Self(BTreeMap::new())
     }
 }
 
-impl<V> From<Vec<(Key, V)>> for ByItem<V> {
-    fn from(pairs: Vec<(Key, V)>) -> Self {
+impl<K: Ord, V> From<Vec<(K, V)>> for ByKey<K, V> {
+    fn from(pairs: Vec<(K, V)>) -> Self {
         Self(pairs.into_iter().collect())
     }
 }
 
-impl<V> From<ByItem<V>> for Vec<(Key, V)> {
-    fn from(map: ByItem<V>) -> Self {
+impl<K, V> From<ByKey<K, V>> for Vec<(K, V)> {
+    fn from(map: ByKey<K, V>) -> Self {
         map.0.into_iter().collect()
     }
 }
 
 /// The members each item's own doc comment places: its list of members
 /// leaves them out. For each preset the comment is read with, since what
-/// is a directive in one markup is text in another.
-pub(crate) type LaidOut = ByItem<Vec<(Option<DocStyle>, Vec<Vec<String>>)>>;
+/// is a directive in one markup is text in another. The members by their
+/// anchors.
+pub(crate) type LaidOut = ByKey<AnchorKey, Vec<(Option<DocStyle>, Vec<String>)>>;
 
 /// The showing of an item links go to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,13 +67,14 @@ pub(crate) struct Owner {
     pub by_group: bool,
 }
 
-pub(crate) type Owners = ByItem<Owner>;
+pub(crate) type Owners = ByKey<AnchorKey, Owner>;
 
 /// What it takes to tell which items an auto directive shows.
 #[derive(Clone, Copy)]
 pub(crate) struct Listing<'s, 'l> {
     pub items: &'s Items,
     pub names: &'s Names,
+    pub anchors: &'s Anchors,
     pub laid_out: &'l LaidOut,
     /// The preset the doc comments are read with.
     pub preset: Option<DocStyle>,
@@ -79,19 +88,19 @@ impl<'s> Listing<'s, '_> {
     /// place is the items it stands for.
     pub fn listed(self, item: &'s Item, domain: &str) -> Vec<&'s Item> {
         let key = |path: &[String]| (domain.to_owned(), path.to_vec());
-        let out: BTreeSet<&[String]> = self
+        let out: BTreeSet<&str> = self
             .laid_out
             .0
-            .get(&key(&item.path))
+            .get(&self.anchors.key(domain, item))
             .into_iter()
             .flatten()
             .filter(|(preset, _)| *preset == self.preset)
             .flat_map(|(_, members)| members)
-            .map(Vec::as_slice)
+            .map(String::as_str)
             .collect();
         let mut listed = Vec::new();
         for member in &item.members {
-            if out.contains(member.path.as_slice()) {
+            if out.contains(self.anchors.of(domain, member).as_str()) {
                 continue;
             }
             match self.names.stands_for(domain, &member.path) {
@@ -185,9 +194,9 @@ pub(crate) fn resolve<'s>(
 }
 
 /// Marks `node`, a placed item, for as long as its page is being put
-/// together: whether links go to this showing, whether a group placed it
+/// together: its anchor if links go to this showing, whether a group placed it
 /// (see [`Owner::grouped`]), and where its doc comment is.
-pub(crate) fn mark(node: &mut Node, target: bool, grouped: bool, written: &Written) {
+pub(crate) fn mark(node: &mut Node, target: Option<&str>, grouped: bool, written: &Written) {
     if let Node::Custom(c) = node {
         c.attrs.insert(TARGET.to_owned(), json!(target));
         c.attrs.insert(GROUPED.to_owned(), json!(grouped));
@@ -202,6 +211,8 @@ const WRITTEN: &str = "written";
 /// Where the doc comment of a shown item is written.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Written {
+    /// The item's anchor.
+    pub anchor: String,
     /// Its file, if known.
     pub file: Option<String>,
     /// Whether another page reports the problems in it: the one links to
@@ -234,6 +245,13 @@ pub(crate) struct Placed {
     pub written: Written,
 }
 
+impl Placed {
+    /// What tells its item from others.
+    pub fn anchor_key(&self) -> AnchorKey {
+        (self.key.0.clone(), self.written.anchor.clone())
+    }
+}
+
 /// The placed item `custom` is; `None` for anything else, an item
 /// described by hand included.
 pub(crate) fn placed(custom: &Custom) -> Option<Placed> {
@@ -260,7 +278,7 @@ pub(crate) fn settle(nodes: &mut Vec<Node>) {
     settle_in(nodes, false, &mut BTreeSet::new());
 }
 
-fn settle_in(nodes: &mut Vec<Node>, strip: bool, seen: &mut BTreeSet<Key>) {
+fn settle_in(nodes: &mut Vec<Node>, strip: bool, seen: &mut BTreeSet<String>) {
     if strip {
         nodes.retain(|n| !matches!(n, Node::ObjectTarget(_) | Node::Anchor(_)));
     }
@@ -268,11 +286,14 @@ fn settle_in(nodes: &mut Vec<Node>, strip: bool, seen: &mut BTreeSet<Key>) {
         let mut strip = strip;
         match node {
             Node::Custom(custom) => {
-                if let Some(Placed { key, .. }) = placed(custom) {
-                    let target = custom.attrs.remove(TARGET) == Some(Value::Bool(true));
+                if placed(custom).is_some() {
+                    let target = match custom.attrs.remove(TARGET) {
+                        Some(Value::String(anchor)) => Some(anchor),
+                        _ => None,
+                    };
                     custom.attrs.remove(GROUPED);
                     custom.attrs.remove(WRITTEN);
-                    strip = !(target && seen.insert(key));
+                    strip = !target.is_some_and(|anchor| seen.insert(anchor));
                 }
             }
             Node::Section(n) if strip => n.id = None,

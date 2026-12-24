@@ -185,11 +185,15 @@ impl Vocabulary {
     /// Whether an auto directive takes `item`: whether its construct, or
     /// the first of its kind if it names none, has one.
     pub(crate) fn placeable(&self, item: &Item) -> bool {
+        self.construct_of(item).is_none_or(|c| c.auto)
+    }
+
+    /// The construct `item` is: its own, or the generic one of its kind.
+    pub(crate) fn construct_of(&self, item: &Item) -> Option<&Construct> {
         item.construct
             .as_deref()
             .and_then(|name| self.construct(name))
             .or_else(|| self.constructs.iter().find(|c| c.kind == item.kind))
-            .is_none_or(|c| c.auto)
     }
 
     /// The construct named `name`.

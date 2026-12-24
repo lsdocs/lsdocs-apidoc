@@ -63,7 +63,9 @@
 //!   this domain lacks tries the fallback domains in order (`cpp` falls
 //!   back to `c`), which are domains of the same plugin, in pages and
 //!   placed doc comments alike. Item anchors are
-//!   `<domain>.<qualified name>`, so `ref` and links by anchor work too;
+//!   `<domain>.<qualified name>` (of items of one name, all but one with
+//!   their construct after it: `py.geo.solve-function` beside the module),
+//!   so `ref` and links by anchor work too;
 //! - **knows re-exports as names** of their items, for a language that says
 //!   so ([`Language::reexports_are_names`]): directives, roles, groups and
 //!   doc comments take an item by any name it is exported as, and all lead
@@ -171,6 +173,7 @@
 //! 300): it writes the links and pending references that transform-links
 //! and ext-ref read later in that stage.
 
+mod anchors;
 mod copies;
 mod defaults;
 mod domain;
@@ -397,6 +400,8 @@ pub(crate) struct State {
     pub owners: Opaque<showing::Owners>,
     /// The re-exports that are names of an item.
     pub names: Opaque<names::Names>,
+    /// The anchors of the items that share their name with another.
+    pub anchors: Opaque<anchors::Anchors>,
     /// The re-exports whose items are shown in their place, as no other
     /// place has them.
     pub in_place: Opaque<showing::ByItem<()>>,
@@ -456,6 +461,7 @@ impl State {
         showing::Listing {
             items: &self.items.0,
             names: &self.names.0,
+            anchors: &self.anchors.0,
             laid_out: &self.laid_out.0,
             preset,
             in_place: &self.in_place.0,
@@ -646,10 +652,10 @@ struct Queued {
     again: bool,
     /// The items it is in the doc comments of, as `place` knows them: one
     /// placed inside itself is not shown again.
-    inside: Vec<showing::Key>,
+    inside: Vec<anchors::AnchorKey>,
     /// The items shown by the placements it is in, back to one of another
-    /// domain (which `place` expands on its own).
-    showing: Vec<Arc<BTreeSet<Vec<String>>>>,
+    /// domain (which `place` expands on its own), by their anchors.
+    showing: Vec<Arc<BTreeSet<String>>>,
     /// The item it places, if known by its path: one shown in place of its
     /// re-export.
     item: Option<Vec<String>>,
@@ -663,8 +669,8 @@ struct Reexport {
     placement: Placement,
     page: String,
     grouped: bool,
-    inside: Vec<showing::Key>,
-    showing: Vec<Arc<BTreeSet<Vec<String>>>>,
+    inside: Vec<anchors::AnchorKey>,
+    showing: Vec<Arc<BTreeSet<String>>>,
 }
 
 /// The `generate` hook.
@@ -1192,6 +1198,7 @@ impl<F: Family> RunProject for Generate<F> {
         }
         names::set_aside(family, &mut items);
         state.names = Opaque(names::Names::read(family, &items));
+        state.anchors = Opaque(anchors::Anchors::read(family, &items));
         // Every extracted item, where auto directives look names up, and
         // the doc comment syntax of the files they are in.
         for top in &items {
@@ -1266,7 +1273,7 @@ impl<F: Family> RunProject for Generate<F> {
         let mut laid_out = showing::LaidOut::default();
         let mut parsed: BTreeMap<String, render::Parsed> = BTreeMap::new();
         // The doc comments seen on each page.
-        let mut walked: BTreeSet<(String, showing::Key)> = BTreeSet::new();
+        let mut walked: BTreeSet<(String, anchors::AnchorKey)> = BTreeSet::new();
         // Diagnostics of a doc comment parsed again for another page or
         // placement are reported once.
         let mut reported: Vec<lsdocs_plugin_sdk::protocol::Diagnostic> = Vec::new();
@@ -1302,7 +1309,11 @@ impl<F: Family> RunProject for Generate<F> {
                 let domain = r.placement.domain.clone();
                 let key = (domain.clone(), r.path.clone());
                 if !state.in_place.0.0.contains_key(&key)
-                    && owners.0.contains_key(&(domain.clone(), r.of.clone()))
+                    && state
+                        .items
+                        .0
+                        .at(&domain, &r.of)
+                        .any(|i| owners.0.contains_key(&state.anchors.0.key(&domain, i)))
                 {
                     continue;
                 }
@@ -1350,7 +1361,7 @@ impl<F: Family> RunProject for Generate<F> {
             // later pages' own: the first page in document order owns.
             let mut nested = Vec::new();
             for item in &items {
-                let own = (domain.clone(), item.path.clone());
+                let own = state.anchors.0.key(&domain, item);
                 let owner = owners.0.get_mut(&own);
                 if let Some(owner) = owner
                     && !by_group
@@ -1372,14 +1383,14 @@ impl<F: Family> RunProject for Generate<F> {
                     }
                 }
                 // Inside its own doc comment, `place` does not show it again.
-                if inside.contains(&own) || enclosing.iter().any(|s| s.contains(&item.path)) {
+                if inside.contains(&own) || enclosing.iter().any(|s| s.contains(&own.1)) {
                     continue;
                 }
                 let from = nested.len();
                 let mut shown: Vec<&Item> = Vec::new();
                 // Each with how many of the items around it are open.
                 let mut stack = vec![(item, 0)];
-                let mut around: Vec<showing::Key> = Vec::new();
+                let mut around: Vec<anchors::AnchorKey> = Vec::new();
                 while let Some((one, depth)) = stack.pop() {
                     if let Some(of) = state.names.0.stands_for(&domain, &one.path)
                         && state.items.0.at(&domain, of).any(|i| !i.kind.is_module())
@@ -1396,8 +1407,9 @@ impl<F: Family> RunProject for Generate<F> {
                     }
                     shown.push(one);
                     around.truncate(depth);
-                    around.push((domain.clone(), one.path.clone()));
-                    let key = (domain.clone(), one.path.clone());
+                    let key = state.anchors.0.key(&domain, one);
+                    around.push(key.clone());
+
                     let page_parsed = parsed.entry(page.clone()).or_default();
                     let pieces = renderer.parse_docs(&[one], &page, page_parsed).await;
                     page_parsed.extend(pieces);
@@ -1439,20 +1451,27 @@ impl<F: Family> RunProject for Generate<F> {
                         // The members it places are not listed after it.
                         if language.domain() == domain && !read_before {
                             // By what they place: a re-export its item.
-                            let direct: BTreeMap<&[String], &[String]> = one
-                                .members
-                                .iter()
-                                .map(|m| {
+                            let direct: BTreeMap<&[String], Vec<&Item>> =
+                                one.members.iter().fold(BTreeMap::new(), |mut direct, m| {
                                     let of = state.names.0.stands_for(&domain, &m.path);
-                                    (of.unwrap_or(&m.path), m.path.as_slice())
-                                })
-                                .collect();
-                            let members: Vec<Vec<String>> = placed
+                                    direct
+                                        .entry(of.unwrap_or(&m.path))
+                                        .or_insert_with(Vec::new)
+                                        .push(m);
+                                    direct
+                                });
+                            let members: Vec<String> = placed
                                 .iter()
                                 .filter_map(|p| showing::resolve(&state, vocabulary, p).ok())
                                 .flatten()
-                                .filter_map(|i| direct.get(i.path.as_slice()))
-                                .map(|path| path.to_vec())
+                                .flat_map(|i| {
+                                    let members = direct.get(i.path.as_slice());
+                                    members
+                                        .into_iter()
+                                        .flatten()
+                                        .filter(|m| m.kind == i.kind || m.reexport_of.is_some())
+                                })
+                                .map(|m| state.anchors.0.of(&domain, m))
                                 .collect();
                             if !members.is_empty() {
                                 let of_item = laid_out.0.entry(key.clone()).or_default();
@@ -1478,6 +1497,7 @@ impl<F: Family> RunProject for Generate<F> {
                         let listing = showing::Listing {
                             items: &state.items.0,
                             names: &state.names.0,
+                            anchors: &state.anchors.0,
                             laid_out: &laid_out,
                             preset: placement.preset.0,
                             in_place: &state.in_place.0,
@@ -1487,14 +1507,20 @@ impl<F: Family> RunProject for Generate<F> {
                     }
                 }
                 let mut now = enclosing.clone();
-                now.push(Arc::new(shown.iter().map(|i| i.path.clone()).collect()));
+                now.push(Arc::new(
+                    shown
+                        .iter()
+                        .map(|i| state.anchors.0.of(&domain, i))
+                        .collect(),
+                ));
                 for q in &mut nested[from..] {
                     if q.placement.domain == domain {
                         q.showing.clone_from(&now);
                     }
                 }
                 for item in shown {
-                    let key = (domain.clone(), item.path.clone());
+                    let key = state.anchors.0.key(&domain, item);
+                    let anchor = key.1.clone();
                     if owners.0.contains_key(&key) {
                         continue;
                     }
@@ -1511,7 +1537,6 @@ impl<F: Family> RunProject for Generate<F> {
                     {
                         continue; // Links go to the item.
                     }
-                    let anchor = lsdocs_apidoc::anchor(&domain, &item.path);
                     // Also another domain's, by its name there (C linkage),
                     // at the same place.
                     for (other, path) in family.also_in(item) {
@@ -1915,16 +1940,17 @@ fn split_top(text: &str) -> Vec<String> {
 }
 
 /// The target an item of `object_type` at `path` is linked to: its
-/// anchor, as an object of the language's domain (for inventories).
+/// anchor, `id`, as an object of the language's domain (for inventories).
 fn object_target(
     language: &impl Language,
     object_type: &str,
     path: &[String],
+    id: String,
     span: Option<lsdocs_plugin_sdk::doctree::Span>,
 ) -> lsdocs_plugin_sdk::doctree::Node {
     lsdocs_plugin_sdk::doctree::ObjectTarget {
         span,
-        id: lsdocs_apidoc::anchor(language.domain(), path),
+        id,
         domain: language.domain().to_owned(),
         kind: object_type.to_owned(),
         name: path.join(language.separator()),

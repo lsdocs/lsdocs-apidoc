@@ -339,7 +339,7 @@ async fn summary_links_to_no_other_item_of_the_name() {
         ]
     );
     let found = links(shown);
-    assert!(found.contains(&"parse() -> #fk.pkg.parse".to_owned()));
+    assert!(found.contains(&"parse() -> #fk.pkg.parse-function".to_owned()));
     assert!(
         !found.iter().any(|l| l.starts_with("parse ->")),
         "{found:?}"
