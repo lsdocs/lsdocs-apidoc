@@ -360,9 +360,10 @@ async fn mentions_are_seen_from_their_scope() {
 #[tokio::test]
 async fn tokens_in_attributes_are_restored() {
     let docs = format!(
-        "![the {} x](a.png) and [t](https://x.org \"see {} x\").",
+        "![the {} x](a.png), [t](https://x.org \"see {} x\") and [u][r].\n\n[r]: {}",
         placeholder(0),
-        placeholder(1)
+        placeholder(1),
+        placeholder(2)
     );
     let node = json!({
         "node": {"kind": "mention", "domain": "fk", "target": "helper()"},
@@ -370,7 +371,7 @@ async fn tokens_in_attributes_are_restored() {
     });
     let out = build(
         &[("guide.md", PLACE)],
-        json!({"items": items_with(&docs, json!([node, node]))}),
+        json!({"items": items_with(&docs, json!([node, node, {"node": node["node"], "original": "#helper"}]))}),
     )
     .await;
     let f = block(&out[0].0, "fk.pkg.f");
@@ -378,11 +379,38 @@ async fn tokens_in_attributes_are_restored() {
         .descendants()
         .filter_map(|n| match n {
             Node::Image(i) => Some(i.alt.clone()),
-            Node::Link(l) => l.title.clone(),
+            Node::Link(l) => Some(l.title.clone().unwrap_or_else(|| l.url.clone())),
             _ => None,
         })
         .collect();
-    assert_eq!(found, ["the helper() x", "see helper() x"]);
+    assert_eq!(found, ["the helper() x", "see helper() x", "#helper"]);
+}
+
+/// The title of a label is its heading's as shown, by which copies are told.
+#[tokio::test]
+async fn labels_have_titles_without_tokens() {
+    let node = |target: &str| {
+        json!({
+            "node": {"kind": "mention", "domain": "fk", "target": target},
+            "original": target,
+        })
+    };
+    let title = |i: usize| format!("(how)=\n## Using {}\n", placeholder(i));
+    let docs = format!("See {}.\n\n{}", placeholder(0), title(1));
+    let mut items = items_with(&docs, json!([node("f()"), node("helper()")]));
+    items[0]["members"][0]["docs"] = json!(title(0));
+    items[0]["members"][0]["docs_nodes"] = json!([node("helper()")]);
+    let out = build(&[("guide.md", PLACE)], json!({"items": items})).await;
+    let (guide, diagnostics) = &out[0];
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let labels: Vec<_> = guide
+        .descendants()
+        .filter_map(|n| match n {
+            Node::ObjectTarget(t) if t.domain == "std" => t.display.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["Using helper()"]);
 }
 
 /// A copy of a doc comment has the same labels: the first shown keeps them.

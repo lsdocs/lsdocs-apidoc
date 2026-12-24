@@ -10,7 +10,8 @@ use lsdocs_apidoc::docstring::{self, Docs, Entry, Locator};
 use lsdocs_apidoc::{DocNode, DocStyle, Index, Item, RecordedNode};
 use lsdocs_plugin_sdk::doctree::{
     Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Emphasis,
-    InlineCode, Link, LinkTarget, Node, Paragraph, PendingReference, Role, Span, Strong, text,
+    InlineCode, Link, LinkTarget, Node, Paragraph, PendingReference, Role, Span, Strong,
+    plain_text, text,
 };
 use lsdocs_plugin_sdk::fragment::map_offset;
 use lsdocs_plugin_sdk::protocol::{
@@ -910,18 +911,33 @@ fn restore_verbatim(node: &mut Node, docs_nodes: &[RecordedNode]) {
             *text = as_written(text, docs_nodes);
         }
     };
+    // The parser has encoded a URL, tokens too.
+    let restore_url = |url: &mut String| {
+        if url.contains("%EE%80%80") {
+            *url = url
+                .replace("%EE%80%80", "\u{E000}")
+                .replace("%EE%80%81", "\u{E001}");
+        }
+        restore(url);
+    };
     match node {
+        // The title of the heading it is for, as that is shown.
+        Node::ObjectTarget(n) => {
+            if let Some(title) = n.display.as_mut().filter(|t| t.contains(TOKEN)) {
+                *title = plain_text(&split_text(title, docs_nodes, &mut Vec::new()));
+            }
+        }
         Node::CodeBlock(n) => restore(&mut n.value),
         Node::InlineCode(n) => restore(&mut n.value),
         Node::Raw(n) => restore(&mut n.value),
         Node::Math(n) => restore(&mut n.value),
         Node::Image(n) => {
             restore(&mut n.alt);
-            restore(&mut n.url);
+            restore_url(&mut n.url);
             n.title.iter_mut().for_each(restore);
         }
         Node::Link(n) => {
-            restore(&mut n.url);
+            restore_url(&mut n.url);
             n.title.iter_mut().for_each(restore);
         }
         Node::Directive(n) => {
