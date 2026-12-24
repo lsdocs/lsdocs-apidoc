@@ -104,12 +104,12 @@
 //! Its hooks, referenced as `apidoc-<name>/<id>` (`<name>` is the domain
 //! for one language):
 //!
-//! - `collect` (document, `generate`, priority 300): the items each page
+//! - `collect` (document, `generate`, priority 700): the items each page
 //!   describes by hand (object and module directives), to the collection
 //!   `apidoc-<name>-described`, and those its auto directives place, with
 //!   the scope each is written in, to `apidoc-<name>-placed`. Sent only
 //!   pages with one of the domains' directives.
-//! - `generate` (project, `generate`): the extracted items and the index
+//! - `generate` (project, `generate`, priority 800): the extracted items and the index
 //!   of the items pages describe or place, to the collection
 //!   `apidoc-<name>-index`. An item may be shown many times, and links to
 //!   it go to one of them: the first place showing it by a name (its own,
@@ -575,6 +575,9 @@ struct Collect<F> {
 struct Queued {
     placement: Placement,
     page: String,
+    /// The file its span is in, if not the page: that of the item whose
+    /// doc comment it is in.
+    file: Option<String>,
     /// Whether what it places ranks as placed by a group (see
     /// [`showing::Owner::grouped`]).
     grouped: bool,
@@ -692,13 +695,15 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
             defines(family_syntax(&*for_defines, primary.as_deref()))
         })
         .hook(
-            // In `generate`, before `generate`. Sent the pages with one of
+            // In `generate`, after the hooks that generate pages (500) and
+            // those that bring in or leave out content (600), so it sees
+            // every page as it will be. Sent the pages with one of
             // the domains' directives: a page without one describes and
             // places nothing.
             directives
                 .iter()
                 .fold(
-                    Hook::document("collect", Stage::Generate).priority(Priority::EARLY),
+                    Hook::document("collect", Stage::Generate).priority(Priority::LATE),
                     |h, d| h.reads_directive(d),
                 )
                 .writes(&described)
@@ -711,7 +716,9 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
             },
         )
         .hook(
+            // After `collect`, which it reads.
             Hook::project("generate", Stage::Generate)
+                .priority(800)
                 .reads(&described)
                 .reads(&placed)
                 .writes(&index)
@@ -1196,6 +1203,7 @@ impl<F: Family> RunProject for Generate<F> {
             .map(|e| Queued {
                 placement: e.value.clone(),
                 page: e.source.clone().unwrap_or_default(),
+                file: None,
                 grouped: e.value.group,
                 by_group: e.value.group,
                 again: false,
@@ -1226,6 +1234,7 @@ impl<F: Family> RunProject for Generate<F> {
                 queue.push_back(Queued {
                     placement: r.placement,
                     page: r.page,
+                    file: None,
                     grouped: r.grouped,
                     by_group: true,
                     again: true,
@@ -1238,6 +1247,7 @@ impl<F: Family> RunProject for Generate<F> {
             let Queued {
                 placement,
                 page,
+                file,
                 grouped,
                 by_group,
                 again,
@@ -1280,7 +1290,7 @@ impl<F: Family> RunProject for Generate<F> {
                                 placement.construct, placement.name, owner.page
                             ),
                         );
-                        d.source = Some(page.clone());
+                        d.source = Some(file.as_ref().unwrap_or(&page).clone());
                         out.diagnostic(d);
                     }
                 }
@@ -1364,19 +1374,19 @@ impl<F: Family> RunProject for Generate<F> {
                                 laid_out.0.insert(key.clone(), members);
                             }
                         }
-                        // Their spans are the doc comment's text's.
-                        nested.extend(placed.into_iter().map(|mut p| {
-                            p.span = Opaque(None);
-                            Queued {
-                                by_group: by_group || p.group,
-                                placement: p,
-                                page: page.clone(),
-                                grouped,
-                                again,
-                                inside: inside.iter().chain(&around).cloned().collect(),
-                                showing: Vec::new(),
-                                item: None,
-                            }
+                        // Shown before, so was all it places.
+                        let again = again || owners.0.contains_key(&key);
+                        nested.extend(placed.into_iter().map(|p| Queued {
+                            by_group: by_group || p.group,
+                            // Its span is in the item's file.
+                            file: p.span.0.and(renderer.file(one)),
+                            placement: p,
+                            page: page.clone(),
+                            grouped,
+                            again,
+                            inside: inside.iter().chain(&around).cloned().collect(),
+                            showing: Vec::new(),
+                            item: None,
                         }));
                     }
                     if placement.members {
@@ -1514,15 +1524,15 @@ impl<F: Family> RewriteDocument for Place<F> {
             }
         }
         showing::settle(&mut document.children);
-        // A doc comment shown many times has its problems reported once: its
-        // own have no place on the page.
-        let mut unplaced: Vec<Diagnostic> = Vec::new();
+        // A doc comment shown many times has its problems reported once:
+        // theirs are the ones not at a place on the page.
+        let mut in_docs: Vec<Diagnostic> = Vec::new();
         for diagnostic in diagnostics {
-            if diagnostic.span.is_none() {
-                if unplaced.contains(&diagnostic) {
+            if diagnostic.span.is_none() || diagnostic.source.is_some() {
+                if in_docs.contains(&diagnostic) {
                     continue;
                 }
-                unplaced.push(diagnostic.clone());
+                in_docs.push(diagnostic.clone());
             }
             out.diagnostic(diagnostic);
         }
