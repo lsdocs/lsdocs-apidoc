@@ -512,3 +512,67 @@ async fn tags_of_merged_comments_count() {
     assert_eq!(warnings(&out), [""; 0]);
     assert_eq!(lines(&out, "fk.pkg.K")[1..], ["K."]);
 }
+
+/// An arrow in a type is no default.
+#[tokio::test]
+async fn overrides_with_arrow_types() {
+    let method = |class: &str, docs: [&str; 2]| {
+        let mut m = overloaded(
+            "",
+            vec![
+                overload(&["\"a\"", "(e: A) => void"], docs[0]),
+                overload(&["\"b\"", "(e: B) => void"], docs[1]),
+            ],
+        );
+        m["kind"] = json!("method");
+        m["path"] = json!(["pkg", class, "f"]);
+        m
+    };
+    let members = vec![
+        json!({"kind": "class", "path": ["pkg", "Base"], "members": [method("Base", ["On a.", "On b."])]}),
+        json!({"kind": "class", "path": ["pkg", "K"], "bases": ["Base"],
+            "members": [method("K", ["Mine.", "{@inheritDoc}"])]}),
+    ];
+    let out = run("jsdoc", members, "```{fk:auto-method} pkg.K.f\n```\n").await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(lines(&out, "fk.pkg.K.f")[3..], ["On b."]);
+}
+
+#[tokio::test]
+async fn scopes_end_with_the_introduction() {
+    let own = "Own.\n\n```{fk:current-module} pkg.sub\n```\n\nMore.";
+    let f = overloaded(own, vec![overload(&["A"], "```{fk:auto-function} g\n```")]);
+    let g = json!({"kind": "function", "path": ["pkg", "g"], "docs": "Right."});
+    let sub = json!({"kind": "module", "path": ["pkg", "sub"], "members": [
+        {"kind": "function", "path": ["pkg", "sub", "g"], "docs": "Wrong."}
+    ]});
+    let out = run("plain", vec![f, g, sub], PLACE).await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(lines(&out, "fk.pkg.g"), ["|g()", "Right."]);
+}
+
+/// The comment of a private overload is copied only when it is named.
+#[tokio::test]
+async fn copies_pass_over_private_overloads() {
+    let mut secret = overload(&["P"], "Secret.");
+    secret["visibility"] = json!("private");
+    let overloads = vec![secret, overload(&["A"], ""), overload(&["B"], "B.")];
+    let mut add = overloaded("", overloads);
+    add["path"] = json!(["pkg", "add"]);
+    for (name, expected) in [("add", "B."), ("add(A)", "B."), ("add(P)", "Secret.")] {
+        let f =
+            json!({"kind": "function", "path": ["pkg", "f"], "docs": format!("\\copydoc {name}")});
+        let out = run("doxygen", vec![add.clone(), f], PLACE).await;
+        assert_eq!(warnings(&out), [""; 0], "{name}");
+        assert_eq!(lines(&out, "fk.pkg.f")[1..], [expected], "{name}");
+    }
+}
+
+/// The first word is of the type, never the name.
+#[tokio::test]
+async fn a_name_is_never_first() {
+    let sets: &[(&[&str], &str)] = &[(&["Name"], "Name."), (&["Vec"], "Vec.")];
+    let out = copy_from("doxygen", "", sets, "\\copydoc add(Vec Name)").await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(lines(&out, "fk.pkg.f")[1..], ["Vec."]);
+}

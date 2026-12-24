@@ -475,7 +475,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             let Some(one) = documented else {
                 continue;
             };
-            if std::ptr::eq(one, item) {
+            if item.overloads.is_empty() {
                 children.extend(self.documentation(one, page, parsed, &state.index.0, &written));
                 continue;
             }

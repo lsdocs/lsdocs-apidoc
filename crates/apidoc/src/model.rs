@@ -476,7 +476,7 @@ impl Item {
     /// first one itself if it has none yet: what introduces them all is
     /// for the caller to put in `docs` after. An `other` with overloads
     /// gives those, and its introduction if this item has none. The item
-    /// is as visible as its most visible overload.
+    /// is public if one of them is.
     pub fn add_overload(&mut self, other: Item) {
         if self.overloads.is_empty() {
             let first = Item {
@@ -503,9 +503,15 @@ impl Item {
         self.overloads.extend(other.overloads);
         self.groups.extend(other.groups);
         self.merged_docs.extend(other.merged_docs);
+        self.sections.extend(other.sections);
+        self.deprecated = self.deprecated.take().or(other.deprecated);
         if self.docs.is_none() {
+            let file = |l: &Option<Location>| l.as_ref().map(|l| l.file.clone());
+            // Its places are in its own file.
+            if file(&self.location) == file(&other.location) {
+                self.docs_map = other.docs_map;
+            }
             self.docs = other.docs;
-            self.docs_map = other.docs_map;
             self.docs_nodes = other.docs_nodes;
         } else {
             self.merged_docs.extend(other.docs);
@@ -545,8 +551,8 @@ impl Item {
         out
     }
 
-    /// Drops members `keep` says no to, at every depth, and overloads: one
-    /// left without any goes too.
+    /// Drops members `keep` says no to, at every depth, and overloads of
+    /// theirs: one left without any goes too.
     pub fn retain(&mut self, keep: &impl Fn(&Item) -> bool) {
         retain(&mut self.members, keep);
     }

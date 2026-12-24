@@ -33,6 +33,8 @@ struct Source {
     syntax: FileSyntax,
     /// Whether it is documented: its problems are reported.
     documented: bool,
+    /// Whether it is no overload left out as private.
+    shown: bool,
     /// The types of its parameters.
     parameters: Vec<String>,
     /// Its overloads, or for an overload its item's.
@@ -175,7 +177,7 @@ impl<F: Family> Sources<'_, F> {
             let key = file
                 .as_ref()
                 .map(|f| syntax::file_key(self.root.as_deref(), f));
-            let shown = private || one.visibility == Visibility::Public;
+            let shown = private || one.visibility == Visibility::Public || std::ptr::eq(one, item);
             let parameters = one.signature.iter().flat_map(|s| &s.params);
             self.all.push(Source {
                 domain: domain.to_owned(),
@@ -188,6 +190,7 @@ impl<F: Family> Sources<'_, F> {
                 syntax: syntax(key.as_deref()),
                 file,
                 documented: documented && shown,
+                shown,
                 parameters: parameters
                     .filter(|p| p.kind != ParamKind::Receiver)
                     .map(|p| p.ty.clone().unwrap_or_default())
@@ -261,7 +264,7 @@ impl<F: Family> Sources<'_, F> {
             || self.all[i]
                 .overloads
                 .clone()
-                .any(|i| self.says_something(i))
+                .any(|i| self.all[i].shown && self.says_something(i))
     }
 
     fn says_something(&self, i: usize) -> bool {
@@ -288,7 +291,10 @@ impl<F: Family> Sources<'_, F> {
             let mut with = found.iter().filter(|&&i| self.says_something(i));
             with.next().or(found.first()).copied()
         };
-        let same = |own: &str, given: &str| words(own) == words(type_of(given));
+        let same = |own: &str, given: &str| {
+            let own = words(own);
+            own == words(given) || own == words(type_of(given))
+        };
         documented(&fits(&same))
             .or_else(|| documented(&fits(&|own, given| is_type(own, given))))
             .or_else(|| {
@@ -305,7 +311,7 @@ impl<F: Family> Sources<'_, F> {
         }
         (self.all[i].overloads.start..at)
             .rev()
-            .find(|&before| self.says_something(before))
+            .find(|&before| self.all[before].shown && self.says_something(before))
             .unwrap_or_else(|| self.first_of(i))
     }
 
@@ -314,7 +320,7 @@ impl<F: Family> Sources<'_, F> {
     fn first_of(&self, i: usize) -> usize {
         std::iter::once(i)
             .chain(self.all[i].overloads.clone())
-            .find(|&i| self.says_something(i))
+            .find(|&i| self.all[i].shown && self.says_something(i))
             .unwrap_or(i)
     }
 
@@ -714,9 +720,18 @@ fn words(text: &str) -> Vec<String> {
     out
 }
 
-/// A parameter without its default.
+/// A parameter without its default. An arrow (`=>`) or a comparison starts
+/// none.
 fn type_of(parameter: &str) -> &str {
-    parameter.split('=').next().unwrap_or_default()
+    let bytes = parameter.as_bytes();
+    let is_default = |at: usize| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        !matches!(before, Some(b'=' | b'<' | b'>' | b'!'))
+            && !matches!(bytes.get(at + 1), Some(b'=' | b'>'))
+    };
+    let mut signs = parameter.match_indices('=').map(|(at, _)| at);
+    let end = signs.find(|&at| is_default(at));
+    &parameter[..end.unwrap_or(parameter.len())]
 }
 
 /// The words of types that name no parameter.
@@ -737,7 +752,8 @@ fn is_type(own: &str, given: &str) -> bool {
     }
     let at = own.iter().zip(&given).take_while(|(a, b)| a == b).count();
     let name = &given[at];
-    name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+    at > 0
+        && name.starts_with(|c: char| c.is_alphabetic() || c == '_')
         && !TYPE_WORDS.contains(&name.as_str())
         && own[at..] == given[at + 1..]
 }
