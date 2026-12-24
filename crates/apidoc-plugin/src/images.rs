@@ -27,8 +27,8 @@ const DIRECTIVES: [&str; 2] = ["image", "figure"];
 pub(crate) struct Images {
     /// `image_root` as set, and as a path.
     root: Option<(String, PathBuf)>,
-    /// Those to copy: in `generate`, which writes them. A doc comment only
-    /// read later shows their text instead.
+    /// Those to copy: in `generate`, which writes them and reads every doc
+    /// comment first. One only read later would show their text instead.
     found: Option<Arc<Mutex<Found>>>,
 }
 
@@ -39,6 +39,8 @@ pub(crate) struct Found {
     pub copied: BTreeMap<String, Vec<u8>>,
     /// The output paths of the copied and the missing, which are reported.
     pub known: BTreeSet<String>,
+    /// The output paths of the files read.
+    read: BTreeMap<String, String>,
     /// The files looked for.
     pub files: BTreeSet<String>,
 }
@@ -133,8 +135,10 @@ impl Images {
     fn look_up(&self, url: &str, domain: &str, page: &str, ctx: &Context) -> Outcome {
         let project = ctx.project();
         let in_docs = |path: &str| project.files.iter().any(|f| f == path);
-        let path = if has_drive(url) {
-            percent_decode(url)
+        // A parser encodes the `\` of a Windows path.
+        let decoded = percent_decode(url).replace('\\', "/");
+        let path = if has_drive(&decoded) {
+            decoded
         } else {
             match resolve_url(url, page) {
                 // Of the docs, as on a page.
@@ -146,7 +150,10 @@ impl Images {
                 UrlTarget::External | UrlTarget::Internal { path: None, .. } => {
                     return Outcome::Kept;
                 }
-                _ => percent_decode(url.split(['?', '#']).next().unwrap_or_default()),
+                _ => {
+                    let path = url.split(['?', '#']).next().unwrap_or_default();
+                    percent_decode(path).replace('\\', "/")
+                }
             }
         };
         let absolute = has_drive(&path) || path.starts_with('/');
@@ -155,7 +162,7 @@ impl Images {
             Some((_, root)) => root.join(&path),
             None => return Outcome::Kept,
         };
-        let name = path.rsplit('/').next().unwrap_or_default();
+        let name = safe_name(path.rsplit('/').next().unwrap_or_default());
         let key = file.to_string_lossy().into_owned();
         if let Some(found) = &self.found {
             let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
@@ -174,30 +181,31 @@ impl Images {
         if let Some(inside) = inside.filter(|path| in_docs(path)) {
             return Outcome::Url(encode(&relative_path(page, &inside)));
         }
-        if let Ok(content) = std::fs::read(&file) {
-            let Some(found) = &self.found else {
-                return Outcome::Late;
-            };
-            let to = format!("{DIR}/{domain}/{}", hashed(name, &content));
-            let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(found) = &self.found else {
+            return Outcome::Late;
+        };
+        let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = found.read.get(&key).cloned();
+        let to = known.or_else(|| {
+            let content = std::fs::read(&file).ok()?;
+            let to = format!("{DIR}/{domain}/{}", hashed(&name, &content));
             found.known.insert(to.clone());
-            let url = encode(&relative_path(page, &to));
-            found.copied.insert(to, content);
-            return Outcome::Url(url);
+            found.copied.insert(to.clone(), content);
+            found.read.insert(key, to.clone());
+            Some(to)
+        });
+        if let Some(to) = to {
+            return Outcome::Url(encode(&relative_path(page, &to)));
         }
-        // Else it may be beside the page. The link checker says that one
-        // from the docs' directory is missing.
+        // Else it may be beside the page.
         let beside = matches!(resolve_url(url, page),
             UrlTarget::Internal { path: Some(path), .. } if in_docs(&path));
-        if beside || path.starts_with('/') {
+        if beside {
             return Outcome::Kept;
         }
         let to = format!("{DIR}/{domain}/{name}");
         let url = encode(&relative_path(page, &to));
-        if let Some(found) = &self.found {
-            let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
-            found.known.insert(to);
-        }
+        found.known.insert(to);
         let message = match &self.root {
             Some((root, _)) if !absolute => {
                 format!("no image `{path}` in `{root}` (`image_root`)")
@@ -206,6 +214,21 @@ impl Images {
         };
         Outcome::Missing(url, message)
     }
+}
+
+/// `name` as a file name every system takes, and that is the same on those
+/// that ignore case.
+fn safe_name(name: &str) -> String {
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.is_empty() {
+        return "image".to_owned();
+    }
+    let safe = name.chars().map(|c| match c {
+        ':' | '*' | '"' | '<' | '>' | '|' | '?' => '_',
+        c if c.is_control() => '_',
+        c => c,
+    });
+    safe.collect::<String>().to_lowercase()
 }
 
 /// Whether `path` starts with a Windows drive, which a URL's scheme (of

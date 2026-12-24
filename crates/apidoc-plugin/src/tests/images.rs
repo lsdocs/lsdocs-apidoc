@@ -23,7 +23,11 @@ async fn build(root: &Path, pages: &[&str], docs: &str, image_root: Option<&str>
     if let Some(image_root) = image_root {
         options["image_root"] = json!(image_root);
     }
-    let text = "```{fk:auto-function} pkg.f\n```\n";
+    let text = if pages == ["summary.md"] {
+        "```{fk:auto-module} pkg\n:with-summary:\n:no-members:\n```\n"
+    } else {
+        "```{fk:auto-function} pkg.f\n```\n"
+    };
     let documents = pages
         .iter()
         .map(|p| lsdocs_parser_markdown::myst::parse_with_syntax(p, text, &syntax(&Fake, false)).0)
@@ -178,4 +182,72 @@ async fn missing_images() {
         [json!({"path": "_images/fk/no.png"})]
     );
     assert!(values(&run, "files").is_empty());
+}
+
+#[cfg(windows)]
+/// The path of `file` in `root`, with `\\` as Windows writes it.
+fn windows(root: &Path, file: &str) -> String {
+    root.join(file).to_string_lossy().replace('/', "\\")
+}
+
+#[tokio::test]
+async fn images_only_in_a_summary() {
+    let root = files("images-summary");
+    let docs = "![Logo](logo.png) ![A](no.png)";
+    let run = build(&root, &["summary.md"], docs, Some("art")).await;
+    assert!(
+        urls(&run, 0)[0].starts_with("_images/fk/logo."),
+        "{:?}",
+        urls(&run, 0)
+    );
+    assert_eq!(values(&run, "files").len(), 1);
+    assert_eq!(messages(&run).len(), 1, "{:?}", messages(&run));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_paths() {
+    let root = files("images-windows");
+    let docs = format!(
+        "![A](<{}>) ![B](<deep\\a b.png>)",
+        windows(&root, "art/logo.png")
+    );
+    let run = build(&root, &["a.md"], &docs, Some("art")).await;
+    let urls = urls(&run, 0);
+    assert!(urls[0].starts_with("_images/fk/logo."), "{urls:?}");
+    assert!(urls[1].starts_with("_images/fk/a%20b."), "{urls:?}");
+}
+
+#[tokio::test]
+async fn missing_absolute_images() {
+    let root = files("images-missing-absolute");
+    let run = build(&root, &["a.md", "b.md"], "![A](/no/such.png)", None).await;
+    // Once, where it is written.
+    assert_eq!(
+        messages(&run),
+        ["in a doc comment: no image `/no/such.png`"]
+    );
+    assert_eq!(
+        values(&run, "link-files"),
+        [json!({"path": "_images/fk/such.png"})]
+    );
+}
+
+#[tokio::test]
+async fn image_names_are_safe_in_the_output() {
+    let root = files("images-names");
+    std::fs::write(root.join("art/UP.PNG"), "up").unwrap();
+    let docs = "![A](UP.PNG) ![B](deep/) ![C](..) ![D](<./a:b*.png>)";
+    let run = build(&root, &["a.md"], docs, Some("art")).await;
+    let urls = urls(&run, 0);
+    assert!(urls[0].starts_with("_images/fk/up."), "{urls:?}");
+    assert_eq!(
+        urls[1..],
+        [
+            "_images/fk/image",
+            "_images/fk/image",
+            "_images/fk/a_b_.png"
+        ]
+    );
+    assert_eq!(messages(&run).len(), 3, "{:?}", messages(&run));
 }

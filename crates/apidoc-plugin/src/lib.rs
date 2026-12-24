@@ -125,7 +125,9 @@
 //! An image in a doc comment may be an absolute path too, whatever
 //! `image_root` says. One that is not in the docs' source directory is
 //! copied to `_images/<domain>/` in the output, and named to the link
-//! checker in the collection `link-files`.
+//! checker in the collection `link-files`. This is for the images the
+//! parser reads: not those of raw HTML, nor of a directive's content that
+//! it leaves unparsed.
 //!
 //! `doc_format` and `doc_style` may also be set per path, on a table entry
 //! of the package's entries setting ([`Language::entries_option`], such as
@@ -1413,6 +1415,14 @@ impl<F: Family> RunProject for Generate<F> {
                 // Inside its own doc comment, `place` does not show it again.
                 if inside.contains(&own) || enclosing.iter().any(|s| s.contains(&own.1)) {
                     continue;
+                }
+                if placement.has_summary() {
+                    // Before `place` shows it, as its images are copied.
+                    let known = parsed.entry(page.clone()).or_default();
+                    let pieces = renderer
+                        .parse_summary(item, placement.group, &page, &state, known)
+                        .await;
+                    known.extend(pieces);
                 }
                 let from = nested.len();
                 let mut shown: Vec<&Item> = Vec::new();
