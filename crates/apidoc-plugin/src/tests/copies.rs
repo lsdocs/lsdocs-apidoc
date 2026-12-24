@@ -224,6 +224,35 @@ async fn references_are_copied() {
     assert!(found.contains("fk.pkg.A.stop"), "{found}");
 }
 
+/// So are mentions, which may also name what to copy.
+#[tokio::test]
+async fn mentions_are_copied() {
+    let node = |target: &str| {
+        json!({
+            "node": {"kind": "mention", "domain": "fk", "target": target},
+            "original": target,
+        })
+    };
+    let mut a = class("A", &[], "", &[("run", ""), ("stop", "Stops.")]);
+    a["members"][0]["docs"] = json!(format!(
+        "Not {}, {} or {}.",
+        placeholder(0),
+        placeholder(1),
+        placeholder(2)
+    ));
+    a["members"][0]["docs_nodes"] = json!([node("stop()"), node("halt()"), node("f()")]);
+    let mut f = function(&["pkg", "f"], &format!("\\copydoc {}", placeholder(0)));
+    f["docs_nodes"] = json!([node("A.run()")]);
+    let place = format!("{PLACE_F}\n```{{fk:auto-class}} pkg.A\n```\n");
+    let out = run("doxygen", vec![a, f], &place).await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(lines(&out, "fk.pkg.f"), ["Not stop(), halt() or f()."]);
+    assert_eq!(
+        links(block(&out.documents[0].0, "fk.pkg.f").children()),
+        ["stop() -> #fk.pkg.A.stop", "f() -> #fk.pkg.f"]
+    );
+}
+
 #[tokio::test]
 async fn copies_that_cannot_be_made() {
     let located = |name: &str, docs: &str| {

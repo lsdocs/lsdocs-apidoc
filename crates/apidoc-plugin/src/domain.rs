@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::anchors::AnchorKey;
+use crate::render::MENTION;
 use crate::render::{Block, Renderer, api_item, code, link};
 use crate::showing::{self, Placed, Written};
 use crate::syntax::style_named;
@@ -985,6 +986,20 @@ fn resolve_scoped(
                 .and_then(|s| serde_json::from_value::<Vec<String>>(s.clone()).ok()),
             _ => None,
         };
+        if let Node::Custom(c) = &mut nodes[i]
+            && c.kind == MENTION
+            && of_domain(c, language.domain())
+        {
+            let resolved = mention(lookup, language.domain(), c, page, scope);
+            let len = resolved.len();
+            nodes.splice(i..=i, resolved);
+            i += len;
+            continue;
+        }
+        if let Node::Link(link) = &mut nodes[i] {
+            // A link holds no other.
+            unwrap_mentions(&mut link.children);
+        }
         if let Some(replacement) = role(
             language,
             vocabulary,
@@ -1046,6 +1061,57 @@ pub(crate) fn resolve_roles(
         diagnostics,
     );
     strip_scope_markers(nodes, &[language.domain()]);
+}
+
+/// A link to what `mention`, a [`MENTION`], names in a scope around it, or
+/// its text.
+fn mention(
+    lookup: &Lookup<'_>,
+    domain: &str,
+    mention: &mut Custom,
+    page: &str,
+    scope: &[String],
+) -> Vec<Node> {
+    let written = std::mem::take(&mut mention.children);
+    let target = mention.attrs.get("target").and_then(Value::as_str);
+    let Some(target) = target else {
+        return written;
+    };
+    let name = target.strip_suffix("()");
+    let accept =
+        |e: &lsdocs_apidoc::index::Entry| name.is_none() || e.kind.links_with_parentheses();
+    let name = name.unwrap_or(target);
+    let found = lookup
+        .index
+        .in_scope(domain, name, scope, &accept)
+        .or_else(|| {
+            let mut fallbacks = lookup.fallbacks.iter();
+            fallbacks.find_map(|domain| lookup.index.in_scope(domain, name, &[], &accept))
+        });
+    match found {
+        Some(entry) => vec![link(
+            page,
+            &entry.page,
+            Some(&entry.anchor),
+            vec![code(target)],
+        )],
+        None => written,
+    }
+}
+
+/// Puts the text of the mentions in `nodes` in their place.
+fn unwrap_mentions(nodes: &mut Vec<Node>) {
+    for mut node in std::mem::take(nodes) {
+        match node {
+            Node::Custom(c) if c.kind == MENTION => nodes.extend(c.children),
+            _ => {
+                if let Some(children) = node.children_mut() {
+                    unwrap_mentions(children);
+                }
+                nodes.push(node);
+            }
+        }
+    }
 }
 
 /// A domain reference's replacement, if `node` is one.

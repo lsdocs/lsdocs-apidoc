@@ -10,7 +10,7 @@ use lsdocs_apidoc::docstring::{self, Docs, Entry, Locator};
 use lsdocs_apidoc::{DocNode, DocStyle, Index, Item, RecordedNode};
 use lsdocs_plugin_sdk::doctree::{
     Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Emphasis,
-    InlineCode, Link, LinkTarget, Node, Paragraph, Role, Span, Strong, text,
+    InlineCode, Link, LinkTarget, Node, Paragraph, PendingReference, Role, Span, Strong, text,
 };
 use lsdocs_plugin_sdk::fragment::map_offset;
 use lsdocs_plugin_sdk::protocol::{
@@ -838,6 +838,10 @@ fn is_markup(related: &str) -> bool {
     !docstring::is_name(related) && !docstring::is_url(related)
 }
 
+/// The kind of a [`DocNode::Mention`], until `apply` resolves it: its
+/// `domain` and `target`, and the text as written.
+pub(crate) const MENTION: &str = "api-mention";
+
 /// The character a placeholder token starts with.
 const TOKEN: char = '\u{E000}';
 
@@ -881,7 +885,7 @@ fn put(nodes: Vec<Node>, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>)
         if let Node::Paragraph(p) = &node
             && let Some(recorded) = lone_block(&p.children, docs_nodes)
         {
-            put_down.push(block_node(&recorded.node));
+            put_down.push(block_node(recorded));
             continue;
         }
         if let Node::Text(t) = &node {
@@ -1003,7 +1007,7 @@ fn split_text(text: &str, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>
         if !plain.is_empty() {
             nodes.push(text_node(&std::mem::take(&mut plain)));
         }
-        nodes.push(inline_node(&recorded.node));
+        nodes.push(inline_node(recorded));
     }
     plain.push_str(rest);
     if !plain.is_empty() {
@@ -1013,8 +1017,31 @@ fn split_text(text: &str, docs_nodes: &[RecordedNode], out: &mut Vec<Diagnostic>
 }
 
 /// The doctree form of an inline doc node.
-fn inline_node(node: &DocNode) -> Node {
-    match node {
+fn inline_node(recorded: &RecordedNode) -> Node {
+    match &recorded.node {
+        DocNode::Role {
+            domain,
+            role,
+            target,
+            title,
+        } if domain == "std" => Node::PendingReference(PendingReference {
+            domain: domain.clone(),
+            role: role.clone(),
+            target: target.clone(),
+            explicit: title.is_some(),
+            children: title.iter().map(|t| text_node(t)).collect(),
+            ..PendingReference::default()
+        }),
+        DocNode::Mention { domain, target } => Node::Custom(Custom {
+            span: None,
+            kind: MENTION.to_owned(),
+            attrs: [
+                ("domain".to_owned(), json!(domain)),
+                ("target".to_owned(), json!(target)),
+            ]
+            .into(),
+            children: vec![text_node(&recorded.original)],
+        }),
         DocNode::Role {
             domain,
             role,
@@ -1045,13 +1072,13 @@ fn inline_node(node: &DocNode) -> Node {
             value: text.clone(),
             ..InlineCode::default()
         }),
-        DocNode::CodeBlock { .. } | DocNode::Paragraph { .. } => block_node(node),
+        DocNode::CodeBlock { .. } | DocNode::Paragraph { .. } => block_node(recorded),
     }
 }
 
 /// The doctree form of a block doc node.
-fn block_node(node: &DocNode) -> Node {
-    match node {
+fn block_node(recorded: &RecordedNode) -> Node {
+    match &recorded.node {
         DocNode::CodeBlock { language, code } => Node::CodeBlock(CodeBlock {
             language: language.clone(),
             value: code.clone(),
@@ -1061,9 +1088,9 @@ fn block_node(node: &DocNode) -> Node {
             span: None,
             children: vec![text_node(text)],
         }),
-        inline => Node::Paragraph(Paragraph {
+        _ => Node::Paragraph(Paragraph {
             span: None,
-            children: vec![inline_node(inline)],
+            children: vec![inline_node(recorded)],
         }),
     }
 }
