@@ -445,9 +445,12 @@ async fn default_preset_ranks_between_the_settings() {
     // One with only a format takes the style.
     let entry = set(json!({"paths": [{"path": "src", "doc_format": "rst"}]}));
     assert_eq!(shown(entry, "").await[..2], ["**Parameters**", "**x**"]);
-    // `google` says nothing of the markup.
-    let on_it = shown(set(json!({})), ":dialect-preset: google").await;
-    assert_eq!(on_it[on_it.len() - 2..], google);
+    // `google` says nothing of the markup: it is the one set, not the
+    // default preset's.
+    assert_eq!(
+        shown(set(json!({})), ":dialect-preset: google").await,
+        google
+    );
     // The groups the default's tags name exist.
     let mut options = set(json!({}));
     options["items"] = function("F.\n\n@group Main");

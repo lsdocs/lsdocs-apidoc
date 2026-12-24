@@ -2,7 +2,8 @@
 //! `doc_format` and `doc_style` of the entry (a `paths` entry, say) with
 //! the longest path holding the file, else the preset the setting
 //! `auto_directive_defaults` gives, else the plugin-wide setting, else
-//! the language's default. Each key resolves on its own.
+//! the language's default. Each key resolves on its own, but an entry with
+//! a `doc_style` takes no markup from the preset either.
 
 use std::collections::BTreeMap;
 
@@ -21,6 +22,9 @@ pub(crate) struct FileSyntax {
     pub format: String,
     /// The docstring convention.
     pub style: DocStyle,
+    /// The extension set for the markup, whatever a preset says: that of a
+    /// preset whose style is written in any.
+    pub configured: String,
 }
 
 /// The syntax of the doc comments in each file, keyed by [`file_key`], of
@@ -37,8 +41,9 @@ impl FileSyntax {
             DocStyle::Plain | DocStyle::Google | DocStyle::Numpy => None,
         };
         Self {
-            format: format.map_or_else(|| self.format.clone(), str::to_owned),
+            format: format.map_or_else(|| self.configured.clone(), str::to_owned),
             style: preset,
+            configured: self.configured.clone(),
         }
     }
 }
@@ -127,8 +132,9 @@ impl Entries {
         let default = (language.doc_format(), language.doc_style());
         let plugin = (options.doc_format.as_deref(), options.doc_style);
         let preset = AutoDefaults::of(options, language.domain()).preset;
+        let configured = self.resolve(file, plugin, default);
         let Some(preset) = preset else {
-            return self.resolve(file, plugin, default);
+            return configured;
         };
         let with = self.resolve(None, plugin, default).with_preset(preset);
         let styled = file.map(normalise).is_some_and(|file| {
@@ -137,9 +143,11 @@ impl Entries {
                 .any(|e| e.style.is_some() && holds(&e.path, &file))
         });
         if styled {
-            self.resolve(file, plugin, default)
-        } else {
-            self.resolve(file, (Some(&with.format), Some(with.style)), default)
+            return configured;
+        }
+        FileSyntax {
+            configured: configured.format,
+            ..self.resolve(file, (Some(&with.format), Some(with.style)), default)
         }
     }
 
@@ -158,12 +166,14 @@ impl Entries {
             Some(file) => self.0.iter().filter(|e| holds(&e.path, file)).collect(),
             None => Vec::new(),
         };
+        let format = holding
+            .iter()
+            .find_map(|e| e.format.clone())
+            .or_else(|| plugin.0.map(str::to_owned))
+            .unwrap_or_else(|| default.0.to_owned());
         FileSyntax {
-            format: holding
-                .iter()
-                .find_map(|e| e.format.clone())
-                .or_else(|| plugin.0.map(str::to_owned))
-                .unwrap_or_else(|| default.0.to_owned()),
+            configured: format.clone(),
+            format,
             style: holding
                 .iter()
                 .find_map(|e| e.style)

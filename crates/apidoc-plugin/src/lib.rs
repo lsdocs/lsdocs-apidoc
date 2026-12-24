@@ -107,7 +107,8 @@
 //! of the package's entries setting ([`Language::entries_option`], such as
 //! `paths = [{ path = "src/legacy", doc_style = "numpy" }]`): a doc comment
 //! takes each from the longest entry path holding its file, else the
-//! plugin-wide setting, else the language's default.
+//! default preset, else the plugin-wide setting, else the language's
+//! default.
 //!
 //! The styles `doxygen` and `jsdoc` are dialects: beside the section tags
 //! read here, their comments have markup of their own (`\c word`,
