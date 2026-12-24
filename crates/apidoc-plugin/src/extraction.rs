@@ -51,7 +51,8 @@ impl Run {
     }
 }
 
-/// A file's digest: a hash of its bytes, or of the names in a directory.
+/// A file's digest: a hash of its bytes, or of the names in a directory and
+/// which of them are directories.
 pub(crate) type Digest = u64;
 
 /// The digest of the file or directory at `path`; `None` if it cannot be
@@ -62,8 +63,11 @@ pub(crate) fn digest(path: &Path) -> Option<Digest> {
         let mut names: Vec<_> = std::fs::read_dir(path)
             .ok()?
             .flatten()
-            .map(|entry| entry.file_name())
-            .filter(|name| !name.to_string_lossy().starts_with('.'))
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .map(|entry| {
+                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                (entry.file_name(), is_dir)
+            })
             .collect();
         names.sort();
         names.hash(&mut hasher);

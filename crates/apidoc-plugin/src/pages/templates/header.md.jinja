@@ -1,7 +1,7 @@
 ---
 title: {{ item.name | tojson }}
 ---
-# `{{ item.name }}`
+# {{ code(item.name) }}
 
 {% for member in members if member.page %}- {{ link(member.page) }}
 {% endfor %}{% for member in members if member.directive and not member.page %}

@@ -52,11 +52,36 @@ pub(crate) fn written(dir: Option<&Path>, page: &Page<'_>) -> Written {
         let source = format!("{}.{}", page.stem, markup.extension());
         let file = dir.join(&source);
         if out.source.is_none() && file.is_file() {
-            out.source = Some(source);
+            out.source = Some(as_named(dir, &source));
         }
         out.looked_for.push(file.to_string_lossy().into_owned());
     }
     out
+}
+
+/// The path `source` of a file in `dir`, with the names it has there: where
+/// case does not count, a file is found by others too.
+fn as_named(dir: &Path, source: &str) -> String {
+    let mut at = dir.to_owned();
+    let mut out = Vec::new();
+    for part in source.split('/') {
+        let names: Vec<String> = std::fs::read_dir(&at)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        let named = if names.iter().any(|name| name == part) {
+            None
+        } else {
+            let lower = part.to_lowercase();
+            names.into_iter().find(|name| name.to_lowercase() == lower)
+        };
+        let part = named.unwrap_or_else(|| part.to_owned());
+        at.push(&part);
+        out.push(part);
+    }
+    out.join("/")
 }
 
 /// A page to parse.

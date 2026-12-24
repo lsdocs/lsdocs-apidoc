@@ -18,6 +18,7 @@ rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
+unicode-width.workspace = true
 
 [dev-dependencies]
 lsdocs-parser-markdown = { workspace = true, features = ["pulldown-cmark"] }

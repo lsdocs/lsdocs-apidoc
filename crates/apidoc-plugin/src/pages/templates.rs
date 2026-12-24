@@ -7,6 +7,8 @@ use std::sync::Arc;
 use minijinja::value::{Kwargs, Serde, Value};
 use minijinja::{AutoEscape, Environment, Error, ErrorKind, UndefinedBehavior, context};
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::pages::layout::{Page, PageKind};
 use crate::pages::model::{self, ItemValue, Model, PageValue};
 use crate::pages::settings::{Markup, PageSettings};
@@ -163,6 +165,8 @@ impl Templates {
         env.add_function("auto", move |item: Value, options: Kwargs| {
             auto(markup, &item, &options)
         });
+        env.add_function("code", move |text: String| code(markup, &text));
+        env.add_function("text", move |text: String| plain(markup, &text));
         let from = page.source.clone();
         env.add_function("link", move |page: Value| link(markup, &from, &page));
         let values = context! {
@@ -268,13 +272,74 @@ fn find(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) -> std::io::R
 
 /// `text` with a line of `with` as long below it.
 fn underline(text: String, with: String) -> String {
-    // A wide character takes two columns; a line too long does no harm.
-    let columns: usize = text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
-    format!("{text}\n{}", with.repeat(columns))
+    format!("{text}\n{}", with.repeat(text.width()))
 }
 
 fn wrong(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidOperation, message.into())
+}
+
+/// `text` as inline code, whatever is in it.
+fn code(markup: Markup, text: &str) -> String {
+    match markup {
+        Markup::Md => {
+            let longest = text.split(|c| c != '`').map(str::len).max();
+            let fence = "`".repeat(longest.unwrap_or_default() + 1);
+            // One space on each side is no part of the code.
+            let edge = |c: char| c == '`' || c == ' ';
+            let space = if text.starts_with(edge) || text.ends_with(edge) {
+                " "
+            } else {
+                ""
+            };
+            format!("{fence}{space}{text}{space}{fence}")
+        }
+        Markup::Rst => {
+            // Two backticks end it, before a space or punctuation. Nothing
+            // can be escaped in it, so what it cannot hold is plain text.
+            let ends = text.match_indices("``").any(|(at, _)| {
+                let after = text[at..].trim_start_matches('`').chars().next();
+                after.is_none_or(|c| !c.is_alphanumeric())
+            });
+            let space = |c: char| c.is_whitespace();
+            if text.is_empty()
+                || ends
+                || text.ends_with('`')
+                || text.starts_with(space)
+                || text.ends_with(space)
+            {
+                escape(text, RST_SPECIAL)
+            } else {
+                format!("``{text}``")
+            }
+        }
+    }
+}
+
+/// `text` as it is, whatever is in it.
+fn plain(markup: Markup, text: &str) -> String {
+    match markup {
+        Markup::Md => escape(text, MD_SPECIAL),
+        Markup::Rst => escape(text, RST_SPECIAL),
+    }
+}
+
+/// What Markdown may read as markup.
+const MD_SPECIAL: &str = "\\`*_[]<>&$~{}#";
+
+/// What reStructuredText may read as markup.
+const RST_SPECIAL: &str = "\\`*_|<>";
+
+/// `text` with a backslash before each character of `special`.
+fn escape(text: &str, special: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if special.contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The directive that places `item`.
@@ -338,16 +403,6 @@ fn link(markup: Markup, from: &str, page: &Value) -> Result<String, Error> {
         return Err(wrong("`link`: no such page"));
     };
     let url = relative(from, &data.source);
-    let escaped = |special: &str| -> String {
-        let mut out = String::new();
-        for c in data.title.chars() {
-            if special.contains(c) {
-                out.push('\\');
-            }
-            out.push(c);
-        }
-        out
-    };
     Ok(match markup {
         Markup::Md => {
             let url = if url.contains([' ', '(', ')']) {
@@ -355,9 +410,14 @@ fn link(markup: Markup, from: &str, page: &Value) -> Result<String, Error> {
             } else {
                 url
             };
-            format!("[{}]({url})", escaped("\\`*_[]<>&$~{}"))
+            format!("[{}]({url})", plain(markup, &data.title))
         }
-        Markup::Rst => format!("`{} <{url}>`__", escaped("\\`*_|<>")),
+        // One with an `@` would be an e-mail address.
+        Markup::Rst => format!(
+            "`{} <{}>`__",
+            plain(markup, &data.title),
+            url.replace('@', "%40")
+        ),
     })
 }
 

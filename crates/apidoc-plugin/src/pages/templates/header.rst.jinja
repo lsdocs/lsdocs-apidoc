@@ -1,6 +1,6 @@
-:title: ``{{ item.name }}``
+:title: {{ code(item.name) }}
 
-{{ ("``" ~ item.name ~ "``") | underline("=") }}
+{{ code(item.name) | underline("=") }}
 
 {% for member in members if member.page %}- {{ link(member.page) }}
 {% endfor %}{% for member in members if member.directive and not member.page %}

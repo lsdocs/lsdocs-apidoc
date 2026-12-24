@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use crate::{Family, Language};
 
 /// Its keys, for messages.
-const KEYS: &str = "`root`, `split`, `markup`, `templates`, `exclude`, `context`";
+const KEYS: &str = "`root`, `title`, `split`, `markup`, `templates`, `exclude`, `context`";
 
 /// Which pages are generated, and how.
 #[derive(Debug, Clone, Default)]
@@ -16,6 +16,8 @@ pub(crate) struct PageSettings {
     /// The directory of the pages in the source directory, empty for that
     /// itself; `None` generates none.
     pub root: Option<String>,
+    /// The title of the page there.
+    pub title: Option<String>,
     pub split: Split,
     pub markup: Markup,
     /// The directory of the project's templates.
@@ -90,6 +92,7 @@ impl PageSettings {
             };
             match key.as_str() {
                 "root" => out.root = Some(read_root(&string()?)?),
+                "title" => out.title = Some(string()?),
                 "split" => {
                     out.split = match string()?.as_str() {
                         "module" => Split::Module,

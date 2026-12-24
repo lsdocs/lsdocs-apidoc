@@ -119,6 +119,24 @@ fn auto_writes_the_directive() {
     }
 }
 
+/// Code of any text, in a fence that is longer than those in it.
+#[test]
+fn code_of_any_name() {
+    for (text, md, rst) in [
+        ("a", "`a`", "``a``"),
+        ("a`b", "``a`b``", "``a`b``"),
+        ("`a", "`` `a ``", "```a``"),
+        ("a``b", "```a``b```", "``a``b``"),
+        ("a`", "`` a` ``", "a\\`"),
+        ("a`` b", "```a`` b```", "a\\`\\` b"),
+    ] {
+        let template = format!("{{{{ code('{text}') }}}}");
+        assert_eq!(module("code-md", &template, json!({})).unwrap(), md);
+        let out = module("code-rst", &template, json!({"markup": "rst"}));
+        assert_eq!(out.unwrap(), rst);
+    }
+}
+
 #[test]
 fn links_and_titles() {
     let template = "{{ link(pages[0]) }}\n{{ item.name | underline('=') }}";
@@ -130,6 +148,26 @@ fn links_and_titles() {
         module("link-rst", template, json!({"markup": "rst"})).unwrap(),
         "`pkg.sub <sub/index.rst>`__\npkg\n==="
     );
+    // A line as wide as the title is shown.
+    for (title, line) in [
+        ("gr\u{f6}\u{df}e", 5),
+        ("\u{540d}\u{524d}", 4),
+        ("e\u{301}", 1),
+    ] {
+        let template = format!("{{{{ '{title}' | underline('=') }}}}");
+        let out = module("underline", &template, json!({})).unwrap();
+        assert_eq!(out, format!("{title}\n{}", "=".repeat(line)));
+    }
+    // An address in the path of a link is none.
+    let items = json!([{"kind": "module", "path": ["a@b.c"]}]);
+    let pages = json!({"markup": "rst"});
+    let out = render(Single::new(Fake), Path::new("."), &items, &pages).unwrap();
+    let (doc, _) = lsdocs_parser_rst::parse("x.rst", &out[0].1, None, &crate::syntax(&Fake, false));
+    let link = doc.descendants().find_map(|n| match n {
+        Node::Link(l) => Some(l.url.clone()),
+        _ => None,
+    });
+    assert_eq!(link.as_deref(), Some("a%40b.c/index.rst"));
     // Up, and to a page beside.
     let root = project(
         "link-up",
@@ -332,7 +370,9 @@ fn templates_extend_and_import_others() {
 /// Names that are markup are shown as they are.
 #[test]
 fn names_are_no_markup() {
-    for name in ["__init__", "a*b", "[x]", "_a_", "x|y"] {
+    for name in [
+        "__init__", "a*b", "[x]", "_a_", "x|y", "a`b", "`a``b`", "`", "a@b.c", "\u{f6}l",
+    ] {
         let items = json!([{"kind": "module", "path": [name], "members": [
             {"kind": "class", "path": [name, name]},
         ]}]);
