@@ -182,6 +182,7 @@ mod family;
 mod groups;
 mod items;
 mod names;
+mod prepare;
 pub mod reexports;
 mod render;
 mod showing;
@@ -201,7 +202,7 @@ pub use extraction::Run;
 pub use family::{Family, Single, family_problems, family_syntax};
 pub use lsdocs_apidoc;
 use lsdocs_apidoc::index::Entry;
-use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind, Param, ParamKind, Signature, Visibility};
+use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind, Param, ParamKind, Signature};
 use lsdocs_plugin_sdk::doctree::{CodeBlock, Document, LinkTarget, Node};
 use lsdocs_plugin_sdk::hooks::{
     Collection, DocumentOutput, Hook, InspectDocument, Kind, Priority, ProjectOutput, Rewrite,
@@ -1162,61 +1163,30 @@ impl<F: Family> RunProject for Generate<F> {
         for (file, _) in &extracted.files {
             out.depends_on(file.clone());
         }
-        let mut items = extracted.items.clone();
-        let first = languages.first().map(|l| l.domain().to_owned());
-        let domains = family::domains(family);
-        for item in &mut items {
-            if item.domain.is_none() {
-                item.domain.clone_from(&first);
-            }
-            if let Some(domain) = &item.domain
-                && !domains.contains(&domain.as_str())
-            {
-                out.diagnostic(warning(
-                    None,
-                    format!(
-                        "{}: its domain `{domain}` is not one of this plugin's ({}); not documented",
-                        item.path.join("."),
-                        domains
-                            .iter()
-                            .map(|d| format!("`{d}`"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                ));
-            }
-        }
-        let root = ctx.project().root.clone();
-        for diagnostic in copies::expand(family, &options, ctx, &mut items)? {
+        let prepare::Prepared {
+            items,
+            names,
+            anchors,
+            syntax,
+            groups: found,
+            diagnostics,
+        } = prepare::items(family, &options, &extracted.items, ctx)?;
+        for diagnostic in diagnostics {
             out.diagnostic(diagnostic);
         }
-        if !options.private {
-            items.retain(|i| i.visibility == Visibility::Public);
-            for item in &mut items {
-                item.retain(&|i| i.visibility == Visibility::Public);
-            }
-        }
-        names::set_aside(family, &mut items);
-        state.names = Opaque(names::Names::read(family, &items));
-        state.anchors = Opaque(anchors::Anchors::read(family, &items));
-        // Every extracted item, where auto directives look names up, and
-        // the doc comment syntax of the files they are in.
-        for top in &items {
+        state.names = Opaque(names);
+        state.anchors = Opaque(anchors);
+        state.syntax = Opaque(syntax);
+        state.groups = Opaque(found);
+        // Every extracted item, where auto directives look names up.
+        for top in items.tops() {
             let Some(domain) = top.domain.as_deref() else {
                 continue;
             };
-            let Some(language) = language_of(family, domain) else {
+            if language_of(family, domain).is_none() {
                 continue;
-            };
-            let entries = syntax::read_entries(ctx.settings(), language.entries_option())
-                .map_err(PluginError::new)?;
+            }
             for item in top.walk() {
-                if let Some(location) = &item.location {
-                    let key = syntax::file_key(root.as_deref(), &location.file);
-                    let found = entries.syntax_of(language, &options, Some(&key));
-                    let of_domain = state.syntax.0.entry(domain.to_owned()).or_default();
-                    of_domain.insert(key, found);
-                }
                 if state.names.0.stands_for(domain, &item.path).is_some() {
                     continue; // A name of the item it stands for.
                 }
@@ -1236,7 +1206,7 @@ impl<F: Family> RunProject for Generate<F> {
                 }
             }
         }
-        state.items = Opaque(items.into());
+        state.items = Opaque(items);
         let syntax = state.syntax.0.clone();
         // One renderer and vocabulary per domain, for every placement.
         let renderers: Vec<_> = languages
@@ -1246,24 +1216,6 @@ impl<F: Family> RunProject for Generate<F> {
                 (l, l.vocabulary(), renderer)
             })
             .collect();
-        let patterns = groups::Patterns::read(family, &options).map_err(PluginError::new)?;
-        let (found, diagnostics) = groups::resolve(
-            family,
-            &patterns,
-            state.items.0.tops(),
-            &state.names.0,
-            |domain, item| {
-                renderers
-                    .iter()
-                    .find(|(l, _, _)| l.domain() == domain)
-                    .map(|(_, _, renderer)| renderer.groups(item))
-                    .unwrap_or_default()
-            },
-        );
-        state.groups = Opaque(found);
-        for diagnostic in diagnostics {
-            out.diagnostic(diagnostic);
-        }
         // Each placed item, at the showing links go to; a misplaced or
         // missing one is `place`'s to report. Its doc comment is parsed
         // here, once per page placing it, for `place` to show; what it
