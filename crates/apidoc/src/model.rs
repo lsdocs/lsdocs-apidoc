@@ -392,10 +392,18 @@ pub struct Item {
     /// markup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<String>,
-    /// The doc comments of its other overloads, when `docs` is only one's.
-    /// They are not shown; their group tags count as its own.
+    /// The overloads of a callable, in source order, each with what is its
+    /// own: the signature, the doc comment and where that comes from,
+    /// groups, deprecation and place. Then `signature` is not shown, and
+    /// `docs`, if there are any, introduce them all. Their kind and path
+    /// are this item's, whatever they say. See [`Item::add_overload`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub overload_docs: Vec<String>,
+    pub overloads: Vec<Item>,
+    /// The doc comments of its other declarations, when it is one item
+    /// declared several times (a merged interface) and `docs` is only
+    /// one's. They are not shown; their group tags count as its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_docs: Vec<String>,
     /// The groups the source puts it in by other than its doc comments'
     /// tags, such as the lines around it (Doxygen's `@{` and `@}`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -450,7 +458,8 @@ impl Item {
             bases: Vec::new(),
             visibility: Visibility::Public,
             docs: None,
-            overload_docs: Vec::new(),
+            overloads: Vec::new(),
+            merged_docs: Vec::new(),
             groups: Vec::new(),
             deprecated: None,
             sections: Vec::new(),
@@ -463,12 +472,64 @@ impl Item {
         }
     }
 
-    /// Keeps the doc comments of `other`, an overload of this item that is
-    /// not documented on its own, for their group tags, and its groups.
-    pub fn add_overload_docs(&mut self, other: Item) {
-        self.overload_docs.extend(other.docs);
-        self.overload_docs.extend(other.overload_docs);
+    /// Makes `other` one more overload of this item, which becomes the
+    /// first one itself if it has none yet: what introduces them all is
+    /// for the caller to put in `docs` after. An `other` with overloads
+    /// gives those, and its introduction if this item has none. The item
+    /// is public if one of them is.
+    pub fn add_overload(&mut self, other: Item) {
+        if self.overloads.is_empty() {
+            let first = Item {
+                signature: self.signature.take(),
+                docs: self.docs.take(),
+                docs_map: std::mem::take(&mut self.docs_map),
+                docs_nodes: std::mem::take(&mut self.docs_nodes),
+                groups: std::mem::take(&mut self.groups),
+                deprecated: self.deprecated.take(),
+                sections: std::mem::take(&mut self.sections),
+                location: self.location.clone(),
+                visibility: self.visibility,
+                ..Item::new(self.kind.clone(), self.path.clone())
+            };
+            self.overloads.push(first);
+        }
+        if other.visibility == Visibility::Public {
+            self.visibility = Visibility::Public;
+        }
+        if other.overloads.is_empty() {
+            self.overloads.push(other);
+            return;
+        }
+        self.overloads.extend(other.overloads);
         self.groups.extend(other.groups);
+        self.merged_docs.extend(other.merged_docs);
+        self.sections.extend(other.sections);
+        self.deprecated = self.deprecated.take().or(other.deprecated);
+        if self.docs.is_none() {
+            let file = |l: &Option<Location>| l.as_ref().map(|l| l.file.clone());
+            // Its places are in its own file.
+            if file(&self.location) == file(&other.location) {
+                self.docs_map = other.docs_map;
+            }
+            self.docs = other.docs;
+            self.docs_nodes = other.docs_nodes;
+        } else {
+            self.merged_docs.extend(other.docs);
+        }
+    }
+
+    /// Keeps the doc comments of `other`, another declaration of this item
+    /// that is not documented on its own, for their group tags, and its
+    /// groups.
+    pub fn add_merged_docs(&mut self, other: Item) {
+        self.merged_docs.extend(other.docs);
+        self.merged_docs.extend(other.merged_docs);
+        self.groups.extend(other.groups);
+    }
+
+    /// What has a doc comment of its own: the item, then its overloads.
+    pub fn declarations(&self) -> impl Iterator<Item = &Item> {
+        std::iter::once(self).chain(&self.overloads)
     }
 
     /// Its own name: the last part of its path.
@@ -490,13 +551,25 @@ impl Item {
         out
     }
 
-    /// Drops members `keep` says no to, at every depth.
+    /// Drops members `keep` says no to, at every depth, and overloads of
+    /// theirs: one left without any goes too.
     pub fn retain(&mut self, keep: &impl Fn(&Item) -> bool) {
-        self.members.retain(|m| keep(m));
-        for member in &mut self.members {
-            member.retain(keep);
-        }
+        retain(&mut self.members, keep);
     }
+}
+
+/// Drops those of `items` that `keep` says no to, as [`Item::retain`] does
+/// members.
+pub fn retain(items: &mut Vec<Item>, keep: &impl Fn(&Item) -> bool) {
+    items.retain_mut(|item| {
+        let overloaded = !item.overloads.is_empty();
+        item.overloads.retain(|o| keep(o));
+        if !keep(item) || overloaded && item.overloads.is_empty() {
+            return false;
+        }
+        item.retain(keep);
+        true
+    });
 }
 
 #[cfg(test)]
@@ -624,6 +697,38 @@ mod tests {
         let other: ItemKind =
             serde_json::from_value(serde_json::json!({"other": "decorator"})).unwrap();
         assert_eq!(other.label(), "decorator");
+    }
+
+    #[test]
+    fn overloads_are_added() {
+        let one = |docs: &str| Item {
+            docs: Some(docs.to_owned()),
+            signature: Some(Signature::default()),
+            ..Item::new(ItemKind::Function, path("m.f"))
+        };
+        let mut item = one("One.");
+        item.add_overload(one("Two."));
+        let mut more = one("Three.");
+        more.add_overload(one("Four."));
+        item.add_overload(more);
+        assert!(item.docs.is_none() && item.signature.is_none());
+        let docs: Vec<_> = item
+            .declarations()
+            .filter_map(|i| i.docs.as_deref())
+            .collect();
+        assert_eq!(docs, ["One.", "Two.", "Three.", "Four."]);
+        // An introduction is kept, and only the first is shown.
+        for (docs, shown) in [("Intro.", "Intro."), ("Later.", "Intro.")] {
+            let mut other = one("More.");
+            other.visibility = Visibility::Private;
+            other.add_overload(one("Yet more."));
+            assert_eq!(other.visibility, Visibility::Public);
+            other.docs = Some(docs.to_owned());
+            item.add_overload(other);
+            assert_eq!(item.docs.as_deref(), Some(shown));
+        }
+        assert_eq!(item.merged_docs, ["Later."]);
+        assert_eq!(item.overloads.len(), 8);
     }
 
     #[test]

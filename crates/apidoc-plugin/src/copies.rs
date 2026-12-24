@@ -8,7 +8,8 @@ use std::ops::Range;
 use lsdocs_apidoc::docstring::{CopyTag, copied, copy_tags, without_parameters};
 use lsdocs_apidoc::index::{Entry, split_name};
 use lsdocs_apidoc::{
-    DocNode, DocSpan, Index, Item, ItemKind, RecordedNode, Resolved, Visibility, placeholder,
+    DocNode, DocSpan, Index, Item, ItemKind, ParamKind, RecordedNode, Resolved, Visibility,
+    placeholder,
 };
 use lsdocs_plugin_sdk::doctree::Span;
 use lsdocs_plugin_sdk::protocol::Diagnostic;
@@ -32,6 +33,12 @@ struct Source {
     syntax: FileSyntax,
     /// Whether it is documented: its problems are reported.
     documented: bool,
+    /// Whether it is no overload left out as private.
+    shown: bool,
+    /// The types of its parameters.
+    parameters: Vec<String>,
+    /// Its overloads, or for an overload its item's.
+    overloads: Range<usize>,
     progress: Progress,
 }
 
@@ -80,6 +87,7 @@ pub(crate) fn expand<F: Family>(
     let any = items
         .iter()
         .flat_map(Item::walk)
+        .flat_map(Item::declarations)
         .any(|i| i.docs.as_deref().is_some_and(has_tag));
     if !any {
         return Ok(Vec::new());
@@ -119,11 +127,15 @@ pub(crate) fn expand<F: Family>(
 /// Gives `item` and its members their doc comments, in the order
 /// [`Sources::add`] took them.
 fn put_back(item: &mut Item, done: &mut impl Iterator<Item = Source>) {
-    if let Some(source) = done.next() {
-        item.docs = source.docs;
-        item.docs_map = source.map;
-        item.docs_nodes = source.nodes;
+    let mut overloads = std::mem::take(&mut item.overloads);
+    for one in std::iter::once(&mut *item).chain(&mut overloads) {
+        if let Some(source) = done.next() {
+            one.docs = source.docs;
+            one.docs_map = source.map;
+            one.docs_nodes = source.nodes;
+        }
     }
+    item.overloads = overloads;
     for member in &mut item.members {
         put_back(member, done);
     }
@@ -139,10 +151,6 @@ impl<F: Family> Sources<'_, F> {
         syntax: &dyn Fn(Option<&str>) -> FileSyntax,
     ) {
         let documented = documented && (private || item.visibility == Visibility::Public);
-        let file = item.location.as_ref().map(|l| l.file.clone());
-        let key = file
-            .as_ref()
-            .map(|f| syntax::file_key(self.root.as_deref(), f));
         // A re-export says nothing of its own.
         let last = item
             .path
@@ -163,19 +171,34 @@ impl<F: Family> Sources<'_, F> {
             .entry((domain.to_owned(), item.path.clone()))
             .or_default()
             .push(self.all.len());
-        self.all.push(Source {
-            domain: domain.to_owned(),
-            path: item.path.clone(),
-            kind: item.kind.clone(),
-            bases: item.bases.clone(),
-            docs: item.docs.clone(),
-            map: item.docs_map.clone(),
-            nodes: item.docs_nodes.clone(),
-            syntax: syntax(key.as_deref()),
-            file,
-            documented,
-            progress: Progress::Waiting,
-        });
+        let first = self.all.len() + 1;
+        for one in item.declarations() {
+            let file = one.location.as_ref().map(|l| l.file.clone());
+            let key = file
+                .as_ref()
+                .map(|f| syntax::file_key(self.root.as_deref(), f));
+            let shown = private || one.visibility == Visibility::Public || std::ptr::eq(one, item);
+            let parameters = one.signature.iter().flat_map(|s| &s.params);
+            self.all.push(Source {
+                domain: domain.to_owned(),
+                path: item.path.clone(),
+                kind: item.kind.clone(),
+                bases: item.bases.clone(),
+                docs: one.docs.clone(),
+                map: one.docs_map.clone(),
+                nodes: one.docs_nodes.clone(),
+                syntax: syntax(key.as_deref()),
+                file,
+                documented: documented && shown,
+                shown,
+                parameters: parameters
+                    .filter(|p| p.kind != ParamKind::Receiver)
+                    .map(|p| p.ty.clone().unwrap_or_default())
+                    .collect(),
+                overloads: first..first + item.overloads.len(),
+                progress: Progress::Waiting,
+            });
+        }
         for member in &item.members {
             self.add(member, domain, private, documented, syntax);
         }
@@ -235,20 +258,82 @@ impl<F: Family> Sources<'_, F> {
             .copied()
     }
 
+    /// Whether the item at `i` or an overload of it is documented.
     fn has_docs(&self, i: usize) -> bool {
+        self.says_something(i)
+            || self.all[i]
+                .overloads
+                .clone()
+                .any(|i| self.all[i].shown && self.says_something(i))
+    }
+
+    fn says_something(&self, i: usize) -> bool {
         let docs = self.all[i].docs.as_deref();
         docs.is_some_and(|d| !d.trim().is_empty())
     }
 
+    /// The overload of the item at `i` with `parameters`: the one that
+    /// writes them so, else but for their names, else the only one that
+    /// does but for qualifiers. Of several, one with a comment.
+    fn overload(&self, i: usize, parameters: &[String]) -> Option<usize> {
+        let fits = |same: &dyn Fn(&str, &str) -> bool| -> Vec<usize> {
+            let found = self.all[i].overloads.clone().filter(|&i| {
+                let own = &self.all[i].parameters;
+                own.len() == parameters.len()
+                    && own
+                        .iter()
+                        .zip(parameters)
+                        .all(|(own, given)| same(own, given))
+            });
+            found.collect()
+        };
+        let documented = |found: &[usize]| {
+            let mut with = found.iter().filter(|&&i| self.says_something(i));
+            with.next().or(found.first()).copied()
+        };
+        let same = |own: &str, given: &str| {
+            let own = words(own);
+            own == words(given) || own == words(type_of(given))
+        };
+        documented(&fits(&same))
+            .or_else(|| documented(&fits(&|own, given| is_type(own, given))))
+            .or_else(|| {
+                let found = fits(&|own, given| is_type(&unqualified(own), &unqualified(given)));
+                <[usize; 1]>::try_from(found).ok().map(|[only]| only)
+            })
+    }
+
+    /// What says something for the overload at `at` of the item at `i`:
+    /// it, or the comment it is shown with.
+    fn shown_with(&self, i: usize, at: usize) -> usize {
+        if self.says_something(at) || self.says_something(i) {
+            return if self.says_something(at) { at } else { i };
+        }
+        (self.all[i].overloads.start..at)
+            .rev()
+            .find(|&before| self.all[before].shown && self.says_something(before))
+            .unwrap_or_else(|| self.first_of(i))
+    }
+
+    /// What says something for the item at `i`: it, or the first overload
+    /// that does.
+    fn first_of(&self, i: usize) -> usize {
+        std::iter::once(i)
+            .chain(self.all[i].overloads.clone())
+            .find(|&i| self.all[i].shown && self.says_something(i))
+            .unwrap_or(i)
+    }
+
     /// The item `name` is, seen from `scope`, in the domain of the one at
-    /// `of` or those it falls back to; never that one itself.
-    fn find(&self, of: usize, name: &str, scope: &[String]) -> Target {
+    /// `of` or those it falls back to; that one itself only if `own`.
+    fn find(&self, of: usize, name: &str, scope: &[String], own: bool) -> Target {
+        let itself = own;
         let of = &self.all[of];
         let fallback = language_of(self.family, &of.domain)
             .map(|l| l.vocabulary().fallback)
             .unwrap_or_default();
         let own = lsdocs_apidoc::anchor(&of.domain, &of.path);
-        let accept = |e: &Entry| e.anchor != own || e.kind != of.kind;
+        let accept = |e: &Entry| itself || e.anchor != own || e.kind != of.kind;
         for domain in std::iter::once(&of.domain).chain(&fallback) {
             match self.resolve(domain, name, scope, &accept) {
                 Resolved::Found(e) => {
@@ -286,7 +371,7 @@ impl<F: Family> Sources<'_, F> {
                 let base = base.split(['<', '(']).next().unwrap_or_default().trim();
                 let base = base.rsplit(char::is_whitespace).next().unwrap_or_default();
                 let scope = &class.path[..class.path.len().saturating_sub(1)];
-                let Target::Item(base) = self.find(at, base, scope) else {
+                let Target::Item(base) = self.find(at, base, scope, false) else {
                     elsewhere = true;
                     continue;
                 };
@@ -327,10 +412,69 @@ impl<F: Family> Sources<'_, F> {
         // From the last, so that the others stay where they are.
         for tag in tags.iter().rev() {
             let target = match &tag.target {
-                None => self.overridden(i),
-                Some(name) => {
+                None => match self.overridden(i) {
+                    Target::Item(target) => {
+                        let source = &self.all[i];
+                        // An introduction has no parameters.
+                        let introduces =
+                            source.overloads.start == i + 1 && !source.overloads.is_empty();
+                        let same = (!introduces)
+                            .then(|| self.overload(target, &source.parameters))
+                            .flatten();
+                        Target::Item(same.map_or_else(
+                            || self.first_of(target),
+                            |same| self.shown_with(target, same),
+                        ))
+                    }
+                    target => target,
+                },
+                Some(written) => {
                     let source = &self.all[i];
-                    self.find(i, &name_of(name, &source.nodes), &source.path)
+                    let name = name_of(written, &source.nodes);
+                    let parameters = parameters_of(written, &source.nodes);
+                    // Another overload of its own function, or else what
+                    // it would be without overloads.
+                    let siblings = &source.overloads;
+                    let of_own = parameters
+                        .as_deref()
+                        .filter(|_| !siblings.is_empty())
+                        .map(|p| (p, self.find(i, &name, &source.path, true)));
+                    let sibling = match of_own {
+                        Some((p, Target::Item(own))) if own + 1 == siblings.start => {
+                            Some((own, self.overload(own, p)))
+                        }
+                        _ => None,
+                    };
+                    let found = match sibling {
+                        Some((own, Some(other))) if other != i => Target::Item(own),
+                        _ => match (self.find(i, &name, &source.path, false), sibling) {
+                            (Target::Missing, Some((own, _))) => Target::Item(own),
+                            (found, _) => found,
+                        },
+                    };
+                    match found {
+                        Target::Item(target) => {
+                            let given = parameters.as_deref();
+                            let named = given.and_then(|p| self.overload(target, p));
+                            let to_copy = named.map_or_else(
+                                || self.first_of(target),
+                                |named| self.shown_with(target, named),
+                            );
+                            let missing = named.is_none()
+                                && to_copy != i
+                                && self.all[target].overloads.len() > 1
+                                && given.is_some_and(|p| !p.is_empty());
+                            if missing {
+                                let problem = format!(
+                                    "no single overload matches `{name}({})`, so the documentation of the first one that has any is copied",
+                                    given.unwrap_or_default().join(", ")
+                                );
+                                self.report(i, tag, &problem);
+                            }
+                            Target::Item(to_copy)
+                        }
+                        target => target,
+                    }
                 }
             };
             let target = match target {
@@ -475,13 +619,18 @@ impl<F: Family> Sources<'_, F> {
 /// is without parameters, template arguments and TSDoc's selectors
 /// (`(run:instance)`) and package. In JSDoc, `#` names a member.
 fn name_of(written: &str, nodes: &[RecordedNode]) -> String {
-    let name = match token_at(written).and_then(|(i, _)| nodes.get(i)) {
-        Some(RecordedNode {
-            node: DocNode::Role { target, .. },
-            ..
-        }) => target,
-        _ => written,
+    let name = without_selectors(&target_of(written, nodes));
+    let name = without_parameters(&name);
+    let name = if name.contains("operator") {
+        name.to_owned()
+    } else {
+        without_arguments(name)
     };
+    name.trim_start_matches('#').replace('#', ".")
+}
+
+/// `name` without TSDoc's selectors and package.
+fn without_selectors(name: &str) -> String {
     // `@scope/package#name`, `package/path#name`.
     let name = match name.split_once('#') {
         Some((package, name)) if package.contains('/') => name,
@@ -500,13 +649,136 @@ fn name_of(written: &str, nodes: &[RecordedNode]) -> String {
         rest = after;
     }
     out.push_str(rest);
-    let name = without_parameters(&out);
-    let name = if name.contains("operator") {
-        name.to_owned()
-    } else {
-        without_arguments(name)
+    out
+}
+
+/// What the name a tag gives was read as a reference to, with the
+/// parameters after it, or that name.
+fn target_of<'n>(written: &'n str, nodes: &'n [RecordedNode]) -> Cow<'n, str> {
+    let read = token_at(written).and_then(|(i, len)| Some((nodes.get(i)?, &written[len..])));
+    match read {
+        Some((
+            RecordedNode {
+                node: DocNode::Role { target, .. },
+                ..
+            },
+            after,
+        )) => {
+            if after.starts_with('(') && without_parameters(target) == target {
+                Cow::Owned(format!("{target}{after}"))
+            } else {
+                Cow::Borrowed(target)
+            }
+        }
+        _ => Cow::Borrowed(written),
+    }
+}
+
+/// The parameters the name a tag gives has, as they are written.
+fn parameters_of(written: &str, nodes: &[RecordedNode]) -> Option<Vec<String>> {
+    let target = without_selectors(&target_of(written, nodes));
+    let inside = target
+        .strip_prefix(without_parameters(&target))?
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let mut out = vec![String::new()];
+    let mut depth = 0usize;
+    for c in inside.chars() {
+        match c {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(last) = out.last_mut() {
+            last.push(c);
+        }
+    }
+    let out: Vec<String> = out.iter().map(|p| p.trim().to_owned()).collect();
+    Some(match out.as_slice() {
+        [only] if only.is_empty() || only == "void" => Vec::new(),
+        _ => out,
+    })
+}
+
+/// The words and signs of a type.
+fn words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_word = false;
+    for c in text.chars() {
+        let word = c.is_alphanumeric() || c == '_';
+        match out.last_mut() {
+            Some(last) if word && in_word => last.push(c),
+            _ if c.is_whitespace() => {}
+            _ => out.push(c.to_string()),
+        }
+        in_word = word;
+    }
+    out
+}
+
+/// A parameter without its default. An arrow (`=>`) or a comparison starts
+/// none.
+fn type_of(parameter: &str) -> &str {
+    let bytes = parameter.as_bytes();
+    let is_default = |at: usize| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        !matches!(before, Some(b'=' | b'<' | b'>' | b'!'))
+            && !matches!(bytes.get(at + 1), Some(b'=' | b'>'))
     };
-    name.trim_start_matches('#').replace('#', ".")
+    let mut signs = parameter.match_indices('=').map(|(at, _)| at);
+    let end = signs.find(|&at| is_default(at));
+    &parameter[..end.unwrap_or(parameter.len())]
+}
+
+/// The words of types that name no parameter.
+const TYPE_WORDS: [&str; 14] = [
+    "auto", "bool", "char", "const", "double", "float", "int", "long", "short", "signed",
+    "unsigned", "void", "volatile", "wchar_t",
+];
+
+/// Whether the parameter `given` is of the type `own` but for one word, its
+/// name: `T n`, `T (*n)(U)`, `T n[3]`.
+fn is_type(own: &str, given: &str) -> bool {
+    let (own, given) = (words(own), words(type_of(given)));
+    if own == given {
+        return true;
+    }
+    if own.is_empty() || given.len() != own.len() + 1 {
+        return false;
+    }
+    let at = own.iter().zip(&given).take_while(|(a, b)| a == b).count();
+    let name = &given[at];
+    at > 0
+        && name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && !TYPE_WORDS.contains(&name.as_str())
+        && own[at..] == given[at + 1..]
+}
+
+/// `ty` without `const`, `struct` and the like, and the scopes of names.
+fn unqualified(ty: &str) -> String {
+    let mut out = String::new();
+    let mut rest = ty;
+    while let Some(c) = rest.chars().next() {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+        if end == 0 {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let (name, after) = rest.split_at(end);
+        rest = after;
+        if let Some(inside) = after.strip_prefix("::") {
+            rest = inside;
+        } else if !["const", "volatile", "struct", "class", "enum", "union"].contains(&name) {
+            out.push_str(name);
+        }
+    }
+    out
 }
 
 /// `name` without what is in angle brackets (`Vec<int>::at`).

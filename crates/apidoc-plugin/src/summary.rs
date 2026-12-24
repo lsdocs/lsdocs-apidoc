@@ -163,8 +163,8 @@ impl<L: Language> Renderer<'_, L> {
         }
     }
 
-    /// What the first paragraph of `item`'s doc comment holds, its
-    /// references resolved.
+    /// What the first paragraph of `item`'s doc comment holds, or of the
+    /// first overload's that says something, its references resolved.
     async fn first_paragraph(
         &self,
         item: &Item,
@@ -172,7 +172,11 @@ impl<L: Language> Renderer<'_, L> {
         state: &State,
         parsed: &Parsed,
     ) -> Vec<Node> {
-        let Some(docs) = self.docs(item).filter(|d| !d.body.trim().is_empty()) else {
+        let said = item.declarations().find_map(|one| {
+            let docs = self.docs(one).filter(|d| !d.body.trim().is_empty())?;
+            Some((one, docs))
+        });
+        let Some((item, docs)) = said else {
             return Vec::new();
         };
         let written = self.text(item).unwrap_or_default().0;

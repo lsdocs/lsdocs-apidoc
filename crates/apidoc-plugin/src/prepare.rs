@@ -55,12 +55,12 @@ pub(crate) fn items<F: Family>(
     }
     diagnostics.extend(copies::expand(family, options, ctx, &mut items)?);
     if !options.private {
-        items.retain(|i| i.visibility == Visibility::Public);
-        for item in &mut items {
-            item.retain(&|i| i.visibility == Visibility::Public);
-        }
+        lsdocs_apidoc::retain(&mut items, &|i| i.visibility == Visibility::Public);
     }
     names::set_aside(family, &mut items);
+    for item in &mut items {
+        name_overloads(item);
+    }
     let names = Names::read(family, &items);
     let anchors = Anchors::read(family, &items);
     let syntax = syntaxes(family, options, &items, ctx)?;
@@ -89,6 +89,18 @@ pub(crate) fn items<F: Family>(
     })
 }
 
+/// Gives the overloads of `item` and its members its name and kind.
+fn name_overloads(item: &mut Item) {
+    for overload in &mut item.overloads {
+        overload.kind = item.kind.clone();
+        overload.construct.clone_from(&item.construct);
+        overload.path.clone_from(&item.path);
+    }
+    for member in &mut item.members {
+        name_overloads(member);
+    }
+}
+
 /// The doc comment syntax of the files `items` are in.
 fn syntaxes<F: Family>(
     family: &F,
@@ -107,7 +119,8 @@ fn syntaxes<F: Family>(
         };
         let entries = syntax::read_entries(ctx.settings(), language.entries_option())
             .map_err(PluginError::new)?;
-        for location in top.walk().into_iter().filter_map(|i| i.location.as_ref()) {
+        let declared = top.walk().into_iter().flat_map(Item::declarations);
+        for location in declared.filter_map(|i| i.location.as_ref()) {
             let key = syntax::file_key(root, &location.file);
             let found = entries.syntax_of(language, options, Some(&key));
             out.entry(domain.to_owned()).or_default().insert(key, found);
