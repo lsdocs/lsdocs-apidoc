@@ -1,6 +1,6 @@
-:title: ``{{ item.name }}``
+:title: {{ code(item.name) }}
 
-{{ ("``" ~ item.qualified_name ~ "``") | underline("=") }}
+{{ code(item.qualified_name) | underline("=") }}
 
 {{ auto(item, members=(split == "module"), summary=true) }}
 {% if split != "module" %}{% for member in members if member.directive and not member.page and not member.is_module %}

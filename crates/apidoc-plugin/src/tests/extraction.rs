@@ -409,5 +409,8 @@ fn directory_is_its_list_of_names() {
     assert!(!changed());
     std::fs::remove_dir_all(src.join("in")).unwrap();
     assert!(changed());
+    // A file in place of the directory.
+    std::fs::write(src.join("in"), "").unwrap();
+    assert!(changed());
     std::fs::remove_dir_all(&dir).unwrap();
 }

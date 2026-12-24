@@ -10,8 +10,10 @@ use crate::pages::settings::{PageSettings, Split};
 use crate::prepare::Prepared;
 use crate::{Family, Language, ScopeKind, Vocabulary, warning};
 
-/// The longest part of a path, in characters: file systems take 255 bytes.
+/// The longest part of a path, in characters, and in bytes: file systems
+/// take 255, with the construct, a number and the extension.
 const LONGEST: usize = 80;
+const LONGEST_BYTES: usize = 200;
 
 /// What a page is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +59,7 @@ pub(crate) fn lay_out<'i, F: Family>(
             _ => None,
         },
         item: None,
-        title: "API".to_owned(),
+        title: settings.title.clone().unwrap_or_else(|| "API".to_owned()),
         below: Vec::new(),
     }];
     for language in languages {
@@ -371,6 +373,9 @@ fn file_name(name: &str) -> String {
             c => c,
         })
         .collect();
+    while out.len() > LONGEST_BYTES {
+        out.pop();
+    }
     if out.chars().all(|c| c == '.') {
         return "-".to_owned();
     }

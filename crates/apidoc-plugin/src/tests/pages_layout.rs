@@ -188,6 +188,27 @@ fn names_that_are_no_file_names() {
     );
 }
 
+/// File systems count bytes, and two long names may start the same.
+#[test]
+fn long_names_fit_a_file_name() {
+    let of = |name: &str| {
+        let long = |end: &str| format!("{}{end}", name.repeat(300));
+        let items = json!([{"kind": "module", "path": ["pkg"], "members": [
+            {"kind": "function", "path": ["pkg", long("a")]},
+            {"kind": "function", "path": ["pkg", long("b")]},
+        ]}]);
+        stems(&items, &json!({"split": "item"})).split_off(2)
+    };
+    for name in ["x", "\u{540d}", "\u{1f600}"] {
+        let stems = of(name);
+        assert_ne!(stems[0], stems[1]);
+        for stem in stems {
+            let file = stem.rsplit('/').next().unwrap();
+            assert!((80..=230).contains(&file.len()), "{file}");
+        }
+    }
+}
+
 /// `x` and `x/index` have one address: the module keeps it. A number tells
 /// apart what the construct does not.
 #[test]

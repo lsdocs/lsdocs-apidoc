@@ -334,6 +334,38 @@ async fn pages_name_those_below() {
     assert_eq!(own, &json!([]));
 }
 
+/// Where `Sub` and `sub` are one directory, the written page is known by the
+/// name it has there, which is its address.
+#[tokio::test]
+async fn written_page_in_another_case() {
+    let root = project("written-case", &[("docs/api/PKG/Index.md", "Mine.\n")]);
+    let same = root.join("docs/api/pkg/index.md").exists();
+    let options = json!({"items": pkg(), "pages": {"root": "api"}});
+    let docs = clean(try_build(&root, &[], options, parsers()).await.unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+    let shown = links(&docs[0].children);
+    if same {
+        assert_eq!(sources(&docs), ["api/index.md", "api/pkg/sub/index.md"]);
+        assert_eq!(shown, ["pkg -> PKG/Index.md"]);
+    } else {
+        assert_eq!(docs.len(), 3);
+        assert_eq!(shown, ["pkg -> pkg/index.md"]);
+    }
+}
+
+/// The index has the title the settings give it, for a project with several
+/// plugins.
+#[tokio::test]
+async fn title_of_the_index() {
+    let title = async |pages: Value| {
+        let docs = clean(build(&[], pkg(), pages).await);
+        page(&docs, "api/index.md").metadata["title"].clone()
+    };
+    assert_eq!(title(json!({"root": "api"})).await, json!("API"));
+    let pages = json!({"root": "api", "title": "Python: *API*"});
+    assert_eq!(title(pages).await, json!("Python: *API*"));
+}
+
 /// Pages come and go as the files that make them do.
 #[test]
 fn depends_on_what_it_looks_for() {

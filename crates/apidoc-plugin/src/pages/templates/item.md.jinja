@@ -1,6 +1,6 @@
 ---
 title: {{ item.name | tojson }}
 ---
-# `{{ item.qualified_name }}`
+# {{ code(item.qualified_name) }}
 
 {{ auto(item, members=true) }}

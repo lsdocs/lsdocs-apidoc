@@ -39,12 +39,12 @@
 //!   write: the template places items with the auto directives
 //!   (`auto(item)`). The project's templates are in the directory
 //!   `templates`, by what a page is about, the finest name first:
-//!   `py/exception.md.jinja`, `exception.md.jinja`, `class.md.jinja`,
-//!   `item.md.jinja`. A page lists those below it in `nav_children`,
-//!   for navigation that follows toctrees. A file the author wrote at a page's path takes its
-//!   place, and an item placed on a written page is linked to there. Items
-//!   that fit `exclude` have no page, nor has what is below them; a header's
-//!   namespaces do, since other headers open them;
+//!   `py/constant.md.jinja`, `constant.md.jinja`, `variable.md.jinja`,
+//!   `item.md.jinja`. A page lists those below it in `nav_children`, for
+//!   navigation that follows toctrees. A file the author wrote at a page's
+//!   path takes its place, and an item placed on a written page is linked to
+//!   there. Items that fit `exclude` have no page, nor has what is below
+//!   them; a header's namespaces do, since other headers open them;
 //! - **groups items**: `.. <domain>:auto-group:: name` places every item
 //!   of the domain in a group, in the order they were extracted, and in a
 //!   doc comment those among the members of its item. A doc comment tags

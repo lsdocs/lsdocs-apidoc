@@ -1,5 +1,5 @@
-:title: ``{{ item.name }}``
+:title: {{ code(item.name) }}
 
-{{ ("``" ~ item.qualified_name ~ "``") | underline("=") }}
+{{ code(item.qualified_name) | underline("=") }}
 
 {{ auto(item, members=true) }}
