@@ -159,8 +159,15 @@ impl<'a, L: Language> Renderer<'a, L> {
         }
     }
 
-    /// The keys of `item`'s doc comment pieces, in document order.
+    /// The keys of the pieces of `item`'s doc comments, its overloads'
+    /// included, in document order.
     pub fn piece_keys(&self, item: &Item) -> Vec<PieceKey> {
+        item.declarations()
+            .flat_map(|one| self.piece_keys_of(one))
+            .collect()
+    }
+
+    fn piece_keys_of(&self, item: &Item) -> Vec<PieceKey> {
         let Some(docs) = self.docs(item) else {
             return Vec::new();
         };
@@ -214,13 +221,9 @@ impl<'a, L: Language> Renderer<'a, L> {
     /// with and those the source puts it in, each once.
     pub fn groups(&self, item: &Item) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for group in &item.groups {
-            if !out.contains(group) {
-                out.push(group.clone());
-            }
-        }
-        for docs in item.docs.iter().chain(&item.overload_docs) {
-            for group in self.without_tags(item, docs).1 {
+        for one in item.declarations() {
+            let tagged = self.text(one).unwrap_or_default().1;
+            for group in one.groups.iter().cloned().chain(tagged) {
                 if !out.contains(&group) {
                     out.push(group);
                 }
@@ -330,12 +333,12 @@ impl<'a, L: Language> Renderer<'a, L> {
         ))
     }
 
-    /// Parses the doc comment pieces of `items`, as part of `page`. The
-    /// spans of their nodes are in the items' files, where known.
+    /// Parses the doc comment pieces of `items` and their overloads, as
+    /// part of `page`. The spans of their nodes are in the items' files, where known.
     /// Pieces already in `known` are not parsed again.
     pub async fn parse_docs(&self, items: &[&Item], page: &str, known: &Parsed) -> Parsed {
         let mut pieces_of = Vec::new();
-        for item in items {
+        for item in items.iter().flat_map(|item| item.declarations()) {
             if let Some(docs) = self.docs(item) {
                 // The text without its tags keeps its offsets.
                 let written = self.text(item).unwrap_or_default().0;
@@ -470,8 +473,25 @@ impl<'a, L: Language> Renderer<'a, L> {
                 None,
             ));
         }
-        children.push(self.signature(item));
-        children.extend(self.documentation(item, page, parsed, &state.index.0, &written));
+        for (signatures, documented) in self.layout(item) {
+            children.push(self.signature(&signatures));
+            let Some(one) = documented else {
+                continue;
+            };
+            let file = self.file(one);
+            let elsewhere = file != written.file;
+            let written = showing::Written {
+                file,
+                ..written.clone()
+            };
+            let mut nodes = self.documentation(one, page, parsed, &state.index.0, &written);
+            if elsewhere {
+                // What is read on the page later is taken to be in the
+                // item's file.
+                drop_spans(&mut nodes);
+            }
+            children.extend(nodes);
+        }
         children.extend(self.reexport(item, page, state));
         children.extend(summary);
         if members {
@@ -510,12 +530,64 @@ impl<'a, L: Language> Renderer<'a, L> {
         }))
     }
 
-    fn signature(&self, item: &Item) -> Node {
+    /// What is shown for `item`: signatures, each time with what the
+    /// comment below them is of. An overload without a comment is shown
+    /// with the one before it, or the first that has one.
+    fn layout<'i>(&self, item: &'i Item) -> Vec<(Vec<&'i Item>, Option<&'i Item>)> {
+        if item.overloads.is_empty() {
+            return vec![(vec![item], Some(item))];
+        }
+        let all = || item.overloads.iter().collect::<Vec<_>>();
+        // Whether it says something, and that is not only of itself.
+        let said: Vec<(bool, bool)> = item
+            .overloads
+            .iter()
+            .map(|one| {
+                let docs = self.docs(one);
+                let shared = docs.as_ref().is_some_and(|d| d.deprecated.is_none());
+                (docs.is_some(), shared)
+            })
+            .collect();
+        if self.docs(item).is_some() {
+            let documented = item.overloads.iter().zip(&said).filter(|(_, said)| said.0);
+            let mut out = vec![(all(), Some(item))];
+            out.extend(documented.map(|(one, _)| (vec![one], Some(one))));
+            return out;
+        }
+        let mut documented = item.overloads.iter().zip(&said).filter(|(_, said)| said.0);
+        match (documented.next(), documented.next()) {
+            (None, _) => return vec![(all(), None)],
+            (Some((one, (_, true))), None) => return vec![(all(), Some(one))],
+            _ => {}
+        }
+        let mut out: Vec<(Vec<&Item>, Option<&Item>)> = Vec::new();
+        // Whether one without a comment may join the last ones.
+        let mut open = false;
+        for (one, &(says, shared)) in item.overloads.iter().zip(&said) {
+            match out.last_mut() {
+                Some((signatures, _)) if open && !says => signatures.push(one),
+                Some((signatures, documented)) if documented.is_none() && shared => {
+                    signatures.push(one);
+                    *documented = Some(one);
+                    open = true;
+                }
+                _ => {
+                    out.push((vec![one], says.then_some(one)));
+                    open = !says || shared;
+                }
+            }
+        }
+        out
+    }
+
+    /// The signatures of `items`, below each other.
+    fn signature(&self, items: &[&Item]) -> Node {
+        let signatures: Vec<String> = items.iter().map(|i| self.language.signature(i)).collect();
         Node::CodeBlock(CodeBlock {
             span: None,
             language: Some(self.language.code_language().to_owned()),
             info: None,
-            value: self.language.signature(item),
+            value: signatures.join("\n"),
         })
     }
 
@@ -1027,6 +1099,15 @@ fn locate(nodes: &mut [Node], text: &str, origin: Option<&Origin>) {
         });
         if let Some(children) = node.children_mut() {
             locate(children, text, origin);
+        }
+    }
+}
+
+fn drop_spans(nodes: &mut [Node]) {
+    for node in nodes {
+        *node.span_mut() = None;
+        if let Some(children) = node.children_mut() {
+            drop_spans(children);
         }
     }
 }

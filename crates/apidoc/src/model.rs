@@ -392,10 +392,13 @@ pub struct Item {
     /// markup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<String>,
-    /// The doc comments of its other overloads, when `docs` is only one's.
-    /// They are not shown; their group tags count as its own.
+    /// The overloads of a callable, in source order, each with what is its
+    /// own: the signature, the doc comment and where that comes from,
+    /// groups, deprecation and place. Then `signature` is not shown, and
+    /// `docs`, if there are any, introduce them all. Their kind and path
+    /// are this item's, whatever they say. See [`Item::add_overload`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub overload_docs: Vec<String>,
+    pub overloads: Vec<Item>,
     /// The groups the source puts it in by other than its doc comments'
     /// tags, such as the lines around it (Doxygen's `@{` and `@}`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -450,7 +453,7 @@ impl Item {
             bases: Vec::new(),
             visibility: Visibility::Public,
             docs: None,
-            overload_docs: Vec::new(),
+            overloads: Vec::new(),
             groups: Vec::new(),
             deprecated: None,
             sections: Vec::new(),
@@ -463,12 +466,34 @@ impl Item {
         }
     }
 
-    /// Keeps the doc comments of `other`, an overload of this item that is
-    /// not documented on its own, for their group tags, and its groups.
-    pub fn add_overload_docs(&mut self, other: Item) {
-        self.overload_docs.extend(other.docs);
-        self.overload_docs.extend(other.overload_docs);
-        self.groups.extend(other.groups);
+    /// Makes `other` one more overload of this item, which becomes the
+    /// first one itself if it has none yet.
+    pub fn add_overload(&mut self, other: Item) {
+        if self.overloads.is_empty() {
+            let first = Item {
+                signature: self.signature.take(),
+                docs: self.docs.take(),
+                docs_map: std::mem::take(&mut self.docs_map),
+                docs_nodes: std::mem::take(&mut self.docs_nodes),
+                groups: std::mem::take(&mut self.groups),
+                deprecated: self.deprecated.take(),
+                sections: std::mem::take(&mut self.sections),
+                location: self.location.clone(),
+                visibility: self.visibility,
+                ..Item::new(self.kind.clone(), self.path.clone())
+            };
+            self.overloads.push(first);
+        }
+        if other.overloads.is_empty() {
+            self.overloads.push(other);
+        } else {
+            self.overloads.extend(other.overloads);
+        }
+    }
+
+    /// What has a doc comment of its own: the item, then its overloads.
+    pub fn declarations(&self) -> impl Iterator<Item = &Item> {
+        std::iter::once(self).chain(&self.overloads)
     }
 
     /// Its own name: the last part of its path.
@@ -624,6 +649,26 @@ mod tests {
         let other: ItemKind =
             serde_json::from_value(serde_json::json!({"other": "decorator"})).unwrap();
         assert_eq!(other.label(), "decorator");
+    }
+
+    #[test]
+    fn overloads_are_added() {
+        let one = |docs: &str| Item {
+            docs: Some(docs.to_owned()),
+            signature: Some(Signature::default()),
+            ..Item::new(ItemKind::Function, path("m.f"))
+        };
+        let mut item = one("One.");
+        item.add_overload(one("Two."));
+        let mut more = one("Three.");
+        more.add_overload(one("Four."));
+        item.add_overload(more);
+        assert!(item.docs.is_none() && item.signature.is_none());
+        let docs: Vec<_> = item
+            .declarations()
+            .filter_map(|i| i.docs.as_deref())
+            .collect();
+        assert_eq!(docs, ["One.", "Two.", "Three.", "Four."]);
     }
 
     #[test]

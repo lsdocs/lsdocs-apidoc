@@ -10,6 +10,7 @@ mod doc_syntax;
 mod exports;
 mod extraction;
 mod groups;
+mod overloads;
 mod pages;
 mod pages_layout;
 mod pages_templates;
