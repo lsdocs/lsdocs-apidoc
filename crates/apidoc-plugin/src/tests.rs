@@ -1126,10 +1126,15 @@ fn origin_paths_use_forward_slashes() {
         "C:/proj/src/pkg/__init__.py"
     );
     assert_eq!(origin_path(Some("/proj/"), "src/a.rs"), "/proj/src/a.rs");
-    assert_eq!(
-        origin_path(Some("C:\\proj\\"), "src/a.rs"),
-        "C:\\proj/src/a.rs"
-    );
+    // Elsewhere, a `\` may be part of a name.
+    if cfg!(windows) {
+        assert_eq!(
+            origin_path(Some("C:\\proj\\"), "src\\a.rs"),
+            "C:/proj/src/a.rs"
+        );
+    } else {
+        assert_eq!(origin_path(Some("/proj"), "a\\b.rs"), "/proj/a\\b.rs");
+    }
     assert_eq!(origin_path(Some("/proj"), "/abs/a.rs"), "/abs/a.rs");
     assert_eq!(origin_path(None, "src/a.rs"), "src/a.rs");
 }

@@ -294,6 +294,7 @@ pub(crate) async fn expand_page<L: Language>(
         diagnostics: Vec::new(),
     };
     document.children = walk.nodes(children, Vec::new()).await;
+    document.sources = renderer.sources();
     diagnostics.append(&mut walk.diagnostics);
     diagnostics.extend(renderer.take_diagnostics());
     walk.placed
@@ -319,9 +320,12 @@ struct Expansion<'a, L: Language> {
 
 impl<L: Language> Expansion<'_, L> {
     /// Reports `diagnostic`, on the page or in a doc comment, `written`
-    /// there.
+    /// there: one being placed, or, for what another domain or an earlier
+    /// pass placed, one its span is in.
     fn report(&mut self, written: Option<&Written>, diagnostic: Diagnostic) {
-        self.diagnostics.extend(match written {
+        let in_docs =
+            !self.showing.is_empty() || diagnostic.span.is_some_and(|s| s.source.is_some());
+        self.diagnostics.extend(match written.filter(|_| in_docs) {
             Some(written) => written.locate(diagnostic),
             None => Some(diagnostic),
         });
@@ -337,8 +341,6 @@ impl<L: Language> Expansion<'_, L> {
             let language = self.language;
             let domain = language.domain();
             let mut inner = scope.clone();
-            // Inside a placed block, spans are in the items' files.
-            let in_docs = !self.showing.is_empty();
             let mut problems = Vec::new();
             let nodes = expand(
                 language,
@@ -350,7 +352,7 @@ impl<L: Language> Expansion<'_, L> {
                 &mut problems,
             );
             for (written, problem) in problems {
-                self.report(written.as_ref().filter(|_| in_docs), problem);
+                self.report(written.as_ref(), problem);
             }
             let mut autos = Vec::new();
             collect_autos(domain, &nodes, &mut autos);
@@ -384,7 +386,7 @@ impl<L: Language> Expansion<'_, L> {
                             },
                         };
                         self.report(
-                            written.as_ref().filter(|_| in_docs),
+                            written.as_ref(),
                             warning(span, format!("{domain}:auto-{construct}: {what}")),
                         );
                         rendered.push(Vec::new());
@@ -398,7 +400,7 @@ impl<L: Language> Expansion<'_, L> {
                     blocks = renderer
                         .group_summary(&items, page, state, &self.parsed)
                         .await;
-                    set_spans(&mut blocks, span);
+                    fill_spans(&mut blocks, span);
                 }
                 for item in items {
                     // Placed inside its own doc comment: not shown again.
@@ -437,7 +439,7 @@ impl<L: Language> Expansion<'_, L> {
                     self.showing
                         .extend(shown.iter().map(|i| anchors.of(domain, i)));
                     let mut expanded = self.nodes(vec![block], item.path.clone()).await;
-                    set_spans(&mut expanded, span);
+                    fill_spans(&mut expanded, span);
                     self.showing.truncate(depth);
                     blocks.extend(expanded);
                 }
@@ -449,13 +451,15 @@ impl<L: Language> Expansion<'_, L> {
     }
 }
 
-/// Gives `nodes` and all below them the span of the directive that placed
-/// them: a doc comment's are in another file.
-pub(crate) fn set_spans(nodes: &mut [Node], span: Option<Span>) {
+/// Gives those of `nodes` and all below them that have no span that of the
+/// node they are in, or else `span`, that of the directive that placed
+/// them.
+fn fill_spans(nodes: &mut [Node], span: Option<Span>) {
     for node in nodes {
-        *node.span_mut() = span;
+        let own = node.span().or(span);
+        *node.span_mut() = own;
         if let Some(children) = node.children_mut() {
-            set_spans(children, span);
+            fill_spans(children, own);
         }
     }
 }

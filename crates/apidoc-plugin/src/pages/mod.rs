@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lsdocs_plugin_sdk::doctree::Node;
+use lsdocs_plugin_sdk::fragment::pin_spans;
 use lsdocs_plugin_sdk::hooks::{ProjectOutput, RunProject};
 use lsdocs_plugin_sdk::protocol::{HostParseParams, ParseResult};
 use lsdocs_plugin_sdk::{Context, PluginError, PluginResult};
@@ -20,7 +21,7 @@ use crate::pages::layout::{Page, lay_out};
 use crate::pages::model::Model;
 use crate::pages::settings::{Markup, PageSettings};
 use crate::pages::templates::{Project, Templates};
-use crate::{Family, Language, domain, extract_error, prepare, read_options};
+use crate::{Family, Language, extract_error, prepare, read_options};
 
 /// How many pages are parsed at a time.
 const AT_ONCE: usize = 16;
@@ -289,7 +290,7 @@ async fn parse(
         }
         let mut document = result.document;
         // No file has the text its nodes are in.
-        domain::set_spans(&mut document.children, None);
+        pin_spans(&mut document.children, None);
         document
             .metadata
             .insert("generated".to_owned(), Value::Bool(true));
