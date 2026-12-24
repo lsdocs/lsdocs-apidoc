@@ -783,7 +783,7 @@ fn declares_hooks() {
                 "id": "collect",
                 "scope": "document",
                 "stage": "generate",
-                "priority": 300,
+                "priority": 700,
                 "reads": reading,
                 "writes": [described, placed]
             },
@@ -791,6 +791,7 @@ fn declares_hooks() {
                 "id": "generate",
                 "scope": "project",
                 "stage": "generate",
+                "priority": 800,
                 "reads": [described, placed],
                 "writes": [index, link_targets, link_roles]
             },

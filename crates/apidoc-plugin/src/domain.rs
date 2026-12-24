@@ -292,6 +292,17 @@ struct Expansion<'a, L: Language> {
 }
 
 impl<L: Language> Expansion<'_, L> {
+    /// Reports `diagnostic`, on the page or in the doc comment of the item
+    /// `within`.
+    fn report(&mut self, within: Option<&Key>, diagnostic: Diagnostic) {
+        let item =
+            within.and_then(|(domain, path)| self.state.items.0.at(domain, path).next_back());
+        self.diagnostics.push(match item {
+            Some(item) => self.renderer.in_file(item, diagnostic),
+            None => diagnostic,
+        });
+    }
+
     /// `nodes`, in `scope`, expanded.
     fn nodes(
         &mut self,
@@ -302,6 +313,9 @@ impl<L: Language> Expansion<'_, L> {
             let language = self.language;
             let domain = language.domain();
             let mut inner = scope.clone();
+            // Inside a placed block, spans are in the items' files.
+            let in_docs = !self.showing.is_empty();
+            let mut problems = Vec::new();
             let nodes = expand(
                 language,
                 &self.vocabulary,
@@ -309,8 +323,11 @@ impl<L: Language> Expansion<'_, L> {
                 &mut inner,
                 &scope,
                 &[],
-                &mut self.diagnostics,
+                &mut problems,
             );
+            for (key, problem) in problems {
+                self.report(key.as_ref().filter(|_| in_docs), problem);
+            }
             let mut autos = Vec::new();
             collect_autos(domain, &nodes, &mut autos);
             let mut rendered = Vec::new();
@@ -340,8 +357,10 @@ impl<L: Language> Expansion<'_, L> {
                                 None => format!("no item in group `{name}`"),
                             },
                         };
-                        self.diagnostics
-                            .push(warning(span, format!("{domain}:auto-{construct}: {what}")));
+                        self.report(
+                            inside.last().filter(|_| in_docs),
+                            warning(span, format!("{domain}:auto-{construct}: {what}")),
+                        );
                         rendered.push(Vec::new());
                         continue;
                     }
@@ -375,14 +394,8 @@ impl<L: Language> Expansion<'_, L> {
                     );
                     let depth = self.showing.len();
                     self.showing.extend(shown.iter().map(|i| i.path.clone()));
-                    let from = self.diagnostics.len();
                     let mut expanded = self.nodes(vec![block], item.path.clone()).await;
                     set_spans(&mut expanded, span);
-                    // Spans of directives in a doc comment are its
-                    // text's, not the page's.
-                    for d in &mut self.diagnostics[from..] {
-                        d.span = None;
-                    }
                     self.showing.truncate(depth);
                     blocks.extend(expanded);
                 }
@@ -395,7 +408,7 @@ impl<L: Language> Expansion<'_, L> {
 }
 
 /// Gives `nodes` and all below them the span of the directive that placed
-/// them: a doc comment's own offsets mean nothing on the page.
+/// them: a doc comment's are in another file.
 fn set_spans(nodes: &mut [Node], span: Option<Span>) {
     for node in nodes {
         *node.span_mut() = span;
@@ -519,7 +532,8 @@ fn of_domain(c: &Custom, domain: &str) -> bool {
 
 /// Object and module directives to their nodes; `auto` to placeholders
 /// holding what they place. `inside` is the placed items `nodes` are in,
-/// outermost first, each with whether a group placed it.
+/// outermost first, each with whether a group placed it; each diagnostic
+/// comes with the innermost.
 fn expand(
     language: &impl Language,
     vocabulary: &Vocabulary,
@@ -527,7 +541,7 @@ fn expand(
     scope: &mut Vec<String>,
     enclosing: &[String],
     inside: &[(Key, bool)],
-    diagnostics: &mut Vec<Diagnostic>,
+    diagnostics: &mut Vec<(Option<Key>, Diagnostic)>,
 ) -> Vec<Node> {
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
@@ -630,10 +644,11 @@ fn expand(
             Some(Directive::Describe(construct)) => {
                 let outer = object_scope(c, scope);
                 let Some(item) = language.describe(&construct, argument(c), &outer) else {
-                    diagnostics.push(warning(
+                    let problem = warning(
                         c.span,
                         format!("{}: cannot read the signature {:?}", c.name, argument(c)),
-                    ));
+                    );
+                    diagnostics.push((inside.last().map(|(key, _)| key.clone()), problem));
                     continue;
                 };
                 let mut children = Vec::new();
@@ -1098,13 +1113,30 @@ fn title_is_code(shown: &str) -> bool {
     !shown.contains(' ')
 }
 
+/// Where the target of `text <target`, its last `>` removed, opens: at the
+/// `<` that pairs with it, so the target may have arguments (`Map<K, V>`),
+/// or for one with an unpaired sign (`operator<`) at the last after a space.
+fn target_start(text: &str) -> Option<usize> {
+    let opens = |i: usize| i > 0 && text[..i].ends_with(char::is_whitespace);
+    let mut depth = 1;
+    let paired = text.char_indices().rev().find_map(|(i, c)| {
+        match c {
+            '<' => depth -= 1,
+            '>' if !text[..i].ends_with('-') => depth += 1,
+            _ => {}
+        }
+        (depth == 0).then_some(i)
+    });
+    paired
+        .filter(|i| opens(*i))
+        .or_else(|| text.rmatch_indices('<').map(|(i, _)| i).find(|i| opens(*i)))
+}
+
 /// `text <target>`: the text (if any) and the target.
 fn split_title(text: &str) -> (Option<String>, String) {
     let text = text.trim();
     if let Some(rest) = text.strip_suffix('>')
-        && let Some(i) = rest.rfind('<')
-        && i > 0
-        && rest[..i].ends_with(char::is_whitespace)
+        && let Some(i) = target_start(rest)
     {
         return (
             Some(rest[..i].trim().to_owned()),
@@ -1112,4 +1144,22 @@ fn split_title(text: &str) -> (Option<String>, String) {
         );
     }
     (None, text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_title;
+
+    #[test]
+    fn titled_target_with_arguments() {
+        let split = |raw| split_title(raw).1;
+        assert_eq!(split("the one <Hook<Rewrite>::run>"), "Hook<Rewrite>::run");
+        assert_eq!(split("the one <Map<K, Vec<V>>>"), "Map<K, Vec<V>>");
+        assert_eq!(split("a <b> c <d.e>"), "d.e");
+        assert_eq!(split("less <operator<>"), "operator<");
+        assert_eq!(split("shift <operator>>>"), "operator>>");
+        assert_eq!(split("member <operator->>"), "operator->");
+        assert_eq!(split("Hook<Rewrite>"), "Hook<Rewrite>");
+        assert_eq!(split("Hook<Rewrite>::run"), "Hook<Rewrite>::run");
+    }
 }

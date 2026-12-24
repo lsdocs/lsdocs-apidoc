@@ -33,15 +33,16 @@ documentation (https://lsdocs.github.io, "API documentation").
   plugin's `generate`, so a role may name an item another language plugin
   documents, and before transform-links and ext-ref, which read the links
   and pending references it writes.
-- `collect` (priority 300) and `generate` (500) run in the `generate`
-  stage: `collect` sees a page as parsed, so an object directive another
-  plugin would remove later (inside a false sphinx `only`, say) is still
-  indexed. Every `collect` runs before any `generate`, so object
-  directives in pages other plugins generate are not indexed, nor expanded
-  in a page generated after `place` (a late page).
-- Every node a placed doc comment brings has the span of the directive
-  that placed it, so another plugin's warning about one points there, not
-  into the source file (#46).
+- `collect` (priority 700) and `generate` (800) run late in the `generate`
+  stage, after the hooks that generate pages (500) and those that expand
+  or remove content (600), so object and auto directives in generated
+  pages count, and those removed by then do not. Those in a page generated
+  in a later stage (a late page) are not indexed, nor expanded after
+  `place`.
+- A warning about a directive or reference in a placed doc comment points
+  into the source file. Every node the doc comment brings to the page has
+  the span of the directive that placed it, so another plugin's warning
+  about one points there.
 - Directives of one language plugin inside a doc comment another one
   places are not indexed, and are expanded only if their plugin is
   configured after the other.

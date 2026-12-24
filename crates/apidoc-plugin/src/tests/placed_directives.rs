@@ -116,8 +116,84 @@ async fn nested_auto_on_a_second_placing_page_has_docs() {
     assert!(text.contains("Helps."), "{text}");
 }
 
+/// `source`, the file `src/pkg.fk`, whose lines from the second are the doc
+/// comment of `pkg` after `# `.
+fn pkg_in(source: &str) -> Value {
+    let mut at = Vec::new();
+    let mut docs = Vec::new();
+    let mut start = 0;
+    for line in source.split_inclusive('\n') {
+        if let Some(text) = line.strip_prefix("# ") {
+            docs.push(text.trim_end_matches('\n'));
+            at.push(u32::try_from(start + 2).unwrap());
+        }
+        start += line.len();
+    }
+    let docs = docs.join("\n");
+    let mut items = pkg_with(&docs);
+    items[0]["docs_map"] = json!(lsdocs_apidoc::docs_map_of_lines(&docs, &at));
+    items[0]["location"] = json!({"file": "src/pkg.fk", "line": 1});
+    items
+}
+
+/// The warnings of `out` with `message`: their file, and the text of
+/// `source` they are at.
+fn warnings_at<'s>(
+    out: &lsdocs_plugin_sdk::testing::TestRun,
+    message: &str,
+    source: &'s str,
+) -> Vec<(String, &'s str)> {
+    out.documents
+        .iter()
+        .flat_map(|(_, d)| d)
+        .chain(&out.project_diagnostics)
+        .filter(|d| d.message.contains(message))
+        .map(|d| {
+            let span = d.span.unwrap_or_else(|| panic!("no span: {d:?}"));
+            let file = d.source.clone().unwrap_or_default();
+            (file, &source[span.start as usize..span.end as usize])
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn warning_in_a_doc_comment_has_no_page_span() {
+async fn warnings_in_a_doc_comment_point_into_its_file() {
+    let source = "fk pkg\n# The package.\n# \n# ```{fk:auto-function} nothing\n# ```\n# \n# ```{fk:function} (x)\n# ```\n# \n# ```{fk:auto-function} helper\n# ```\n";
+    let page = format!("```{{fk:auto-function}} pkg.helper\n```\n\n{PLACE_PKG}");
+    let out = build_run(&[("guide.md", &page)], json!({"items": pkg_in(source)})).await;
+    for (message, directive) in [
+        (
+            "no item named \"nothing\"",
+            "```{fk:auto-function} nothing\n# ```",
+        ),
+        ("cannot read the signature", "```{fk:function} (x)\n# ```"),
+        ("already placed on", "```{fk:auto-function} helper\n# ```"),
+    ] {
+        let found = warnings_at(&out, message, source);
+        assert_eq!(found.len(), 1, "{message}: {out:?}");
+        assert!(found[0].0.ends_with("src/pkg.fk"), "{found:?}");
+        assert_eq!(found[0].1.trim_end(), directive);
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_reference_in_a_doc_comment_points_into_its_file() {
+    let source = "fk pkg\n# See {fk:func}`run` here.\n";
+    let mut items = pkg_in(source);
+    items[0]["members"] = json!([
+        {"kind": "class", "path": ["pkg", "A"], "members": [{"kind": "method", "path": ["pkg", "A", "run"]}]},
+        {"kind": "class", "path": ["pkg", "B"], "members": [{"kind": "method", "path": ["pkg", "B", "run"]}]},
+    ]);
+    let page = "```{fk:auto-module} pkg\n```\n";
+    let out = build_run(&[("guide.md", page)], json!({"items": items})).await;
+    let found = warnings_at(&out, "more than one target", source);
+    assert_eq!(found.len(), 1, "{out:?}");
+    assert!(found[0].0.ends_with("src/pkg.fk"), "{found:?}");
+    assert_eq!(found[0].1, "{fk:func}`run`");
+}
+
+#[tokio::test]
+async fn warning_in_an_unlocated_doc_comment_has_no_span() {
     let docs = "The package.\n\n```{fk:auto-function} nothing\n```\n";
     let out = build_run(&[("guide.md", PLACE_PKG)], json!({"items": pkg_with(docs)})).await;
     let (_, diagnostics) = &out.documents[0];
@@ -126,7 +202,7 @@ async fn warning_in_a_doc_comment_has_no_page_span() {
         .filter(|d| d.message.contains("no item named"))
         .collect();
     assert_eq!(miss.len(), 1, "{diagnostics:?}");
-    assert_eq!(miss[0].span, None);
+    assert_eq!((miss[0].span, &miss[0].source), (None, &None));
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ use lsdocs_plugin_sdk::doctree::{
     Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Emphasis,
     InlineCode, Link, LinkTarget, Node, Paragraph, Role, Span, Strong, text,
 };
+use lsdocs_plugin_sdk::fragment::map_offset;
 use lsdocs_plugin_sdk::protocol::{
     Diagnostic, Fragment, FragmentContext, HostParseParams, Origin, OriginSpan, Severity,
 };
@@ -232,7 +233,7 @@ impl<'a, L: Language> Renderer<'a, L> {
         docs: &Docs,
         piece: &str,
     ) -> Option<Origin> {
-        let location = item.location.as_ref()?;
+        let source = self.file(item)?;
         // Sections may stand between the body's parts.
         let whole = [piece.to_owned()];
         let parts = if docs.body_parts.is_empty() || piece != docs.body {
@@ -254,7 +255,6 @@ impl<'a, L: Language> Renderer<'a, L> {
             // A blank line joins the parts.
             at += u32::try_from(part.len() + 2).ok()?;
         }
-        let source = origin_path(self.ctx.project().root.as_deref(), &location.file);
         Some(Origin {
             source,
             offset: 0,
@@ -262,7 +262,26 @@ impl<'a, L: Language> Renderer<'a, L> {
         })
     }
 
-    /// Parses the doc comment pieces of `items`, as part of `page`.
+    /// `diagnostic`, about a node of `item`'s doc comment, in the item's
+    /// file if it has a span: that is where the node is written.
+    pub fn in_file(&self, item: &Item, mut diagnostic: Diagnostic) -> Diagnostic {
+        if diagnostic.span.is_some() {
+            diagnostic.source = self.file(item);
+        }
+        diagnostic
+    }
+
+    /// The path of `item`'s file, as an origin names it.
+    pub fn file(&self, item: &Item) -> Option<String> {
+        let location = item.location.as_ref()?;
+        Some(origin_path(
+            self.ctx.project().root.as_deref(),
+            &location.file,
+        ))
+    }
+
+    /// Parses the doc comment pieces of `items`, as part of `page`. The
+    /// spans of their nodes are in the items' files, where known.
     /// Pieces already in `known` are not parsed again.
     pub async fn parse_docs(&self, items: &[&Item], page: &str, known: &Parsed) -> Parsed {
         let mut pieces_of = Vec::new();
@@ -283,7 +302,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             if text.trim().is_empty() || parsed.contains_key(&key) || known.contains_key(&key) {
                 continue;
             }
-            let has_origin = origin.is_some();
+            let from = origin.clone();
             let params = HostParseParams {
                 extension: syntax.format.clone(),
                 source: page.to_owned(),
@@ -298,7 +317,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             let nodes = match self.ctx.host_parse(params).await {
                 Ok(result) => {
                     for d in result.diagnostics {
-                        if has_origin {
+                        if from.is_some() {
                             // Spans and source point into the doc comment.
                             self.push(located(d));
                         } else if !d.lint {
@@ -308,6 +327,7 @@ impl<'a, L: Language> Renderer<'a, L> {
                     }
                     let mut nodes = result.document.children;
                     self.code_blocks(&mut nodes);
+                    locate(&mut nodes, &text, from.as_ref());
                     nodes
                 }
                 Err(e) => {
@@ -584,7 +604,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             &mut problems,
         );
         for problem in problems {
-            self.push(problem);
+            self.push(self.in_file(item, problem));
         }
         out
     }
@@ -890,6 +910,22 @@ pub(crate) fn located(mut d: Diagnostic) -> Diagnostic {
         d.severity = Severity::Warning;
     }
     d
+}
+
+/// Gives `nodes`, parsed from `text`, their spans in the file `origin` says
+/// it comes from; none where that is not known.
+fn locate(nodes: &mut [Node], text: &str, origin: Option<&Origin>) {
+    for node in nodes {
+        let span = node.span_mut();
+        *span = span.zip(origin).and_then(|(span, origin)| {
+            let start = map_offset(text, &origin.spans, span.start, false)?;
+            let end = map_offset(text, &origin.spans, span.end, true)?;
+            Some(Span::new(start, end.max(start)))
+        });
+        if let Some(children) = node.children_mut() {
+            locate(children, text, origin);
+        }
+    }
 }
 
 /// The pieces of a doc comment that are markup to parse.
