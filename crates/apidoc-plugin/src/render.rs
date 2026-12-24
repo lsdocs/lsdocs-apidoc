@@ -193,18 +193,22 @@ impl<'a, L: Language> Renderer<'a, L> {
     /// The syntax `item`'s doc comment is read in: its file's, or the
     /// preset's.
     pub fn syntax_of(&self, item: &Item) -> Cow<'_, FileSyntax> {
-        let of_file = item
-            .location
+        let of_file = self.syntax_of_file(item);
+        match self.preset {
+            Some(preset) => Cow::Owned(of_file.with_preset(preset)),
+            None => Cow::Borrowed(of_file),
+        }
+    }
+
+    /// The syntax the settings give `item`'s file.
+    fn syntax_of_file(&self, item: &Item) -> &FileSyntax {
+        item.location
             .as_ref()
             .and_then(|l| {
                 self.files
                     .get(&file_key(self.ctx.project().root.as_deref(), &l.file))
             })
-            .unwrap_or(&self.fallback);
-        match self.preset {
-            Some(preset) => Cow::Owned(of_file.with_preset(preset)),
-            None => Cow::Borrowed(of_file),
-        }
+            .unwrap_or(&self.fallback)
     }
 
     /// The groups `item`'s doc comments (its overloads' included) tag it
@@ -232,10 +236,17 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 
     /// `docs`, a doc comment of `item`, without its group tags, and their
-    /// groups.
+    /// groups: those the settings read. What a preset reads as a tag too
+    /// is not shown, but names no group.
     fn without_tags(&self, item: &Item, docs: &str) -> (String, Vec<String>) {
-        let syntax = self.syntax_of(item);
-        docstring::take_groups(docs, syntax.style, has_fences(&syntax))
+        let take = |docs: &str, syntax: &FileSyntax| {
+            docstring::take_groups(docs, syntax.style, has_fences(syntax))
+        };
+        let (docs, groups) = take(docs, self.syntax_of_file(item));
+        match self.preset {
+            Some(_) => (take(&docs, &self.syntax_of(item)).0, groups),
+            None => (docs, groups),
+        }
     }
 
     /// What `item`'s doc comment and its extractor say; `None` for
@@ -465,7 +476,7 @@ impl<'a, L: Language> Renderer<'a, L> {
         children.extend(self.reexport(item, page, state));
         children.extend(summary);
         if members {
-            for member in state.listing().listed(item, domain) {
+            for member in state.listing(self.preset).listed(item, domain) {
                 let shown = Block {
                     members,
                     grouped,

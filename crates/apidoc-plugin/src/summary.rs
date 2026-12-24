@@ -28,18 +28,23 @@ impl<L: Language> Renderer<'_, L> {
         parsed: &Parsed,
     ) -> Vec<Node> {
         let domain = self.language.domain();
-        let rows = item.members.iter().map(|member| {
-            // A re-export that is a name of an item is that item.
-            let of = state
-                .names
-                .0
-                .stands_for(domain, &member.path)
-                .and_then(|of| state.item(domain, of));
-            Row {
-                name: self.name_in(&member.path, &item.path),
-                item: of.unwrap_or(member),
-                about: Vec::new(),
+        let rows = item.members.iter().flat_map(|member| {
+            // A re-export that is a name of an item is that item, or those
+            // of one name.
+            let of = state.names.0.stands_for(domain, &member.path);
+            let mut items: Vec<&Item> = of
+                .into_iter()
+                .flat_map(|of| state.items.0.at(domain, of))
+                .collect();
+            if items.is_empty() {
+                items.push(member);
             }
+            let name = self.name_in(&member.path, &item.path);
+            items.into_iter().map(move |item| Row {
+                name: name.clone(),
+                item,
+                about: Vec::new(),
+            })
         });
         self.tables(rows.collect(), page, state, parsed).await
     }
@@ -137,19 +142,22 @@ impl<L: Language> Renderer<'_, L> {
 
     /// The name of `row`'s item, a link if a page has it.
     fn name(&self, row: &Row<'_>, page: &str, state: &State) -> Node {
-        let parentheses = if row.item.kind.links_with_parentheses() {
-            "()"
-        } else {
-            ""
-        };
+        let (domain, item) = (self.language.domain(), row.item);
+        // `operator()` has its own.
+        let called = item.kind.links_with_parentheses() && !row.name.ends_with(')');
+        let parentheses = if called { "()" } else { "" };
         let name = code(&format!("{}{parentheses}", row.name));
-        let mut entries = state
-            .index
-            .0
-            .at(self.language.domain(), &row.item.path)
-            .peekable();
-        let first = entries.peek().copied();
-        match entries.find(|e| e.kind == row.item.kind).or(first) {
+        let entries = || state.index.0.at(domain, &item.path);
+        // One of another kind may be this item, described by hand, unless
+        // it is another item of the name.
+        let by_hand = |kind: &ItemKind| {
+            let mut same_name = state.items.0.at(domain, &item.path);
+            kind.is_module() == item.kind.is_module() && !same_name.any(|i| i.kind == *kind)
+        };
+        let entry = entries()
+            .find(|e| e.kind == item.kind)
+            .or_else(|| entries().find(|e| by_hand(&e.kind)));
+        match entry {
             Some(entry) => link(page, &entry.page, Some(&entry.anchor), vec![name]),
             None => name,
         }
@@ -180,6 +188,7 @@ impl<L: Language> Renderer<'_, L> {
         };
         drop_ids(&mut nodes);
         self.resolve(&mut nodes, item, page, &state.index.0);
+        unresolved_as_text(&mut nodes);
         nodes
     }
 }
@@ -210,17 +219,35 @@ fn drop_ids(nodes: &mut Vec<Node>) {
     }
 }
 
+/// Leaves what references not resolved show in their place: whether
+/// anything else has their target is found, and reported, where the item
+/// is documented.
+fn unresolved_as_text(nodes: &mut Vec<Node>) {
+    let taken = std::mem::take(nodes);
+    for mut node in taken {
+        if let Node::PendingReference(reference) = node {
+            nodes.extend(reference.children);
+            continue;
+        }
+        if let Some(children) = node.children_mut() {
+            unresolved_as_text(children);
+        }
+        nodes.push(node);
+    }
+}
+
 /// What `item` is, in words: its construct, or the generic one of its kind.
 fn construct_label(vocabulary: &Vocabulary, item: &Item) -> String {
     let generic = |kind: &ItemKind| {
         let of_kind = vocabulary.constructs.iter().find(|c| c.kind == *kind);
         of_kind.map(|c| c.name.clone())
     };
-    item.construct
-        .clone()
-        .or_else(|| generic(&item.kind))
-        .unwrap_or_else(|| item.kind.label().to_owned())
-        .replace('-', " ")
+    match item.construct.clone().or_else(|| generic(&item.kind)) {
+        Some(construct) => construct.replace('-', " "),
+        // A language without a word of its own for them.
+        None if item.kind == ItemKind::Variant => "enum member".to_owned(),
+        None => item.kind.label().to_owned(),
+    }
 }
 
 /// `label` as a title for many of them: `Type aliases`.

@@ -42,8 +42,9 @@ impl<V> From<ByItem<V>> for Vec<(Key, V)> {
 }
 
 /// The members each item's own doc comment places: its list of members
-/// leaves them out.
-pub(crate) type LaidOut = ByItem<Vec<Vec<String>>>;
+/// leaves them out. For each preset the comment is read with, since what
+/// is a directive in one markup is text in another.
+pub(crate) type LaidOut = ByItem<Vec<(Option<DocStyle>, Vec<Vec<String>>)>>;
 
 /// The showing of an item links go to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +67,8 @@ pub(crate) struct Listing<'s, 'l> {
     pub items: &'s Items,
     pub names: &'s Names,
     pub laid_out: &'l LaidOut,
+    /// The preset the doc comments are read with.
+    pub preset: Option<DocStyle>,
     /// The re-exports whose items are shown in their place.
     pub in_place: &'l ByItem<()>,
 }
@@ -82,6 +85,8 @@ impl<'s> Listing<'s, '_> {
             .get(&key(&item.path))
             .into_iter()
             .flatten()
+            .filter(|(preset, _)| *preset == self.preset)
+            .flat_map(|(_, members)| members)
             .map(Vec::as_slice)
             .collect();
         let mut listed = Vec::new();
@@ -159,7 +164,7 @@ pub(crate) fn resolve<'s>(
         let whole = LaidOut::default();
         let listing = Listing {
             laid_out: &whole,
-            ..state.listing()
+            ..state.listing(placement.preset.0)
         };
         items
             .iter()

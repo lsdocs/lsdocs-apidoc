@@ -395,10 +395,11 @@ impl<L: Language> Expansion<'_, L> {
                         continue;
                     }
                     self.placed = true;
-                    let shown = self
-                        .state
-                        .listing()
-                        .placed_items(item, domain, placement.members);
+                    let shown = self.state.listing(placement.preset.0).placed_items(
+                        item,
+                        domain,
+                        placement.members,
+                    );
                     let more = renderer.parse_docs(&shown, self.page, &self.parsed).await;
                     self.parsed.extend(more);
                     let summary = if placement.summary && !placement.group {

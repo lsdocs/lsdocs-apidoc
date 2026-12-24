@@ -28,8 +28,8 @@
 //!   settings say, and in the markup that style is written in: `sphinx`
 //!   in reStructuredText, `doxygen` and `jsdoc` in Markdown, the others in
 //!   the one set. The directives in those doc comments take it on, unless
-//!   they set their own. What is read before any directive, the group tags
-//!   and `\copydoc`, goes by the settings;
+//!   they set their own. What is read before any directive, the groups
+//!   tags name and `\copydoc`, goes by the settings;
 //! - **groups items**: `.. <domain>:auto-group:: name` places every item
 //!   of the domain in a group, in the order they were extracted, and in a
 //!   doc comment those among the members of its item. A doc comment tags
@@ -428,12 +428,13 @@ impl State {
         }
     }
 
-    /// What an auto directive shows.
-    pub fn listing(&self) -> showing::Listing<'_, '_> {
+    /// What an auto directive shows, doc comments read with `preset`.
+    pub fn listing(&self, preset: Option<DocStyle>) -> showing::Listing<'_, '_> {
         showing::Listing {
             items: &self.items.0,
             names: &self.names.0,
             laid_out: &self.laid_out.0,
+            preset,
             in_place: &self.in_place.0,
         }
     }
@@ -1360,6 +1361,9 @@ impl<F: Family> RunProject for Generate<F> {
                         .collect();
                     // What the doc comment describes and places, in the
                     // scope of its item, for every domain of the family.
+                    let read_before = laid_out.0.get(&key).is_some_and(|readings| {
+                        readings.iter().any(|(p, _)| *p == placement.preset.0)
+                    });
                     for language in languages {
                         let (described, mut placed) = domain::found_in(language, &nodes, &one.path);
                         for p in &mut placed {
@@ -1381,7 +1385,7 @@ impl<F: Family> RunProject for Generate<F> {
                             });
                         }
                         // The members it places are not listed after it.
-                        if language.domain() == domain && !laid_out.0.contains_key(&key) {
+                        if language.domain() == domain && !read_before {
                             // By what they place: a re-export its item.
                             let direct: BTreeMap<&[String], &[String]> = one
                                 .members
@@ -1399,7 +1403,8 @@ impl<F: Family> RunProject for Generate<F> {
                                 .map(|path| path.to_vec())
                                 .collect();
                             if !members.is_empty() {
-                                laid_out.0.insert(key.clone(), members);
+                                let of_item = laid_out.0.entry(key.clone()).or_default();
+                                of_item.push((placement.preset.0, members));
                             }
                         }
                         // Shown before, so was all it places.
@@ -1422,6 +1427,7 @@ impl<F: Family> RunProject for Generate<F> {
                             items: &state.items.0,
                             names: &state.names.0,
                             laid_out: &laid_out,
+                            preset: placement.preset.0,
                             in_place: &state.in_place.0,
                         };
                         let members = listing.listed(one, &domain);

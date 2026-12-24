@@ -273,3 +273,102 @@ async fn summary_repeats_no_warnings_and_no_ids() {
     let without = build_run(&[("a.md", all), ("b.md", &without)], options).await;
     assert_eq!(count(&with), count(&without), "{with:?}");
 }
+
+/// What a doc comment places depends on how it is read: a member is in
+/// one place wherever the item is shown.
+#[tokio::test]
+async fn members_are_shown_under_every_preset() {
+    // Placed by the comment in one markup, and text in the other.
+    for docs in [
+        "C.\n\n.. fk:auto-method:: b\n",
+        "C.\n\n```{fk:auto-method} b\n```\n",
+    ] {
+        let mut options = class(docs);
+        options["doc_format"] = json!("rst");
+        let plain = "```{fk:auto-class} pkg.C\n```\n";
+        for pages in [
+            vec![("a.md", plain.to_owned()), ("b.md", CLASS.to_owned())],
+            vec![("a.md", CLASS.to_owned()), ("b.md", plain.to_owned())],
+            vec![("a.md", format!("{plain}\n{CLASS}"))],
+        ] {
+            let pages: Vec<(&str, &str)> = pages.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            let out = build(&pages, options.clone()).await;
+            for (doc, _) in &out {
+                let shown = |name: &str| {
+                    let path = json!(["pkg", "C", name]);
+                    doc.descendants()
+                        .filter(|n| {
+                            matches!(n, Node::Custom(c)
+                                if c.attrs.get("scope") == Some(&path))
+                        })
+                        .count()
+                };
+                let times = if pages.len() == 1 { 2 } else { 1 };
+                assert_eq!((shown("a"), shown("b")), (times, times), "{docs} {pages:?}");
+            }
+        }
+    }
+}
+
+/// The module `pkg.parse`, which no page has, is not the function.
+#[tokio::test]
+async fn summary_links_to_no_other_item_of_the_name() {
+    let mut options = module();
+    options["items"][0]["members"] = json!([
+        {"kind": "function", "path": ["pkg", "parse"], "docs": "Parses."},
+        {"kind": "module", "path": ["pkg", "parse"], "docs": "Parsing."},
+        {"kind": "function", "path": ["pkg", "operator()"]},
+        {"kind": {"other": "re-export"}, "path": ["pkg", "x"]},
+        {"kind": "variant", "path": ["pkg", "v"]},
+    ]);
+    let page = "```{fk:auto-module} pkg\n:with-summary:\n```\n";
+    let out = build(&[("guide.md", page)], options).await;
+    let shown = block(&out[0].0, "fk.pkg").children();
+    assert_eq!(
+        summary(shown),
+        [
+            "Functions:",
+            "parse() | Parses.",
+            "operator() | ",
+            "Modules:",
+            "parse | Parsing.",
+            "Re-exports:",
+            "x | ",
+            "Enum members:",
+            "v | ",
+        ]
+    );
+    let found = links(shown);
+    assert!(found.contains(&"parse() -> #fk.pkg.parse".to_owned()));
+    assert!(
+        !found.iter().any(|l| l.starts_with("parse ->")),
+        "{found:?}"
+    );
+}
+
+/// A reference nothing has is reported where the item is documented.
+#[tokio::test]
+async fn summary_leaves_unresolved_references_as_text() {
+    let mut options = module();
+    options["items"][0]["members"][1]["members"][0]["docs"] = json!("Like {fk:func}`gone`.");
+    let page = "```{fk:auto-class} pkg.C\n:with-summary:\n```\n";
+    let out = build(&[("guide.md", page)], options).await;
+    let shown = block(&out[0].0, "fk.pkg.C").children();
+    assert_eq!(summary(shown), ["Methods:", "m() | Like gone()."]);
+    let pending = out[0].0.descendants();
+    let pending = pending.filter(|n| matches!(n, Node::PendingReference(_)));
+    assert_eq!(pending.count(), 1);
+}
+
+/// A group tag is read as the settings say, and shown under no preset.
+#[tokio::test]
+async fn group_tags_are_not_shown_under_a_preset() {
+    let page = "```{fk:auto-function} pkg.f\n:dialect-preset: doxygen\n```\n\n\
+                ```{fk:auto-group} Main\n```\n";
+    let mut options = json!({"doc_format": "rst", "doc_style": "sphinx"});
+    options["items"] = function(":group: Main\n\nF.");
+    let out = build(&[("guide.md", page)], options).await;
+    assert!(out[0].1.is_empty(), "{:?}", out[0].1);
+    let text = plain_text(block(&out[0].0, "fk.pkg.f").children());
+    assert!(text.contains("F.") && !text.contains("group"), "{text}");
+}
