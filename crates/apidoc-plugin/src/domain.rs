@@ -10,8 +10,9 @@ use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+use crate::anchors::AnchorKey;
 use crate::render::{Block, Renderer, api_item, code, link};
-use crate::showing::{self, Key, Placed, Written};
+use crate::showing::{self, Placed, Written};
 use crate::syntax::style_named;
 use crate::{
     Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, reexports, warning,
@@ -308,7 +309,7 @@ struct Expansion<'a, L: Language> {
     page: &'a str,
     /// The items whose blocks are being expanded, outermost first: one a
     /// doc comment places inside itself is not shown again.
-    showing: Vec<Vec<String>>,
+    showing: Vec<String>,
     /// Whether an item was placed.
     placed: bool,
     diagnostics: Vec<Diagnostic>,
@@ -399,10 +400,8 @@ impl<L: Language> Expansion<'_, L> {
                 }
                 for item in items {
                     // Placed inside its own doc comment: not shown again.
-                    let own = |p: &Vec<String>| *p == item.path;
-                    if self.showing.iter().any(own)
-                        || inside.iter().any(|(d, p)| d == domain && own(p))
-                    {
+                    let key = self.state.anchors.0.key(domain, item);
+                    if self.showing.contains(&key.1) || inside.contains(&key) {
                         continue;
                     }
                     self.placed = true;
@@ -432,7 +431,9 @@ impl<L: Language> Expansion<'_, L> {
                         &self.parsed,
                     );
                     let depth = self.showing.len();
-                    self.showing.extend(shown.iter().map(|i| i.path.clone()));
+                    let anchors = &self.state.anchors.0;
+                    self.showing
+                        .extend(shown.iter().map(|i| anchors.of(domain, i)));
                     let mut expanded = self.nodes(vec![block], item.path.clone()).await;
                     set_spans(&mut expanded, span);
                     self.showing.truncate(depth);
@@ -637,6 +638,7 @@ fn expand(
                         language,
                         &construct.object_type,
                         &named,
+                        lsdocs_apidoc::anchor(language.domain(), &named),
                         c.span,
                     ));
                 }
@@ -666,6 +668,7 @@ fn expand(
                         language,
                         &construct.object_type,
                         &[argument(c).to_owned()],
+                        lsdocs_apidoc::anchor(language.domain(), &[argument(c).to_owned()]),
                         c.span,
                     ));
                 }
@@ -700,6 +703,7 @@ fn expand(
                             item.construct.as_deref(),
                         ),
                         &item.path,
+                        lsdocs_apidoc::anchor(language.domain(), &item.path),
                         c.span,
                     ));
                 }
@@ -741,7 +745,7 @@ fn expand(
                     // What a doc comment places ranks as its item.
                     grouped: inside.last().map_or(placement.group, |p| p.grouped),
                     placement,
-                    inside: inside.iter().map(|p| p.key.clone()).collect(),
+                    inside: inside.iter().map(Placed::anchor_key).collect(),
                     written,
                 };
                 out.push(Node::Custom(Custom {
@@ -780,7 +784,7 @@ struct Auto {
     /// Whether what it places ranks as placed by a group.
     grouped: bool,
     /// The placed items it is in the doc comments of.
-    inside: Vec<Key>,
+    inside: Vec<AnchorKey>,
     /// Where the innermost's doc comment is.
     written: Option<Written>,
 }

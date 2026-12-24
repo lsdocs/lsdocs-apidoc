@@ -316,7 +316,7 @@ async fn tags_as_they_are_written() {
         ];
         let out = run(style, members, PLACE_F).await;
         assert_eq!(warnings(&out), [""; 0], "{docs}");
-        assert_eq!(lines(&out, "fk.pkg.f"), expected, "{docs}");
+        assert_eq!(lines(&out, "fk.pkg.f-function"), expected, "{docs}");
     }
 }
 

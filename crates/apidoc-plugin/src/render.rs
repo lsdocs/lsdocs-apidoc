@@ -447,14 +447,13 @@ impl<'a, L: Language> Renderer<'a, L> {
             summary,
         } = shown;
         let domain = self.language.domain();
-        let owner = state
-            .owners
-            .0
-            .0
-            .get(&(domain.to_owned(), item.path.clone()));
+        let key = state.anchors.0.key(domain, item);
+        let owner = state.owners.0.0.get(&key);
+        let anchor = key.1;
         let target = owner.is_some_and(|owner| owner.page == page && owner.grouped == grouped)
             && !names::is_aside(&item.path);
         let written = showing::Written {
+            anchor: anchor.clone(),
             file: self.file(item),
             elsewhere: owner.is_some_and(|owner| owner.page != page),
             preset: self.preset,
@@ -467,6 +466,7 @@ impl<'a, L: Language> Renderer<'a, L> {
                     .vocabulary
                     .object_type(domain, &item.kind, item.construct.as_deref()),
                 &item.path,
+                anchor.clone(),
                 None,
             ));
         }
@@ -485,7 +485,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             }
         }
         let mut block = api_item(domain, item, children);
-        showing::mark(&mut block, target, grouped, &written);
+        showing::mark(&mut block, target.then_some(&anchor), grouped, &written);
         block
     }
 
