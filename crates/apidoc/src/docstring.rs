@@ -888,6 +888,11 @@ pub struct Locator<'a> {
     lines: Vec<&'a str>,
     /// Where each line starts.
     starts: Vec<usize>,
+    /// The lines in the order of their text read backwards, so that those
+    /// with one end are together.
+    by_end: Vec<usize>,
+    /// Whether the pairs of `map` are in the order of the text.
+    ordered: bool,
 }
 
 impl<'a> Locator<'a> {
@@ -902,7 +907,38 @@ impl<'a> Locator<'a> {
                 Some(start)
             })
             .collect();
-        Self { map, lines, starts }
+        let mut by_end: Vec<usize> = (0..lines.len()).collect();
+        by_end.sort_by(|&a, &b| backwards(lines[a]).cmp(backwards(lines[b])));
+        let ordered = map.iter().all(|p| p.text[0] <= p.text[1])
+            && map.windows(2).all(|p| p[0].text[1] <= p[1].text[0]);
+        Self {
+            map,
+            lines,
+            starts,
+            by_end,
+            ordered,
+        }
+    }
+
+    /// The lines that end with `end`, but for whitespace after it.
+    fn ending(&self, end: &str) -> impl Iterator<Item = usize> {
+        let from = self
+            .by_end
+            .partition_point(|&k| backwards(self.lines[k]).lt(backwards(end)));
+        self.by_end[from..]
+            .iter()
+            .copied()
+            .take_while(move |&k| self.lines[k].trim_end().ends_with(end))
+    }
+
+    /// The pairs of the map that may cover the text from `from` to `to`.
+    fn pairs(&self, from: usize, to: usize) -> &'a [DocSpan] {
+        if !self.ordered {
+            return self.map;
+        }
+        let first = self.map.partition_point(|p| p.text[1] as usize <= from);
+        let rest = &self.map[first..];
+        &rest[..rest.partition_point(|p| (p.text[0] as usize) < to)]
     }
 
     /// Where `piece` comes from, as [`locate`] says.
@@ -915,14 +951,13 @@ impl<'a> Locator<'a> {
             return Vec::new();
         }
         let fits = |k: usize| {
-            self.lines[k].trim_end().ends_with(first)
-                && wanted[1..].iter().enumerate().all(|(i, w)| {
-                    self.lines
-                        .get(k + 1 + i)
-                        .is_some_and(|l| l.trim() == w.trim())
-                })
+            wanted[1..].iter().enumerate().all(|(i, w)| {
+                self.lines
+                    .get(k + 1 + i)
+                    .is_some_and(|l| l.trim() == w.trim())
+            })
         };
-        let mut places = (0..self.lines.len()).filter(|&k| fits(k));
+        let mut places = self.ending(first).filter(|&k| fits(k));
         let (Some(k), None) = (places.next(), places.next()) else {
             return Vec::new();
         };
@@ -947,13 +982,19 @@ impl<'a> Locator<'a> {
             // (trailing-whitespace) needs a place.
             let trailing = |l: &str| l.len() - l.trim_end().len();
             let len = content.len() + trailing(want).min(trailing(line));
-            let Some(mapped) = map_run(self.map, from, from + len, in_piece) else {
+            let Some(mapped) = map_run(self.pairs(from, from + len), from, from + len, in_piece)
+            else {
                 return Vec::new();
             };
             out.extend(mapped);
         }
         out
     }
+}
+
+/// The bytes of `line` from its end, without the whitespace there.
+fn backwards(line: &str) -> impl Iterator<Item = u8> {
+    line.trim_end().bytes().rev()
 }
 
 /// Whether `text` is the name of an item, as code has it: one word, with
@@ -1458,5 +1499,57 @@ mod locate_tests {
                 },
             ]
         );
+    }
+
+    /// Every line that ends with the first of a piece is a place for it,
+    /// not only equal ones, and two are none.
+    #[test]
+    fn pieces_are_found_by_the_ends_of_lines() {
+        let docs = "a: The b\nThe b.\n  c: b.\n  more\n\nd: \u{e9}\nx\u{e9}\ny: b.\nlast  ";
+        let starts: Vec<u32> = (0..9).map(|i| i * 100).collect();
+        let map = crate::model::docs_map_of_lines(docs, &starts);
+        let source = |piece: &str| -> Vec<[u32; 2]> {
+            let found = locate(docs, &map, piece);
+            found.iter().map(|s| s.source).collect()
+        };
+        assert_eq!(source("The b"), [[3, 8]]);
+        assert_eq!(source("The b."), [[100, 106]]);
+        assert_eq!(source("b.\nmore"), [[205, 207], [302, 306]]);
+        assert_eq!(source("b."), Vec::<[u32; 2]>::new());
+        assert_eq!(source("\u{e9}"), Vec::<[u32; 2]>::new());
+        assert_eq!(source("d: \u{e9}"), [[500, 505]]);
+        assert_eq!(source("last"), [[800, 804]]);
+        assert_eq!(source("st  "), [[802, 806]]);
+        assert_eq!(source("none"), Vec::<[u32; 2]>::new());
+        // A map in any order.
+        let mut turned = map.clone();
+        turned.reverse();
+        let found = locate(docs, &turned, "b.\nmore");
+        assert_eq!(found, locate(docs, &map, "b.\nmore"));
+        // A pair that ends before it starts covers nothing, and hides none.
+        let pair = |text, source| DocSpan { text, source };
+        let odd = [
+            pair([0, 3], [0, 3]),
+            pair([3, 3], [3, 3]),
+            pair([4, 2], [4, 2]),
+            pair([3, 6], [3, 6]),
+        ];
+        assert_eq!(locate("\rabb \r", &odd, "abb").len(), 2);
+    }
+
+    /// Neither the lines nor the map are read through for each piece, which
+    /// takes far longer than this allows.
+    #[test]
+    fn many_pieces_are_located_fast() {
+        let docs: String = (0..20_000).map(|i| format!("- p{i}: The {i}.\n")).collect();
+        let starts: Vec<u32> = (0..=20_000).map(|i| i * 100).collect();
+        let map = crate::model::docs_map_of_lines(&docs, &starts);
+        let start = std::time::Instant::now();
+        let locator = Locator::new(&docs, &map);
+        for i in 0..20_000 {
+            assert_eq!(locator.locate(&format!("The {i}.")).len(), 1);
+        }
+        assert_eq!(locator.locate(&docs).len(), 20_000);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }
