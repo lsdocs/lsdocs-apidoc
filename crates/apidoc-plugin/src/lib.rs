@@ -40,7 +40,8 @@
 //!   (`auto(item)`). The project's templates are in the directory
 //!   `templates`, by what a page is about, the finest name first:
 //!   `py/exception.md.jinja`, `exception.md.jinja`, `class.md.jinja`,
-//!   `item.md.jinja`. A file the author wrote at a page's path takes its
+//!   `item.md.jinja`. A page lists those below it in `nav_children`,
+//!   for navigation that follows toctrees. A file the author wrote at a page's path takes its
 //!   place, and an item placed on a written page is linked to there. Items
 //!   that fit `exclude` have no page, nor has what is below them; a header's
 //!   namespaces do, since other headers open them;
