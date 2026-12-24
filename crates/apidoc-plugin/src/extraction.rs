@@ -85,11 +85,15 @@ impl Extract {
     }
 }
 
-/// The cache key of an extraction: the plugin's version, its settings and
-/// the family's own key (a toolchain's version).
+/// The cache key of an extraction: the plugin's version, its settings but
+/// for `pages`, and the family's own key (a toolchain's version).
 pub(crate) fn cache_key(version: &str, settings: &Value, own: &str) -> String {
     let mut hasher = DefaultHasher::new();
     version.hash(&mut hasher);
+    let mut settings = settings.clone();
+    if let Some(settings) = settings.as_object_mut() {
+        settings.remove("pages");
+    }
     settings.to_string().hash(&mut hasher);
     own.hash(&mut hasher);
     format!("{:016x}", hasher.finish())

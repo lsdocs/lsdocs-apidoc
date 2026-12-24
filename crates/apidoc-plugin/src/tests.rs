@@ -10,6 +10,7 @@ mod doc_syntax;
 mod exports;
 mod extraction;
 mod groups;
+mod pages_layout;
 mod placed_directives;
 mod reexports;
 

@@ -182,6 +182,7 @@ mod family;
 mod groups;
 mod items;
 mod names;
+mod pages;
 mod prepare;
 pub mod reexports;
 mod render;
@@ -337,6 +338,7 @@ pub const FRAMEWORK_SETTINGS: &[(&str, lsdocs_plugin_sdk::config::Kind)] = {
         ("primary", Kind::Bool),
         ("groups", Kind::Table),
         ("auto_directive_defaults", Kind::Table),
+        ("pages", Kind::Table),
     ]
 };
 
@@ -353,6 +355,8 @@ pub(crate) struct Options {
     pub groups: BTreeMap<String, Vec<String>>,
     /// Read by [`defaults::AutoDefaults::of`].
     pub auto_directive_defaults: serde_json::Map<String, Value>,
+    /// Read by [`pages::settings::PageSettings::read`].
+    pub pages: serde_json::Map<String, Value>,
 }
 
 impl Options {
