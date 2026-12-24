@@ -65,6 +65,9 @@ pub(crate) struct Owner {
     /// Whether an `auto-group` placed it, anywhere: naming the item once
     /// more is then no mistake.
     pub by_group: bool,
+    /// Whether that page is generated: placing the item on another too is
+    /// no mistake.
+    pub generated: bool,
 }
 
 pub(crate) type Owners = ByKey<AnchorKey, Owner>;

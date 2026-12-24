@@ -10,8 +10,7 @@
 //! top-level item names its domain), one set of hooks and one index. Each
 //! language keeps its own domain, directives, roles and pages; an item
 //! may also be another domain's by [`Family::also_in`] (a C++ function
-//! with C linkage is `c`'s too). The plugin generates no pages: API docs
-//! are written by hand, and the plugin:
+//! with C linkage is `c`'s too). The plugin:
 //!
 //! - **extracts the items** and serves them to the pages that place them:
 //!   `.. <domain>:auto-<construct>:: name` shows an item's signature and
@@ -30,6 +29,20 @@
 //!   the one set. The directives in those doc comments take it on, unless
 //!   they set their own. What is read before any directive, the groups
 //!   tags name and `\copydoc`, goes by the settings;
+//! - **generates pages** if the setting `pages` has a `root`: an index
+//!   there, a page for each module (`<root>/<its path>/index`), and with
+//!   `split` for the types in it (`class`) or everything in it (`item`).
+//!   An item in no module is on a page for its header. A family of several
+//!   languages has a directory for each domain. A page is made from a Jinja
+//!   template, built in (in the `markup` `md` or `rst`) or the project's,
+//!   and read by the project's parser, so it holds what an author could
+//!   write: the template places items with the auto directives
+//!   (`auto(item)`). The project's templates are in the directory
+//!   `templates`, by what a page is about, the finest name first:
+//!   `py/exception.md.jinja`, `exception.md.jinja`, `class.md.jinja`,
+//!   `item.md.jinja`. A file the author wrote at a page's path takes its
+//!   place, and an item placed on a written page is linked to there. Items
+//!   that fit `exclude` have no page;
 //! - **groups items**: `.. <domain>:auto-group:: name` places every item
 //!   of the domain in a group, in the order they were extracted, and in a
 //!   doc comment those among the members of its item. A doc comment tags
@@ -121,12 +134,12 @@
 //! titles a section. A `jsdoc` example without a code fence is code.
 //!
 //! The extraction runs in the background: the first hook of a session
-//! (`collect`, or `generate` if no page has a directive) starts
+//! (`pages`, `collect`, or `generate` if no page has a directive) starts
 //! [`Family::extract`] on a blocking thread, and the hooks wait for it.
 //! It is kept for the session, and `generate` extracts again when a file
 //! it read has changed. The plugin caches it in its stash
-//! (`extract.msgpack`), keyed by the plugin's version, its settings and
-//! [`Family::cache_key`], with a digest of every file read: the next
+//! (`extract.msgpack`), keyed by the plugin's version, its settings but
+//! for `pages`, and [`Family::cache_key`], with a digest of every file read: the next
 //! session loads it while all of those are the same. An extractor
 //! reports progress through [`Run::progress`] (the host logs it at debug)
 //! and stops once [`Run::cancelled`]: `shutdown` cancels it, and nothing
@@ -135,6 +148,9 @@
 //! Its hooks, referenced as `apidoc-<name>/<id>` (`<name>` is the domain
 //! for one language):
 //!
+//! - `pages` (project, `generate`, priority 500): the generated pages. It
+//!   depends on the files extracted from, the templates, and the files that
+//!   would take a page's place, those not there included.
 //! - `collect` (document, `generate`, priority 700): the items each page
 //!   describes by hand (object and module directives), to the collection
 //!   `apidoc-<name>-described`, and those its auto directives place, with
@@ -145,9 +161,10 @@
 //!   `apidoc-<name>-index`. An item may be shown many times, and links to
 //!   it go to one of them: the first place showing it by a name (its own,
 //!   or that of an item it is a member of), else by a group, the pages
-//!   then in order of their source paths. The other showings have no
-//!   anchors. Naming an item that is already named is a warning; showing
-//!   it by a group never is. A `link-targets` entry
+//!   then in order of their source paths; among either, written pages come
+//!   before generated ones. The other showings have no
+//!   anchors. Naming an item that is already named is a warning, unless
+//!   one of the pages is generated; showing it by a group never is. A `link-targets` entry
 //!   for every indexed item (domain, object type, qualified name, page
 //!   and anchor), so the site's resolver (transform-links) and
 //!   inventories find them; a `link-roles` entry for every role (the
@@ -165,8 +182,7 @@
 //!   `pending_reference` (domain, role, target, scope), for the site's
 //!   resolver to look up in `link-targets` (inventories of other sites).
 //!
-//! `collect` and `generate` run in `generate`, `collect` (at 300) before
-//! `generate` (at 500). `place` runs in `draft` (at 500), so every plugin
+//! `pages`, `collect` and `generate` run in `generate`, in that order. `place` runs in `draft` (at 500), so every plugin
 //! reads a doc comment as if it were written on the page: a hook that
 //! expands or collects what pages hold runs after it, in `draft` at a
 //! higher priority or in a later stage. `apply` runs in `edit`, early (at
@@ -520,6 +536,8 @@ pub(crate) struct Placement {
     /// Whether tables of its members, or of the group's items, come first,
     /// if it says.
     pub summary: Option<bool>,
+    /// Whether its page is generated: written ones are where links go.
+    pub generated: bool,
     /// Where the directive is.
     pub span: Opaque<Option<lsdocs_plugin_sdk::doctree::Span>>,
 }
@@ -762,6 +780,14 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
                 .flatten();
             defines(family_syntax(&*for_defines, primary.as_deref()))
         })
+        .hook(
+            // Before `collect`, which reads what its pages place.
+            Hook::project("pages", Stage::Generate).writes_documents(),
+            pages::Pages {
+                family: Arc::clone(&family),
+                extractor: Arc::clone(&extractor),
+            },
+        )
         .hook(
             // In `generate`, after the hooks that generate pages (500) and
             // those that bring in or leave out content (600), so it sees
@@ -1087,6 +1113,12 @@ fn language_of<'a, F: Family>(family: &'a F, domain: &str) -> Option<&'a F::Lang
     family.languages().iter().find(|l| l.domain() == domain)
 }
 
+/// The error of an extraction that failed, naming the languages.
+fn extract_error<F: Family>(family: &F, error: &str) -> PluginError {
+    let names: Vec<&str> = family.languages().iter().map(Language::name).collect();
+    PluginError::new(format!("{}: {error}", names.join("/")))
+}
+
 /// The plugin's options, `primary` checked.
 fn read_options<F: Family>(
     family: &F,
@@ -1107,10 +1139,12 @@ impl<F: Family> InspectDocument for Collect<F> {
         let (options, _) = read_options(&*self.family, ctx.settings())?;
         // Every build needs the extraction: start it now, on the first page.
         self.extractor.start(ctx);
+        let generated = doc.metadata.get("generated") == Some(&Value::Bool(true));
         for language in self.family.languages() {
             let defaults = defaults::AutoDefaults::of(&options, language.domain());
             for mut placement in domain::placed(language, doc) {
                 placement.fill(&defaults);
+                placement.generated = generated;
                 out.add(&self.placed, placement)?;
             }
             for (path, kind, construct) in domain::described(language, doc) {
@@ -1155,12 +1189,11 @@ impl<F: Family> RunProject for Generate<F> {
                 page: entry.source.clone().unwrap_or_default(),
             });
         }
-        let names: Vec<&str> = languages.iter().map(|l| l.name()).collect();
         let extracted = self
             .extractor
             .refresh(ctx)
             .await
-            .map_err(|e| PluginError::new(format!("{}: {e}", names.join("/"))))?;
+            .map_err(|e| extract_error(family, &e))?;
         for diagnostic in &extracted.diagnostics {
             out.diagnostic(diagnostic.clone());
         }
@@ -1234,9 +1267,10 @@ impl<F: Family> RunProject for Generate<F> {
         // placement are reported once.
         let mut reported: Vec<lsdocs_plugin_sdk::protocol::Diagnostic> = Vec::new();
         // Those placed by name first, in document order; then the groups
-        // on pages, by the pages' source paths. The first showing of an
-        // item owns it.
-        let (mut by_group, by_name): (Vec<Queued>, Vec<Queued>) = ctx
+        // on pages, by the pages' source paths. Those on written pages come
+        // before those on generated ones. The first showing of an item owns
+        // it.
+        let (mut by_group, mut by_name): (Vec<Queued>, Vec<Queued>) = ctx
             .entries(&self.placed)?
             .iter()
             .map(|e| Queued {
@@ -1251,7 +1285,11 @@ impl<F: Family> RunProject for Generate<F> {
                 item: None,
             })
             .partition(|q| q.grouped);
-        by_group.sort_by(|a, b| a.page.cmp(&b.page));
+        by_name.sort_by_key(|q| q.placement.generated);
+        by_group.sort_by(|a, b| {
+            let rank = |q: &Queued| (q.placement.generated, q.page.clone());
+            rank(a).cmp(&rank(b))
+        });
         let mut queue: std::collections::VecDeque<Queued> =
             by_name.into_iter().chain(by_group).collect();
         // The re-exports listed so far, and those that show their item.
@@ -1326,7 +1364,7 @@ impl<F: Family> RunProject for Generate<F> {
                     if owner.by_group {
                         // Named for the first time.
                         owner.by_group = false;
-                    } else {
+                    } else if !owner.generated && !placement.generated {
                         let mut d = warning(
                             placement.span.0,
                             format!(
@@ -1387,6 +1425,7 @@ impl<F: Family> RunProject for Generate<F> {
                         let (described, mut placed) = domain::found_in(language, &nodes, &one.path);
                         for p in &mut placed {
                             p.preset.0 = p.preset.0.or(placement.preset.0);
+                            p.generated = placement.generated;
                             p.fill(&defaults::AutoDefaults::of(&options, language.domain()));
                         }
                         // At the item's own: where links to it go.
@@ -1486,6 +1525,7 @@ impl<F: Family> RunProject for Generate<F> {
                             page: page.clone(),
                             grouped,
                             by_group,
+                            generated: placement.generated,
                         },
                     );
                     if state.names.0.stands_for(&domain, &item.path).is_some()

@@ -9,7 +9,7 @@ The API documentation framework:
 | Path | What |
 |---|---|
 | `crates/apidoc` | `lsdocs-apidoc`: a standalone model of API documentation (items, signatures, docstring sections and styles, name resolution). Depends on nothing of lsdocs; keep it that way. |
-| `crates/apidoc-plugin` | `lsdocs-apidoc-plugin`: the lsdocs side. A language package implements its `Language` trait (or `Family`, for languages that live together in source, such as C and C++, in one plugin); it extracts the items in the background (cached in the plugin's stash), places them in hand-written pages with the auto directives, declares the domains' directives and roles, and resolves references. No page is generated. |
+| `crates/apidoc-plugin` | `lsdocs-apidoc-plugin`: the lsdocs side. A language package implements its `Language` trait (or `Family`, for languages that live together in source, such as C and C++, in one plugin); it extracts the items in the background (cached in the plugin's stash), places them in pages with the auto directives, generates pages that do if the project asks for them, declares the domains' directives and roles, and resolves references. |
 
 The language packages are lsdocs-apidoc-python, -typescript, -rust and
 -clang.
@@ -19,6 +19,9 @@ documentation (https://lsdocs.github.io, "API documentation").
 
 ## Known limitations
 
+- What a parser reports about a generated page names its template, not the
+  line: Jinja does not say which line of a template a line of the result is
+  from.
 - The domains `std` and `rst` have no extractors: their directives and
   roles (`option`, `envvar`, `productionlist`, `rst:directive`, ...) are
   sphinx-addons', as Sphinx adds them to every build (`py`, `c`, `cpp`,
