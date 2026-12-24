@@ -10,6 +10,7 @@ mod doc_syntax;
 mod exports;
 mod extraction;
 mod groups;
+mod images;
 mod overloads;
 mod pages;
 mod pages_layout;
@@ -771,6 +772,18 @@ fn declares_hooks() {
             "domains": {"list": "string"}
         }}
     }});
+    let static_files = json!({"collection": {
+        "name": "static-files",
+        "shape": {"record": {"path": "output-path"}}
+    }});
+    let files = json!({"collection": {
+        "name": "files",
+        "shape": {"record": {
+            "path": "output-path",
+            "content": "file",
+            "base": {"optional": {"enum": ["outside"]}}
+        }}
+    }});
     let mut placing = reading.clone();
     placing.push(index.clone());
     let mut applying = vec![json!({"role": "fk:*"})];
@@ -810,7 +823,7 @@ fn declares_hooks() {
                 "stage": "generate",
                 "priority": 800,
                 "reads": [described, placed],
-                "writes": [index, link_targets, link_roles]
+                "writes": [index, link_targets, link_roles, static_files, files]
             },
             {
                 "id": "place",

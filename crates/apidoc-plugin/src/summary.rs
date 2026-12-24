@@ -4,6 +4,7 @@
 use lsdocs_apidoc::docstring::Locator;
 use lsdocs_apidoc::{Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{Node, Table, TableCell, TableRow};
+use lsdocs_plugin_sdk::protocol::Origin;
 
 use crate::render::{Parsed, Renderer, code, field_title, link};
 use crate::{Language, State, Vocabulary, names};
@@ -27,18 +28,8 @@ impl<L: Language> Renderer<'_, L> {
         state: &State,
         parsed: &Parsed,
     ) -> Vec<Node> {
-        let domain = self.language.domain();
         let rows = item.members.iter().flat_map(|member| {
-            // A re-export that is a name of an item is that item, or those
-            // of one name.
-            let of = state.names.0.stands_for(domain, &member.path);
-            let mut items: Vec<&Item> = of
-                .into_iter()
-                .flat_map(|of| state.items.0.at(domain, of))
-                .collect();
-            if items.is_empty() {
-                items.push(member);
-            }
+            let items = self.summarized(member, state);
             let name = self.name_in(&member.path, &item.path);
             items.into_iter().map(move |item| Row {
                 name: name.clone(),
@@ -47,6 +38,56 @@ impl<L: Language> Renderer<'_, L> {
             })
         });
         self.tables(rows.collect(), page, state, parsed).await
+    }
+
+    /// The items a summary has rows for, for `member`: itself, or those a
+    /// re-export is a name of.
+    fn summarized<'s>(&self, member: &'s Item, state: &'s State) -> Vec<&'s Item> {
+        let domain = self.language.domain();
+        let of = state.names.0.stands_for(domain, &member.path);
+        let mut items: Vec<&Item> = of
+            .into_iter()
+            .flat_map(|of| state.items.0.at(domain, of))
+            .collect();
+        if items.is_empty() {
+            items.push(member);
+        }
+        items
+    }
+
+    /// Parses what the summary of `item`'s members shows of their doc
+    /// comments, or with `alone`, what that of a group shows of `item`'s.
+    pub async fn parse_summary(
+        &self,
+        item: &Item,
+        alone: bool,
+        page: &str,
+        state: &State,
+        known: &Parsed,
+    ) -> Parsed {
+        let items = if alone {
+            vec![item]
+        } else {
+            let members = item.members.iter();
+            members.flat_map(|m| self.summarized(m, state)).collect()
+        };
+        let pieces = items.into_iter().filter_map(|item| {
+            let (item, body, origin) = self.said(item)?;
+            Some((self.syntax_of(item), body, origin))
+        });
+        self.parse_pieces(pieces.collect(), page, known).await
+    }
+
+    /// The body of `item`'s doc comment, or of the first overload's that
+    /// says something, with the overload and where it is from.
+    fn said<'s>(&self, item: &'s Item) -> Option<(&'s Item, String, Option<Origin>)> {
+        item.declarations().find_map(|one| {
+            let docs = self.docs(one).filter(|d| !d.body.trim().is_empty())?;
+            let written = self.text(one).unwrap_or_default().0;
+            let locator = Locator::new(&written, &one.docs_map);
+            let origin = self.origin(one, &locator, &docs, &docs.body);
+            Some((one, docs.body, origin))
+        })
     }
 
     /// The summary of `items`, those of a group, by their full names.
@@ -172,19 +213,12 @@ impl<L: Language> Renderer<'_, L> {
         state: &State,
         parsed: &Parsed,
     ) -> Vec<Node> {
-        let said = item.declarations().find_map(|one| {
-            let docs = self.docs(one).filter(|d| !d.body.trim().is_empty())?;
-            Some((one, docs))
-        });
-        let Some((item, docs)) = said else {
+        let Some((item, body, origin)) = self.said(item) else {
             return Vec::new();
         };
-        let written = self.text(item).unwrap_or_default().0;
-        let locator = Locator::new(&written, &item.docs_map);
-        let origin = self.origin(item, &locator, &docs, &docs.body);
-        let piece = vec![(self.syntax_of(item), docs.body.clone(), origin.clone())];
+        let piece = vec![(self.syntax_of(item), body.clone(), origin.clone())];
         let more = self.parse_pieces(piece, page, parsed).await;
-        let key = self.key_of(item, &docs.body, origin.as_ref());
+        let key = self.key_of(item, &body, origin.as_ref());
         let nodes = parsed.get(&key).or_else(|| more.get(&key));
         let nodes = self.put(item, nodes.cloned().unwrap_or_default());
         let Some(mut nodes) = first_in(nodes) else {
