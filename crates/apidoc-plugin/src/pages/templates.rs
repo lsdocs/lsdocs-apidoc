@@ -166,6 +166,7 @@ impl Templates {
             auto(markup, &item, &options)
         });
         env.add_function("code", move |text: String| code(markup, &text));
+        env.add_function("text", move |text: String| plain(markup, &text));
         let from = page.source.clone();
         env.add_function("link", move |page: Value| link(markup, &from, &page));
         let values = context! {
@@ -315,6 +316,17 @@ fn code(markup: Markup, text: &str) -> String {
     }
 }
 
+/// `text` as it is, whatever is in it.
+fn plain(markup: Markup, text: &str) -> String {
+    match markup {
+        Markup::Md => escape(text, MD_SPECIAL),
+        Markup::Rst => escape(text, RST_SPECIAL),
+    }
+}
+
+/// What Markdown may read as markup.
+const MD_SPECIAL: &str = "\\`*_[]<>&$~{}#";
+
 /// What reStructuredText may read as markup.
 const RST_SPECIAL: &str = "\\`*_|<>";
 
@@ -398,12 +410,12 @@ fn link(markup: Markup, from: &str, page: &Value) -> Result<String, Error> {
             } else {
                 url
             };
-            format!("[{}]({url})", escape(&data.title, "\\`*_[]<>&$~{}"))
+            format!("[{}]({url})", plain(markup, &data.title))
         }
         // One with an `@` would be an e-mail address.
         Markup::Rst => format!(
             "`{} <{}>`__",
-            escape(&data.title, RST_SPECIAL),
+            plain(markup, &data.title),
             url.replace('@', "%40")
         ),
     })

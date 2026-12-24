@@ -359,11 +359,27 @@ async fn written_page_in_another_case() {
 async fn title_of_the_index() {
     let title = async |pages: Value| {
         let docs = clean(build(&[], pkg(), pages).await);
-        page(&docs, "api/index.md").metadata["title"].clone()
+        let index = &docs[0];
+        let heading = index.descendants().find_map(|n| match n {
+            Node::Heading(h) => Some(h.children.clone()),
+            _ => None,
+        });
+        let heading = heading.unwrap();
+        assert!(
+            heading.iter().all(|n| matches!(n, Node::Text(_))),
+            "{heading:?}"
+        );
+        assert_eq!(index.metadata["title"], json!(plain_text(&heading)));
+        plain_text(&heading)
     };
-    assert_eq!(title(json!({"root": "api"})).await, json!("API"));
-    let pages = json!({"root": "api", "title": "Python: *API*"});
-    assert_eq!(title(pages).await, json!("Python: *API*"));
+    for markup in ["md", "rst"] {
+        let pages = json!({"root": "api", "markup": markup});
+        assert_eq!(title(pages).await, "API");
+        for text in ["Python: *API*", "a_ `b` <c> #", "|x| & {y} $z$"] {
+            let pages = json!({"root": "api", "markup": markup, "title": text});
+            assert_eq!(title(pages).await, text);
+        }
+    }
 }
 
 /// Pages come and go as the files that make them do.
