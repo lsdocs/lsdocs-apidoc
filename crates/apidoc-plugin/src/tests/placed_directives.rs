@@ -463,3 +463,56 @@ async fn copies_after_a_section_leave_the_rest_its_places() {
         [("src/pkg.fk", "{fk:func}`mine`")]
     );
 }
+
+/// A problem in copied text is not said to be in the file it is copied to.
+#[tokio::test]
+async fn problems_in_copies_are_not_of_the_file() {
+    let function = |name: &str, docs: &str| {
+        let starts: Vec<u32> = (0..3).map(|i| i * 20).collect();
+        json!({
+            "kind": "function", "path": ["pkg", name], "docs": docs,
+            "docs_map": lsdocs_apidoc::docs_map_of_lines(docs, &starts),
+            "location": {"file": format!("src/{name}.fk"), "line": 1},
+        })
+    };
+    let members = [
+        function("f", "Mine.\n\\copydoc g\nLast."),
+        function("g", "A :nope:`x` role, and more."),
+    ];
+    let out = build_run(
+        &[("a.md", "```{fk:auto-function} pkg.f\n```\n")],
+        json!({
+            "items": [{"kind": "module", "path": ["pkg"], "members": members}],
+            "doc_format": "rst", "doc_style": "doxygen",
+        }),
+    )
+    .await;
+    let found: Vec<_> = out
+        .documents
+        .iter()
+        .flat_map(|(_, d)| d)
+        .chain(&out.project_diagnostics)
+        .filter(|d| d.message.contains("nope"))
+        .collect();
+    let [problem] = found[..] else {
+        panic!("{found:?}");
+    };
+    assert!(
+        problem.message.starts_with("in a doc comment: "),
+        "{problem:?}"
+    );
+    assert_eq!(problem.source, None);
+}
+
+/// Blank lines have no place either: they are not copied text.
+#[tokio::test]
+async fn findings_on_blank_lines_are_reported() {
+    let docs = "Mine.\n   \nLast  \nx.";
+    let out = build_run(
+        &[("guide.md", "```{fk:auto-function} pkg.f0\n```\n")],
+        json!({"items": super::located(docs, &[vec![0, 6, 10, 17]]), "doc_format": "rst"}),
+    )
+    .await;
+    let found = super::lint(&out);
+    assert_eq!(found.len(), 2, "{found:?}");
+}
