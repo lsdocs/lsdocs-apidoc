@@ -91,7 +91,8 @@ enum Found {
 /// name as that module has it: that of one of its items ([`Item::name`]) or
 /// of an import, with what is in it (`shapes.Circle`, by `import shapes`).
 /// A name the module does not have is a global and loses the module's path,
-/// unless there is a module at that path. Other targets are full paths.
+/// unless it is in a module of this one (`shapes.circle.Circle` in
+/// `shapes`). Other targets are full paths.
 ///
 /// `read` reads the module at a path that is not one of `modules`, if there
 /// is one and it is not documented itself. It is asked for those that
@@ -307,8 +308,8 @@ impl<'m, L: Reexports> Resolver<'m, L> {
             let name = target.strip_prefix(&module.path[..])?;
             let path = match self.path_of(i, name) {
                 Some(path) => path,
-                // A module of this one by its full path.
-                None if (module.path.len() + 1..=target.len())
+                // What is in a module of this one, by its full path.
+                None if (module.path.len() + 1..target.len())
                     .any(|depth| self.by_path.contains_key(&target[..depth])) =>
                 {
                     return None;

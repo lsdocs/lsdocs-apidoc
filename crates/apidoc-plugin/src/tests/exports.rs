@@ -436,15 +436,19 @@ fn links_follow_imports() {
 fn links_to_modules_of_a_package_stay() {
     let mut package = module("p", &["A"], &[]);
     package.item.members[0].signature = Some(Signature {
-        links: vec![SignatureLink {
-            target: path("p.a.X"),
-            ..SignatureLink::default()
-        }],
+        links: ["p.a.X", "p.a"]
+            .map(|target| SignatureLink {
+                target: path(target),
+                ..SignatureLink::default()
+            })
+            .to_vec(),
         ..Signature::default()
     });
     let modules = resolved(vec![package, module("p.a", &["X"], &[])]);
     let signature = modules[0].item.members[0].signature.as_ref().unwrap();
     assert_eq!(signature.links[0].target.join("."), "p.a.X");
+    // Not imported, `a` is a global that has the name of a module.
+    assert_eq!(signature.links[1].target.join("."), "a");
 }
 
 /// Modules that are not documented are read for what links name, too, and
