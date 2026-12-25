@@ -477,8 +477,8 @@ impl<'a, L: Language> Renderer<'a, L> {
                 let mut block = CodeBlock {
                     span: directive.span,
                     language: directive.argument.take(),
-                    info: None,
                     value: directive.content.take().unwrap_or_default(),
+                    ..CodeBlock::default()
                 };
                 self.language.code_block(&mut block);
                 directive.argument = block.language;
@@ -639,10 +639,9 @@ impl<'a, L: Language> Renderer<'a, L> {
     fn signature(&self, items: &[&Item]) -> Node {
         let signatures: Vec<String> = items.iter().map(|i| self.language.signature(i)).collect();
         Node::CodeBlock(CodeBlock {
-            span: None,
             language: Some(self.language.code_language().to_owned()),
-            info: None,
             value: signatures.join("\n"),
+            ..CodeBlock::default()
         })
     }
 

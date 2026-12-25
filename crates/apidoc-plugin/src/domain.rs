@@ -8,7 +8,6 @@ use lsdocs_plugin_sdk::doctree::{
 };
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 use crate::anchors::AnchorKey;
 use crate::render::MENTION;
@@ -738,8 +737,8 @@ fn expand(
                 children.push(Node::CodeBlock(lsdocs_plugin_sdk::doctree::CodeBlock {
                     span: c.span,
                     language: Some(language.code_language().to_owned()),
-                    info: None,
                     value: language.signature(&item),
+                    ..Default::default()
                 }));
                 let mut inner = item.path.clone();
                 children.extend(expand(
@@ -1251,8 +1250,8 @@ fn role(
             target,
             scope: scope.to_vec(),
             explicit,
-            attrs: BTreeMap::new(),
             children: vec![shown_node],
+            ..PendingReference::default()
         })],
     })
 }
