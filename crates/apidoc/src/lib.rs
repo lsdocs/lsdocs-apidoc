@@ -10,6 +10,8 @@
 //!   NumPy, Sphinx field lists, Doxygen and JSDoc / TSDoc tags), split out
 //!   of a comment, its text left in its markup, and the tags giving an
 //!   item its groups.
+//! - [`marks`]: names in text put together from pieces, which become the
+//!   links of a signature.
 //! - [`index`]: anchors for items, and resolving a name in a scope.
 //! - [`pattern`]: patterns of qualified names.
 //!
@@ -18,6 +20,7 @@
 
 pub mod docstring;
 pub mod index;
+pub mod marks;
 pub mod model;
 pub mod pattern;
 

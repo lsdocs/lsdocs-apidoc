@@ -352,3 +352,162 @@ fn links_follow_moved_items() {
     assert_eq!(links(&method.overloads[0]), moved);
     assert_eq!(links(&modules[1].item.members[0]), moved);
 }
+
+/// A link may name something as its module does: by what it imports, too.
+#[test]
+fn links_follow_imports() {
+    let names = [
+        "p.a.Own",
+        "p.a.B",
+        "p.a.B.m",
+        "p.a.Renamed",
+        "p.a.Hidden",
+        "p.a.star",
+        "p.a.mod.Y",
+        "p.a.mod.None",
+        "p.a.np.ndarray",
+        "p.a.Path",
+        "p.a.int",
+        "p.a.os.path.X",
+        "p.a.Loop",
+        "p.a",
+        "p.b.X",
+    ];
+    let mut using = module(
+        "p.a",
+        &["Own"],
+        &[
+            "-B=p.b:X",
+            "-Renamed=p._barrel:Z",
+            "-Hidden=p._barrel:H",
+            "-*=p.c",
+            "-mod=p.b",
+            "-np=numpy",
+            "-Path=pathlib:Path",
+            "-Loop=p.a:Loop",
+        ],
+    );
+    using.item.members[0].signature = Some(Signature {
+        links: names
+            .iter()
+            .map(|name| SignatureLink {
+                target: path(name),
+                ..SignatureLink::default()
+            })
+            .collect(),
+        ..Signature::default()
+    });
+    let modules = resolved(vec![
+        module("p", &[], &["Shown=p._barrel:H", "Zed=p._x:Z"]),
+        using,
+        module("p.b", &["X"], &["-Y=p.c:star"]),
+        module("p.c", &["star"], &[]),
+        module("p._barrel", &[], &["Z=p._x:Z", "*=p._x"]),
+        module("p._x", &["Z", "H"], &[]),
+    ]);
+    let own = &modules[1].item.members[0];
+    let links = own.signature.as_ref().unwrap().links.iter();
+    let links: Vec<String> = links.map(|l| l.target.join(".")).collect();
+    assert_eq!(
+        links,
+        [
+            "p.a.Own",
+            "p.b.X",
+            "p.b.X.m",
+            "p.Zed",
+            "p.Shown",
+            "p.c.star",
+            "p.c.star",
+            "p.b.None",
+            "numpy.ndarray",
+            "pathlib.Path",
+            // Not of the module: a builtin, or a module by its full name.
+            "int",
+            "os.path.X",
+            "p.a.Loop",
+            "p.a",
+            "p.b.X",
+        ]
+    );
+}
+
+/// A package names its modules in full, though it imports none.
+#[test]
+fn links_to_modules_of_a_package_stay() {
+    let mut package = module("p", &["A"], &[]);
+    package.item.members[0].signature = Some(Signature {
+        links: ["p.a.X", "p.a"]
+            .map(|target| SignatureLink {
+                target: path(target),
+                ..SignatureLink::default()
+            })
+            .to_vec(),
+        ..Signature::default()
+    });
+    let modules = resolved(vec![package, module("p.a", &["X"], &[])]);
+    let signature = modules[0].item.members[0].signature.as_ref().unwrap();
+    assert_eq!(signature.links[0].target.join("."), "p.a.X");
+    // Not imported, `a` is a global that has the name of a module.
+    assert_eq!(signature.links[1].target.join("."), "a");
+}
+
+/// Modules that are not documented are read for what links name, too, and
+/// overloads have links.
+#[test]
+fn links_follow_modules_only_they_need() {
+    let mut using = module("a", &["Own"], &["-X=_compat:X", "-Unused=_unused:U"]);
+    let link = |name: &str| {
+        Some(Signature {
+            links: vec![SignatureLink {
+                target: path(name),
+                ..SignatureLink::default()
+            }],
+            ..Signature::default()
+        })
+    };
+    let own = &mut using.item.members[0];
+    own.signature = link("a.X");
+    let mut overload = own.clone();
+    overload.signature = link("a.X.m");
+    own.overloads = vec![overload];
+    let mut modules = vec![module("p", &[], &["X=_impl:X"]), using];
+    let mut read = Vec::new();
+    resolve(&mut modules, &Lang, &mut |path| {
+        read.push(path.join("."));
+        match path.join(".").as_str() {
+            "_compat" => Some(module("_compat", &[], &["X=_impl:X"])),
+            "_impl" => Some(module("_impl", &["X"], &[])),
+            _ => None,
+        }
+    });
+    let own = &modules[1].item.members[0];
+    let target = |item: &Item| item.signature.as_ref().unwrap().links[0].target.join(".");
+    assert_eq!(target(own), "p.X");
+    assert_eq!(target(&own.overloads[0]), "p.X.m");
+    assert!(!read.contains(&"_unused".to_owned()), "{read:?}");
+}
+
+/// Names no module has are not looked for in all of them.
+#[test]
+fn links_in_modules_that_import_each_other_whole() {
+    let name = |i: usize| format!("m{i}");
+    let modules = (0..400).map(|i| {
+        let others = [1, 7, 31].map(|step| format!("-*=m{}", (i + step) % 400));
+        let others: Vec<&str> = others.iter().map(String::as_str).collect();
+        let own = format!("C{i}");
+        let mut one = module(&name(i), &[&own], &others);
+        one.item.members[0].signature = Some(Signature {
+            links: (0..40)
+                .map(|n| SignatureLink {
+                    target: vec![name(i), format!("global{n}")],
+                    ..SignatureLink::default()
+                })
+                .collect(),
+            ..Signature::default()
+        });
+        one
+    });
+    let modules = resolved(modules.collect());
+    let signature = modules[3].item.members[0].signature.as_ref().unwrap();
+    assert_eq!(signature.links[0].target, ["global0"]);
+}
