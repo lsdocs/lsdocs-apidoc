@@ -352,12 +352,23 @@ fn add_section(docs: &mut Docs, kind: Section, title: &str, entries: Vec<Entry>,
                 .flat_map(|l| l.split(','))
                 .map(|s| match s.trim() {
                     url if is_url(url) => url.to_owned(),
-                    s => s.split(':').next().unwrap_or_default().trim().to_owned(),
+                    s => before_description(s).to_owned(),
                 })
                 .filter(|s| !s.is_empty()),
         ),
         Section::Other => docs.sections.push((title.trim().to_owned(), text)),
     }
+}
+
+/// The name `text` starts with, before the `:` of its description: one at
+/// the end or before a space, as others are part of the name (`a::b`).
+fn before_description(text: &str) -> &str {
+    let ends = |&(i, _): &(usize, &str)| {
+        let after = &text[i + 1..];
+        after.is_empty() || after.starts_with(char::is_whitespace)
+    };
+    let end = text.match_indices(':').find(ends);
+    end.map_or(text, |(i, _)| &text[..i]).trim_end()
 }
 
 /// A return value from a section's entries (for typed ones) or its text.

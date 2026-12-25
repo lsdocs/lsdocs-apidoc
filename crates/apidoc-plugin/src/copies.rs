@@ -329,7 +329,9 @@ impl<F: Family> Sources<'_, F> {
     fn find(&self, of: usize, name: &str, scope: &[String], own: bool) -> Target {
         let itself = own;
         let of = &self.all[of];
-        let fallback = language_of(self.family, &of.domain)
+        let language = language_of(self.family, &of.domain);
+        let name = &language.map_or(Cow::Borrowed(name), |l| l.read_name(name));
+        let fallback = language
             .map(|l| l.vocabulary().fallback)
             .unwrap_or_default();
         let own = lsdocs_apidoc::anchor(&of.domain, &of.path);
@@ -564,6 +566,8 @@ impl<F: Family> Sources<'_, F> {
                 continue;
             };
             let name = without_parameters(target);
+            let name = &language_of(self.family, domain)
+                .map_or(Cow::Borrowed(name), |l| l.read_name(name));
             let find = |scope: &[String]| match self.resolve(domain, name, scope, &|_| true) {
                 Resolved::Found(e) => Some(&e.path),
                 _ => None,

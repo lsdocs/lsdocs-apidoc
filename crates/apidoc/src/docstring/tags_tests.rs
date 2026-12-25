@@ -640,6 +640,19 @@ fn related_items_of_other_styles() {
         DocStyle::Google,
     );
     assert_eq!(docs.see_also, ["a", "https://example.com/x"]);
+    // A `:` ends a name only before its description.
+    for (written, names) in [
+        ("a.b: Says.", &["a.b"][..]),
+        ("a : Says.", &["a"]),
+        ("A:b, c::d: Says.", &["A:b", "c::d"]),
+        ("a:", &["a"]),
+    ] {
+        let docs = parse(
+            &format!("Runs.\n\nSee Also:\n    {written}\n"),
+            DocStyle::Google,
+        );
+        assert_eq!(docs.see_also, names, "{written}");
+    }
     let docs = parse(":seealso: a, b", DocStyle::Sphinx);
     assert_eq!(docs.see_also, ["a", "b"]);
 }

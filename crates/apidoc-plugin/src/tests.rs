@@ -18,6 +18,7 @@ mod pages_templates;
 mod placed_directives;
 mod reexports;
 mod signature_links;
+mod written_names;
 
 use std::path::Path;
 

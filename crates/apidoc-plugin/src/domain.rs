@@ -1,6 +1,8 @@
 //! The domain's directives and roles in pages: object descriptions,
 //! `module`, `auto`, and references.
 
+use std::borrow::Cow;
+
 use lsdocs_apidoc::index::{Resolved, end_of_arguments, split_name};
 use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{
@@ -66,11 +68,16 @@ fn option<'c>(c: &'c DirectiveNode, name: &str) -> Option<&'c str> {
     c.options.get(name)?.as_str()
 }
 
+/// The parts of `name`, written as `language` does.
+fn parts(language: &impl Language, name: &str) -> Vec<String> {
+    split_name(&language.read_name(name))
+}
+
 /// The scope an object directive's item is in: its `:module:` option, or
 /// the page's current scope.
-fn object_scope(c: &DirectiveNode, scope: &[String]) -> Vec<String> {
+fn object_scope(language: &impl Language, c: &DirectiveNode, scope: &[String]) -> Vec<String> {
     match option(c, "module") {
-        Some(module) => split_name(module),
+        Some(module) => parts(language, module),
         None => scope.to_vec(),
     }
 }
@@ -132,10 +139,10 @@ fn walk_nodes(language: &impl Language, nodes: &[Node], scope: &[String]) -> Fou
             };
             match directive(language, vocabulary, &c.name) {
                 Some(Directive::SetScope) => {
-                    *scope = split_name(argument(c));
+                    *scope = parts(language, argument(c));
                 }
                 Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
-                    let named = nested_name(enclosing, argument(c));
+                    let named = nested_name(language, enclosing, argument(c));
                     if !flag(c, "noindex") {
                         out.described
                             .push((named.clone(), construct.kind, Some(construct.name)));
@@ -164,7 +171,7 @@ fn walk_nodes(language: &impl Language, nodes: &[Node], scope: &[String]) -> Fou
                     walk(language, vocabulary, &c.children, scope, enclosing, out);
                 }
                 Some(Directive::Describe(construct)) => {
-                    let outer = object_scope(c, scope);
+                    let outer = object_scope(language, c, scope);
                     match language.describe(&construct, argument(c), &outer) {
                         Some(item) => {
                             if !flag(c, "noindex") {
@@ -258,11 +265,11 @@ fn preset(c: &DirectiveNode) -> Result<Option<DocStyle>, String> {
 /// The name of a scope construct written `argument` in the content of
 /// `enclosing`: inside it (a namespace in a namespace); on the page
 /// itself, as written (modules are named in full).
-fn nested_name(enclosing: &[String], argument: &str) -> Vec<String> {
+fn nested_name(language: &impl Language, enclosing: &[String], argument: &str) -> Vec<String> {
     enclosing
         .iter()
         .cloned()
-        .chain(split_name(argument))
+        .chain(parts(language, argument))
         .collect()
 }
 
@@ -366,7 +373,8 @@ impl<L: Language> Expansion<'_, L> {
                 placement.fill(&self.renderer.defaults);
                 let (span, construct, name) =
                     (placement.span.0, &placement.construct, &placement.name);
-                let items = match showing::resolve(self.state, &self.vocabulary, &placement) {
+                let found = showing::resolve(language, self.state, &self.vocabulary, &placement);
+                let items = match found {
                     Ok(items) => items,
                     Err(miss) => {
                         let what = match miss {
@@ -477,16 +485,16 @@ pub(crate) enum AutoMiss {
     EmptyGroup,
 }
 
-/// The extracted item of `domain` an auto directive of `construct` names
+/// The extracted item of `language` an auto directive of `construct` names
 /// `name` in `scope`: at that path, else resolved in the scope. It must
 /// fit the construct: the first construct of a kind is its generic one
 /// and takes any item of that kind (`auto-method` a class method); a
 /// finer one takes only its own construct, or an item no finer than its
 /// kind.
 pub(crate) fn find_auto<'s>(
+    language: &impl Language,
     state: &'s State,
     vocabulary: &Vocabulary,
-    domain: &str,
     name: &str,
     scope: &[String],
     construct: &str,
@@ -494,15 +502,21 @@ pub(crate) fn find_auto<'s>(
     let wanted = vocabulary.construct(construct);
     // A header's name is whole: `rect.h` is not the member `h` of `rect`.
     let whole = wanted.is_some_and(|c| c.scope == ScopeKind::Page);
-    let path = if whole {
-        vec![name.to_owned()]
+    let domain = language.domain();
+    let name = if whole {
+        Cow::Borrowed(name)
     } else {
-        split_name(name)
+        language.read_name(name)
+    };
+    let path = if whole {
+        vec![name.clone().into_owned()]
+    } else {
+        split_name(&name)
     };
     let mut found = state.find(domain, &path);
     if found.is_empty()
         && !whole
-        && let Resolved::Found(entry) = state.extracted.0.resolve(domain, name, scope, &|_| true)
+        && let Resolved::Found(entry) = state.extracted.0.resolve(domain, &name, scope, &|_| true)
     {
         found = state.find(domain, &entry.path);
     }
@@ -659,11 +673,11 @@ fn expand(
         };
         match directive(language, vocabulary, &c.name) {
             Some(Directive::SetScope) => {
-                *scope = split_name(argument(c));
+                *scope = parts(language, argument(c));
                 out.push(scope_marker(c.span, language.domain(), scope));
             }
             Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
-                let named = nested_name(enclosing, argument(c));
+                let named = nested_name(language, enclosing, argument(c));
                 if !flag(c, "noindex") {
                     out.push(crate::object_target(
                         language,
@@ -715,7 +729,7 @@ fn expand(
                 ));
             }
             Some(Directive::Describe(construct)) => {
-                let outer = object_scope(c, scope);
+                let outer = object_scope(language, c, scope);
                 let Some(item) = language.describe(&construct, argument(c), &outer) else {
                     let problem = warning(
                         c.span,
@@ -1004,7 +1018,7 @@ fn resolve_scoped(
             && c.kind == MENTION
             && of_domain(c, language.domain())
         {
-            let resolved = mention(lookup, language.domain(), c, page, scope);
+            let resolved = mention(language, lookup, c, page, scope);
             let len = resolved.len();
             nodes.splice(i..=i, resolved);
             i += len;
@@ -1080,8 +1094,8 @@ pub(crate) fn resolve_roles(
 /// A link to what `mention`, a [`MENTION`], names in a scope around it (its
 /// own, or else `scope`), or its text.
 fn mention(
+    language: &impl Language,
     lookup: &Lookup<'_>,
-    domain: &str,
     mention: &mut Custom,
     page: &str,
     scope: &[String],
@@ -1099,10 +1113,10 @@ fn mention(
     let name = target.strip_suffix("()");
     let accept =
         |e: &lsdocs_apidoc::index::Entry| name.is_none() || e.kind.links_with_parentheses();
-    let name = name.unwrap_or(target);
+    let name = &language.read_name(name.unwrap_or(target));
     let found = lookup
         .index
-        .in_scope(domain, name, scope, &accept)
+        .in_scope(language.domain(), name, scope, &accept)
         .or_else(|| {
             let mut fallbacks = lookup.fallbacks.iter();
             fallbacks.find_map(|domain| lookup.index.in_scope(domain, name, &[], &accept))
@@ -1170,6 +1184,8 @@ fn role(
         Some(rest) => (true, rest.to_owned()),
         None => (false, target),
     };
+    let shown_target = target.trim_start_matches('.');
+    let target = language.read_name(shown_target);
     let target = target.trim_start_matches('.').to_owned();
     let accept =
         |e: &lsdocs_apidoc::index::Entry| takes.is_empty() || takes.contains(&e.object_type);
@@ -1185,7 +1201,10 @@ fn role(
                 .collect();
             diagnostics.push(warning(
                 c.span,
-                format!("more than one target for {target:?}: {}", names.join(", ")),
+                format!(
+                    "more than one target for {shown_target:?}: {}",
+                    names.join(", ")
+                ),
             ));
             entries.first().copied()
         }
@@ -1226,7 +1245,7 @@ fn role(
                 .or_else(|| split_name(&target).last().cloned())
                 .unwrap_or_default()
         } else {
-            target.clone()
+            shown_target.to_owned()
         };
         if callable && !shown.ends_with(')') {
             shown.push_str("()");
