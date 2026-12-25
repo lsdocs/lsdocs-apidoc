@@ -352,3 +352,97 @@ fn links_follow_moved_items() {
     assert_eq!(links(&method.overloads[0]), moved);
     assert_eq!(links(&modules[1].item.members[0]), moved);
 }
+
+/// A link may name something as its module does: by what it imports, too.
+#[test]
+fn links_follow_imports() {
+    let names = [
+        "p.a.Own",
+        "p.a.B",
+        "p.a.B.m",
+        "p.a.Renamed",
+        "p.a.Hidden",
+        "p.a.star",
+        "p.a.mod.Y",
+        "p.a.mod.None",
+        "p.a.np.ndarray",
+        "p.a.Path",
+        "p.a.int",
+        "p.a.os.path.X",
+        "p.a.Loop",
+        "p.a",
+        "p.b.X",
+    ];
+    let mut using = module(
+        "p.a",
+        &["Own"],
+        &[
+            "-B=p.b:X",
+            "-Renamed=p._barrel:Z",
+            "-Hidden=p._barrel:H",
+            "-*=p.c",
+            "-mod=p.b",
+            "-np=numpy",
+            "-Path=pathlib:Path",
+            "-Loop=p.a:Loop",
+        ],
+    );
+    using.item.members[0].signature = Some(Signature {
+        links: names
+            .iter()
+            .map(|name| SignatureLink {
+                target: path(name),
+                ..SignatureLink::default()
+            })
+            .collect(),
+        ..Signature::default()
+    });
+    let modules = resolved(vec![
+        module("p", &[], &["Shown=p._barrel:H", "Zed=p._x:Z"]),
+        using,
+        module("p.b", &["X"], &["-Y=p.c:star"]),
+        module("p.c", &["star"], &[]),
+        module("p._barrel", &[], &["Z=p._x:Z", "*=p._x"]),
+        module("p._x", &["Z", "H"], &[]),
+    ]);
+    let own = &modules[1].item.members[0];
+    let links = own.signature.as_ref().unwrap().links.iter();
+    let links: Vec<String> = links.map(|l| l.target.join(".")).collect();
+    assert_eq!(
+        links,
+        [
+            "p.a.Own",
+            "p.b.X",
+            "p.b.X.m",
+            "p.Zed",
+            "p.Shown",
+            "p.c.star",
+            "p.c.star",
+            "p.b.None",
+            "numpy.ndarray",
+            "pathlib.Path",
+            // Not of the module: a builtin, or a module by its full name.
+            "int",
+            "os.path.X",
+            "p.a.Loop",
+            "p.a",
+            "p.b.X",
+        ]
+    );
+}
+
+/// A package names its modules in full, though it imports none.
+#[test]
+fn links_to_modules_of_a_package_stay() {
+    let mut package = module("p", &["A"], &[]);
+    package.item.members[0].signature = Some(Signature {
+        links: vec![SignatureLink {
+            target: path("p.a.X"),
+            ..SignatureLink::default()
+        }],
+        ..Signature::default()
+    });
+    let modules = resolved(vec![package, module("p.a", &["X"], &[])]);
+    let signature = modules[0].item.members[0].signature.as_ref().unwrap();
+    assert_eq!(signature.links[0].target.join("."), "p.a.X");
+}

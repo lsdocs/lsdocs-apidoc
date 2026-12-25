@@ -84,8 +84,12 @@ enum Found {
 /// a re-export ([`Item::reexport_of`]) of an item that is public where it is
 /// defined, and otherwise the item itself, by the name it has here. An item
 /// several modules export so is in the one with the shortest path, and a
-/// re-export in the others. The links in signatures lead to where the items
-/// are then.
+/// re-export in the others.
+///
+/// The links in signatures lead to where the items are then. An extractor
+/// may give one the path of the module it reads and a name as that module
+/// has it, imported (`shapes.Circle`, by `import shapes`) or its own; what
+/// the module does not have is a global, and loses the module's path.
 ///
 /// `read` reads the module at a path that is not one of `modules`, if there
 /// is one and it is not documented itself. It is asked for those that
@@ -97,9 +101,14 @@ pub fn resolve(
     read: &mut dyn FnMut(&[String]) -> Option<Module>,
 ) {
     read_others(modules, read);
-    let mut by_path = BTreeMap::new();
-    for (i, module) in modules.iter().enumerate() {
-        by_path.entry(module.item.path.clone()).or_insert(i);
+    let resolver = Resolver::new(modules, language);
+    let named: Vec<_> = (0..modules.len()).map(|i| resolver.named(i)).collect();
+    for (module, named) in modules.iter_mut().zip(named) {
+        relink(&mut module.item, &|target| {
+            if let Some(path) = named.get(target) {
+                target.clone_from(path);
+            }
+        });
     }
     let mut order: Vec<usize> = (0..modules.len())
         .filter(|&i| modules[i].documented)
@@ -108,13 +117,7 @@ pub fn resolve(
         let path = &modules[i].item.path;
         (path.len(), path.iter().map(String::len).sum::<usize>())
     });
-    let mut resolver = Resolver {
-        modules,
-        by_path,
-        language,
-        moved: BTreeMap::new(),
-        private: BTreeSet::new(),
-    };
+    let mut resolver = Resolver::new(modules, language);
     // Whole modules last: what is exported by its own name too is there.
     let mut slots = Vec::new();
     for i in order {
@@ -143,23 +146,36 @@ pub fn resolve(
         modules[i].item.members.extend(items);
     }
     for module in modules.iter_mut() {
-        retarget(&mut module.item, &moved);
+        // To where what they stand for is, itself or with what it is in.
+        relink(&mut module.item, &|target| {
+            let found = (1..=target.len())
+                .rev()
+                .find_map(|depth| Some((depth, moved.get(&target[..depth])?)));
+            if let Some((depth, to)) = found {
+                target.splice(..depth, to.iter().cloned());
+            }
+        });
     }
 }
 
-/// Lets the links in the signatures of `item` and all it holds lead to
-/// where what they stand for has `moved`, itself or with what it is in.
-fn retarget(item: &mut Item, moved: &BTreeMap<Vec<String>, Vec<String>>) {
+/// Changes the targets of the links in the signatures of `item` and all it
+/// holds.
+fn relink(item: &mut Item, change: &dyn Fn(&mut Vec<String>)) {
     for link in item.signature.iter_mut().flat_map(|s| &mut s.links) {
-        let found = (1..=link.target.len())
-            .rev()
-            .find_map(|depth| Some((depth, moved.get(&link.target[..depth])?)));
-        if let Some((depth, to)) = found {
-            link.target.splice(..depth, to.iter().cloned());
-        }
+        change(&mut link.target);
     }
     for one in item.overloads.iter_mut().chain(&mut item.members) {
-        retarget(one, moved);
+        relink(one, change);
+    }
+}
+
+/// Adds the targets of the links in the signatures of `item` and all it
+/// holds to `out`.
+fn targets<'i>(item: &'i Item, out: &mut BTreeSet<&'i Vec<String>>) {
+    let links = item.signature.iter().flat_map(|s| &s.links);
+    out.extend(links.map(|link| &link.target));
+    for one in item.overloads.iter().chain(&item.members) {
+        targets(one, out);
     }
 }
 
@@ -233,7 +249,68 @@ enum Slot {
     Module(usize, Vec<String>, Box<Item>),
 }
 
-impl<L: Reexports> Resolver<'_, L> {
+impl<'m, L: Reexports> Resolver<'m, L> {
+    fn new(modules: &'m [Module], language: &'m L) -> Self {
+        let mut by_path = BTreeMap::new();
+        for (i, module) in modules.iter().enumerate() {
+            by_path.entry(module.item.path.clone()).or_insert(i);
+        }
+        Self {
+            modules,
+            by_path,
+            language,
+            moved: BTreeMap::new(),
+            private: BTreeSet::new(),
+        }
+    }
+
+    /// The full paths of what the links in the module `i` name as it does.
+    fn named(&self, i: usize) -> BTreeMap<Vec<String>, Vec<String>> {
+        let module = &self.modules[i].item;
+        let mut links = BTreeSet::new();
+        targets(module, &mut links);
+        let named = |target: &Vec<String>| {
+            let name = target.strip_prefix(&module.path[..])?;
+            let path = match self.path_of(i, name) {
+                Some(path) => path,
+                // A module of this one by its full path.
+                None if (module.path.len() + 1..=target.len())
+                    .any(|depth| self.by_path.contains_key(&target[..depth])) =>
+                {
+                    return None;
+                }
+                None => name.to_vec(),
+            };
+            Some((target.clone(), path))
+        };
+        links.into_iter().filter_map(named).collect()
+    }
+
+    /// The path of what the module `i` calls `name`; `None` if it has no
+    /// such name.
+    fn path_of(&self, i: usize, name: &[String]) -> Option<Vec<String>> {
+        let path_of = |i: usize| self.modules[i].item.path.clone();
+        let Some((first, rest)) = name.split_first() else {
+            return Some(path_of(i));
+        };
+        let mut path = match self.find(i, first, &mut BTreeSet::new())? {
+            Found::Module(module) => {
+                if let Some(path) = self.path_of(module, rest) {
+                    return Some(path);
+                }
+                path_of(module)
+            }
+            Found::Item(module, own) => {
+                let mut path = path_of(module);
+                path.push(own);
+                path
+            }
+            Found::Elsewhere(path) => path,
+        };
+        path.extend_from_slice(rest);
+        Some(path)
+    }
+
     /// What the module `i`, shown at `path`, exports of others.
     fn exports(&mut self, i: usize, path: &[String]) -> Vec<Slot> {
         let mut out = Vec::new();
