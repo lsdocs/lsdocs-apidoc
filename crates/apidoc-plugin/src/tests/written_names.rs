@@ -395,3 +395,59 @@ async fn a_copy_reads_the_name_as_its_own_language() {
         assert_eq!(warnings(&out).is_empty(), copied, "{from}");
     }
 }
+
+/// A page that describes `inner`, a member, inside the class `Square`.
+fn inside_square(inner: &str) -> String {
+    format!(":::{{fk:class}} shapes.Square\n```{{fk:{inner}\n```\n:::\n")
+}
+
+/// The name of the class may be repeated in it, as Sphinx has it.
+#[tokio::test]
+async fn a_member_described_in_its_class_may_name_the_class() {
+    for inner in [
+        "method} scale(by)",
+        "method} Square:scale(by)",
+        "method} Square.scale(by)",
+        "method} shapes.Square:scale(by)",
+    ] {
+        let out = page(Colons, &inside_square(inner), json!({"items": []})).await;
+        assert_eq!(warnings(&out), [""; 0], "{inner}");
+        assert_eq!(
+            shown(&out),
+            ["shapes.Square", "shapes.Square.scale"],
+            "{inner}"
+        );
+        let targets: Vec<String> = super::link_targets(&out)
+            .into_iter()
+            .map(|(name, ..)| name)
+            .collect();
+        assert_eq!(targets, ["shapes.Square", "shapes.Square.scale"], "{inner}");
+    }
+}
+
+/// One of the class's own name is in it, and so is what only starts alike.
+#[tokio::test]
+async fn a_member_named_as_its_class_is_in_it() {
+    for (inner, path) in [
+        ("method} Square(by)", "shapes.Square.Square"),
+        ("method} Square.Square(by)", "shapes.Square.Square"),
+        ("method} Squares.scale(by)", "shapes.Square.Squares.scale"),
+        ("method} shapes.scale(by)", "shapes.Square.shapes.scale"),
+    ] {
+        let out = page(Fake, &inside_square(inner), json!({"items": []})).await;
+        assert_eq!(shown(&out), ["shapes.Square", path], "{inner}");
+    }
+}
+
+/// A scope set for what follows is not what a name is written in.
+#[tokio::test]
+async fn a_name_after_a_scope_is_in_it() {
+    let md = "```{fk:current-module} shapes\n```\n\n```{fk:function} shapes.twice(x)\n```\n";
+    let out = page(Fake, md, json!({"items": []})).await;
+    assert_eq!(shown(&out), ["shapes.shapes.twice"]);
+
+    let md = ":::{fk:class} shapes.Square\n```{fk:current-module} shapes\n```\n\n\
+              ```{fk:function} Square.Square.f(x)\n```\n:::\n";
+    let out = page(Fake, md, json!({"items": []})).await;
+    assert_eq!(shown(&out), ["shapes.Square", "shapes.Square.Square.f"]);
+}

@@ -82,6 +82,30 @@ fn object_scope(language: &impl Language, c: &DirectiveNode, scope: &[String]) -
     }
 }
 
+/// The item the object directive `c` of `construct` describes, written in
+/// `scope`; `None` if its signature makes no sense. In the content of
+/// `enclosing`, its name may repeat the end of that one's: `Square.scale`
+/// in `Square` is `scale`.
+fn described_item(
+    language: &impl Language,
+    construct: &Construct,
+    c: &DirectiveNode,
+    scope: &[String],
+    enclosing: &[String],
+) -> Option<Item> {
+    let outer = object_scope(language, c, scope);
+    let mut item = language.describe(construct, argument(c), &outer)?;
+    if outer == enclosing
+        && let Some(name) = item.path.strip_prefix(enclosing)
+        && let Some(repeated) = (1..name.len())
+            .rev()
+            .find(|&len| enclosing.ends_with(&name[..len]))
+    {
+        item.path.drain(outer.len()..outer.len() + repeated);
+    }
+    Some(item)
+}
+
 /// What a page's walk finds: the items it describes and those it places.
 #[derive(Default)]
 struct Found {
@@ -171,8 +195,7 @@ fn walk_nodes(language: &impl Language, nodes: &[Node], scope: &[String]) -> Fou
                     walk(language, vocabulary, &c.children, scope, enclosing, out);
                 }
                 Some(Directive::Describe(construct)) => {
-                    let outer = object_scope(language, c, scope);
-                    match language.describe(&construct, argument(c), &outer) {
+                    match described_item(language, &construct, c, scope, enclosing) {
                         Some(item) => {
                             if !flag(c, "noindex") {
                                 out.described.push((
@@ -729,8 +752,7 @@ fn expand(
                 ));
             }
             Some(Directive::Describe(construct)) => {
-                let outer = object_scope(language, c, scope);
-                let Some(item) = language.describe(&construct, argument(c), &outer) else {
+                let Some(item) = described_item(language, &construct, c, scope, enclosing) else {
                     let problem = warning(
                         c.span,
                         format!("{}: cannot read the signature {:?}", c.name, argument(c)),

@@ -57,7 +57,8 @@
 //!   all from the language's [`Vocabulary`] and nothing else: for each
 //!   construct, `.. <domain>:<construct>:: signature` describes one by
 //!   hand (`py:class-method`, `cpp:namespace`; its content may hold the
-//!   constructs inside it) and `.. <domain>:auto-<construct>:: name`
+//!   constructs inside it, which may repeat its name: `File.read` in
+//!   `File` is `read` there) and `.. <domain>:auto-<construct>:: name`
 //!   places an extracted item of that construct in a page; the
 //!   scope directive (`current-module`) sets the current scope without
 //!   describing anything; `` :<domain>:<role>:`name` `` links to an item,

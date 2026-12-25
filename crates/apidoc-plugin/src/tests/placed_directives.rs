@@ -516,3 +516,31 @@ async fn findings_on_blank_lines_are_reported() {
     let found = super::lint(&out);
     assert_eq!(found.len(), 2, "{found:?}");
 }
+
+/// So the warning about a name that is not there is where it is written.
+#[tokio::test]
+async fn see_also_points_into_its_file() {
+    let source = "fk pkg\n# The nope, helper() and gone.\n# \n# @param x nope\n# @see nope\n# @see helper(), gone.\n# @see https://example.com/a\n";
+    let options = json!({"items": pkg_in(source), "doc_style": "jsdoc"});
+    let out = build_run(&[("guide.md", PLACE_PKG)], options).await;
+    let (guide, _) = &out.documents[0];
+    let files = [("src/pkg.fk", source)];
+    assert_eq!(
+        places(guide, &files, |n| matches!(
+            n,
+            Node::PendingReference(_) | Node::Link(_)
+        )),
+        [
+            ("src/pkg.fk", "nope"),
+            ("src/pkg.fk", "helper()"),
+            ("src/pkg.fk", "gone"),
+            ("src/pkg.fk", "https://example.com/a"),
+        ]
+    );
+    let lines = guide
+        .descendants()
+        .filter(|n| matches!(n, Node::PendingReference(_)))
+        .filter_map(Node::span)
+        .map(|s| source[..s.start as usize].matches('\n').count());
+    assert_eq!(lines.collect::<Vec<_>>(), [4, 5, 5]);
+}
