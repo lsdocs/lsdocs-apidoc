@@ -26,13 +26,122 @@ pub fn anchor(domain: &str, path: &[String]) -> String {
 }
 
 /// Splits a reference into the parts of a qualified name, at `.` and
-/// `::` (`a::b.c` is `a`, `b`, `c`).
+/// `::` (`a::b.c` is `a`, `b`, `c`). Arguments in angle brackets are part of
+/// a name, spaced in one way however they are written: `Vec< T* >` is
+/// `Vec<T *>`.
 pub fn split_name(name: &str) -> Vec<String> {
-    name.split("::")
-        .flat_map(|p| p.split('.'))
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect()
+    let mut parts = vec![String::new()];
+    let mut at = 0;
+    while let Some(c) = name[at..].chars().next() {
+        let rest = &name[at..];
+        let last = parts.len() - 1;
+        if c == '<'
+            && !matches!(parts[last].trim_end(), "operator" | "operator<")
+            && let Some(end) = end_of_arguments(rest)
+        {
+            parts[last].push('<');
+            parts[last].push_str(&spaced(&rest[1..end - 1]));
+            parts[last].push('>');
+            at += end;
+        } else if c == '.' || rest.starts_with("::") {
+            parts.push(String::new());
+            at += if c == '.' { 1 } else { 2 };
+        } else {
+            parts[last].push(c);
+            at += c.len_utf8();
+        }
+    }
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// Where the arguments in angle brackets that `text` starts with end, after
+/// the last bracket. One in other brackets or quotes, or that is part of an
+/// operator (`<=`), opens or closes nothing.
+pub fn end_of_arguments(text: &str) -> Option<usize> {
+    let mut angles = 0usize;
+    let mut others = 0usize;
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
+        if let Some(length) = quoted(rest) {
+            at += length;
+            continue;
+        }
+        let operator = ["<=>", "->", "<=", "<<", ">="]
+            .iter()
+            .find(|o| rest.starts_with(**o));
+        if let Some(operator) = operator
+            && angles > 0
+        {
+            at += operator.len();
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' => others += 1,
+            ')' | ']' | '}' => others = others.checked_sub(1)?,
+            '<' if others == 0 => angles += 1,
+            '>' if others == 0 => angles = angles.checked_sub(1)?,
+            _ => {}
+        }
+        at += c.len_utf8();
+        if angles == 0 {
+            return (c == '>').then_some(at);
+        }
+    }
+    None
+}
+
+/// How long the string or character that `text` starts with is, if it does:
+/// `'a` alone is a lifetime.
+fn quoted(text: &str) -> Option<usize> {
+    let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let mut inside = text[1..].char_indices();
+    let mut count = 0;
+    while let Some((at, c)) = inside.next() {
+        if c == quote {
+            return (count > 0 || quote == '"').then_some(at + 2);
+        }
+        if c == '\\' {
+            inside.next();
+        } else if quote == '\'' && count > 0 {
+            return None;
+        }
+        count += 1;
+    }
+    None
+}
+
+/// The arguments `text` with spaces only between words, after a comma, and
+/// before a `*`, `&` or `const` that follows a type. What is quoted stays as it is.
+fn spaced(text: &str) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        if c.is_whitespace() {
+            space = true;
+            at += c.len_utf8();
+            continue;
+        }
+        if let Some(last) = out.chars().next_back() {
+            let qualifier = ["const", "volatile"].iter().any(|q| {
+                let after = text[at..].strip_prefix(q);
+                after.is_some_and(|a| !a.starts_with(is_word))
+            });
+            let words = space && is_word(last) && is_word(c) || last == '>' && qualifier;
+            let pointer = matches!(c, '*' | '&') && (is_word(last) || last == '>');
+            if last == ',' || words || pointer {
+                out.push(' ');
+            }
+        }
+        let length = quoted(&text[at..]).unwrap_or(c.len_utf8());
+        out.push_str(&text[at..at + length]);
+        at += length;
+        space = false;
+    }
+    out
 }
 
 /// An item's entry in the [`Index`].
@@ -161,8 +270,8 @@ impl Index {
     /// `scope` (the qualified name of the module or type the reference is
     /// in): first relative to the scope and each scope around it, then as
     /// the end of exactly one qualified name. A name not found as
-    /// written is looked up again with each part holding `.` or `::`
-    /// split, as the reference is, so a header (`point.h`) is found by its
+    /// written is looked up again with each part read as the reference is, split
+    /// where it holds `.` or `::`, so a header (`point.h`) is found by its
     /// whole name without shadowing a member (`h` of `struct rect`). Only
     /// entries `accept` takes match (`:py:func:` takes functions and methods).
     pub fn resolve(
@@ -201,7 +310,10 @@ impl Index {
         // Then with each part holding a separator split, as the reference is.
         let split = candidates
             .iter()
-            .filter(|e| e.path.iter().any(|p| p.contains('.') || p.contains("::")))
+            .filter(|e| {
+                let whole = |p: &String| !(p.contains(['.', '<']) || p.contains("::"));
+                !e.path.iter().all(whole)
+            })
             .map(|e| {
                 (
                     *e,
@@ -446,6 +558,82 @@ mod tests {
             found(index.resolve("c", "geo/shapes.hpp", &[], &|_| true)),
             "c.geo/shapes.hpp"
         );
+    }
+
+    /// What is in angle brackets is part of the name, however it is
+    /// spaced; the ones of an operator are not brackets.
+    #[test]
+    fn names_with_arguments() {
+        let split = |name: &str| split_name(name);
+        assert_eq!(split("geo::Vec<bool>"), ["geo", "Vec<bool>"]);
+        assert_eq!(split("Vec<std::string>::at"), ["Vec<std::string>", "at"]);
+        assert_eq!(split("Map< K,V< int > >"), ["Map<K, V<int>>"]);
+        for spelling in ["Vec<T*>", "Vec<T *>", "Vec< T  * >"] {
+            assert_eq!(split(spelling), ["Vec<T *>"]);
+        }
+        assert_eq!(split("F<const  T&, V<T>*>"), ["F<const T &, V<T> *>"]);
+        assert_eq!(split("A<(1>2)>::b"), ["A<(1>2)>", "b"]);
+        assert_eq!(split("F<X<sizeof(a->b)>>"), ["F<X<sizeof(a->b)>>"]);
+        for operator in ["operator<", "operator<<", "operator<=>", "operator->"] {
+            assert_eq!(split(&format!("V::{operator}")), ["V", operator]);
+        }
+        assert_eq!(split("V<int>::operator<"), ["V<int>", "operator<"]);
+        // Operators and what is quoted close nothing.
+        for (written, name) in [
+            (
+                "Tr<T, sizeof(T) <= sizeof(std::i64)>",
+                "Tr<T, sizeof(T)<=sizeof(std::i64)>",
+            ),
+            ("Sh<1 << 3>", "Sh<1<<3>"),
+            ("Ge<N >= 3>", "Ge<N>=3>"),
+            ("Ge<(a <=> b) == 0>", "Ge<(a<=>b)==0>"),
+            ("Sw<a <=> b>", "Sw<a<=>b>"),
+            ("Esc< '<' >", "Esc<'<'>"),
+            ("Esc<'>', '\\''>", "Esc<'>', '\\''>"),
+            ("Esc<'('>", "Esc<'('>"),
+            ("Esc<' '>", "Esc<' '>"),
+            ("Str<\"a  >\\\" b\">", "Str<\"a  >\\\" b\">"),
+            // Lifetimes are not quoted.
+            ("Cow<'a,'b, str>", "Cow<'a, 'b, str>"),
+            ("V<geo::V<int>const>", "V<geo::V<int> const>"),
+            ("G<(1 > constant)>", "G<(1>constant)>"),
+            ("n<1'000>", "n<1'000>"),
+        ] {
+            assert_eq!(split(written), [name], "{written}");
+            assert_eq!(split(name), [name]);
+        }
+        assert_eq!(split("a<b.c"), ["a<b", "c"]);
+        assert_eq!(split("a.b::c"), ["a", "b", "c"]);
+    }
+
+    /// A specialization is found by its arguments, and is not its template.
+    #[test]
+    fn names_with_arguments_resolve() {
+        let mut index = Index::new();
+        for path in [
+            &["geo", "Vec"][..],
+            &["geo", "Vec", "at"],
+            &["geo", "Vec<geo::Circle>"],
+            &["geo", "Vec<geo::Circle>", "at"],
+            // As a language wrote it.
+            &["geo", "Map<K,V>"],
+        ] {
+            let path: Vec<String> = path.iter().map(|p| (*p).to_owned()).collect();
+            index.add(Entry {
+                domain: "cpp".into(),
+                anchor: anchor("cpp", &path),
+                object_type: "class".into(),
+                path,
+                kind: ItemKind::Class,
+                page: "a.md".into(),
+            });
+        }
+        let at = |name: &str| found(index.resolve("cpp", name, &[], &|_| true)).to_owned();
+        assert_eq!(at("Vec"), "cpp.geo.Vec");
+        assert_eq!(at("Vec< geo::Circle >"), "cpp.geo.Vec<geo::Circle>");
+        assert_eq!(at("Vec<geo::Circle>::at"), "cpp.geo.Vec<geo::Circle>.at");
+        assert_eq!(at("geo::Vec::at"), "cpp.geo.Vec.at");
+        assert_eq!(at("Map<K, V>"), "cpp.geo.Map<K,V>");
     }
 
     /// A name found as written wins over one that matches only once split:
