@@ -351,18 +351,14 @@ impl<'a, L: Language> Renderer<'a, L> {
         let mut spans = Vec::new();
         let mut at = 0;
         for part in parts {
-            let found = locator.locate(part);
-            if found.is_empty() {
-                return None;
-            }
-            spans.extend(found.into_iter().map(|s| OriginSpan {
+            spans.extend(locator.locate(part).into_iter().map(|s| OriginSpan {
                 text: Span::new(s.text[0] + at, s.text[1] + at),
                 source: Span::new(s.source[0], s.source[1]),
             }));
             // A blank line joins the parts.
             at += u32::try_from(part.len() + 2).ok()?;
         }
-        Some(Origin {
+        (!spans.is_empty()).then_some(Origin {
             source,
             offset: 0,
             spans,
@@ -428,7 +424,11 @@ impl<'a, L: Language> Renderer<'a, L> {
                     for d in result.diagnostics {
                         if from.is_some() {
                             // Spans and source point into the doc comment.
-                            self.push(located(d));
+                            // Copied text has no place in it: it is linted
+                            // where it is written.
+                            if !d.lint || d.span.is_some() {
+                                self.push(located(d));
+                            }
                         } else if !d.lint {
                             // Spans are the piece's own: report without.
                             self.warn(format!("in a doc comment: {}", d.message));

@@ -387,3 +387,79 @@ async fn placed_nodes_of_another_domain() {
     );
     assert_eq!(places(&out.documents[1].0, &files, reference), [expected]);
 }
+
+/// Text copied into a doc comment has no place in its file; what the
+/// comment itself says around it has.
+#[tokio::test]
+async fn copies_leave_the_rest_its_places() {
+    let f = "As :fk:func:`mine`.\n\\copydoc g\nLast see:fk:func:`glued` word.\n";
+    let g = "Theirs is :fk:func:`theirs`, see:fk:func:`twice`.\n";
+    let source = format!("{f}{g}");
+    let at = |line: &str| u32::try_from(source.find(line).unwrap()).unwrap();
+    let located = |name: &str, docs: &str, lines: &[u32]| {
+        json!({
+            "kind": "function", "path": ["pkg", name], "docs": docs,
+            "docs_map": lsdocs_apidoc::docs_map_of_lines(docs, lines),
+            "location": {"file": "src/pkg.fk", "line": 1},
+        })
+    };
+    let members = [
+        located("f", f, &[at("As"), at("\\copydoc"), at("Last")]),
+        located("g", g, &[at("Theirs")]),
+    ];
+    let page = "```{fk:auto-function} pkg.f\n```\n\n```{fk:auto-function} pkg.g\n```\n";
+    let out = build_run(
+        &[("a.md", page)],
+        json!({
+            "items": [{"kind": "module", "path": ["pkg"], "members": members}],
+            "doc_format": "rst", "doc_style": "doxygen",
+        }),
+    )
+    .await;
+
+    let files = [("a.md", page), ("src/pkg.fk", source.as_str())];
+    let reference = |n: &Node| matches!(n, Node::PendingReference(_));
+    assert_eq!(
+        places(&out.documents[0].0, &files, reference),
+        [
+            ("src/pkg.fk", ":fk:func:`mine`"),
+            ("a.md", "```{fk:auto-function} pkg.f\n```"),
+            ("src/pkg.fk", ":fk:func:`theirs`"),
+        ]
+    );
+    // Once each, where they are written.
+    let mut found: Vec<u32> = super::lint(&out).into_iter().map(|f| f.2).collect();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [at("see:fk:func:`glued`") + 3, at("see:fk:func:`twice`") + 3]
+    );
+}
+
+/// Also if a section stands between the text and what is copied.
+#[tokio::test]
+async fn copies_after_a_section_leave_the_rest_its_places() {
+    let source = "As {fk:func}`mine`.\n\n@param x It.\n\n\\copydoc g\n";
+    let g = json!({"kind": "function", "path": ["pkg", "g"], "docs": "Theirs."});
+    let f = json!({
+        "kind": "function", "path": ["pkg", "f"], "docs": source,
+        "docs_map": lsdocs_apidoc::docs_map_of_lines(source, &[0, 20, 21, 34, 35]),
+        "location": {"file": "src/pkg.fk", "line": 1},
+    });
+    let out = build_run(
+        &[("a.md", "```{fk:auto-function} pkg.f\n```\n")],
+        json!({
+            "items": [{"kind": "module", "path": ["pkg"], "members": [f, g]}],
+            "doc_style": "doxygen",
+        }),
+    )
+    .await;
+    let document = &out.documents[0].0;
+    let theirs = |n: &Node| matches!(n, Node::Text(t) if t.value == "Theirs.");
+    assert!(document.descendants().any(theirs), "{document:?}");
+    let reference = |n: &Node| matches!(n, Node::PendingReference(_));
+    assert_eq!(
+        places(document, &[("src/pkg.fk", source)], reference),
+        [("src/pkg.fk", "{fk:func}`mine`")]
+    );
+}
