@@ -194,8 +194,10 @@ pub(super) fn parse(text: &str, style: DocStyle, fences: bool) -> Docs {
     // The body in runs of consecutive lines.
     let mut body: Vec<Vec<&str>> = Vec::new();
     let mut tagged: Vec<(Tag, Vec<&str>)> = Vec::new();
+    // The number of the first line of each.
+    let mut starts: Vec<usize> = Vec::new();
     let mut into = Into::Body(false);
-    for line in text.lines() {
+    for (number, line) in text.lines().enumerate() {
         let in_code = code.holds(line);
         let tag = tag(line, style).filter(|_| {
             // A decorator in an example's code; no tag starts so.
@@ -229,6 +231,7 @@ pub(super) fn parse(text: &str, style: DocStyle, fences: bool) -> Docs {
                 }
                 tag => {
                     tagged.push((tag, vec![rest]));
+                    starts.push(number);
                     Into::Tag
                 }
             };
@@ -265,7 +268,10 @@ pub(super) fn parse(text: &str, style: DocStyle, fences: bool) -> Docs {
         }
     }
     let mut docs = Docs::default();
-    for (tag, lines) in tagged {
+    for ((tag, lines), start) in tagged.into_iter().zip(starts) {
+        if tag == Tag::SeeAlso {
+            docs.see_also_lines.push((start, start + lines.len()));
+        }
         add(&mut docs, tag, &lines, style);
     }
     let mut parts: Vec<String> = body.iter().map(|lines| block(lines)).collect();

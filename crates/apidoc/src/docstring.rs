@@ -134,6 +134,11 @@ pub struct Docs {
     /// text in the comment's markup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub see_also: Vec<String>,
+    /// The runs of lines of the comment that `see_also` is written in: the
+    /// first of each, counted from 0, and the one after its last. For
+    /// [`Locator::locate_related`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub see_also_lines: Vec<(usize, usize)>,
     /// The default value of the item itself (`@defaultValue`), in the
     /// comment's markup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,6 +432,9 @@ fn google(text: &str) -> Docs {
             Section::Returns | Section::Yields => google_return(content),
             _ => Vec::new(),
         };
+        if kind == Section::SeeAlso {
+            docs.see_also_lines.push((start, i));
+        }
         add_section(&mut docs, kind, title, entries, block(content));
     }
     docs.body = block(&body);
@@ -567,6 +575,9 @@ fn numpy(text: &str) -> Docs {
         } else {
             entries
         };
+        if kind == Section::SeeAlso {
+            docs.see_also_lines.push((start, i));
+        }
         add_section(&mut docs, kind, title, entries, block(content));
     }
     docs.body = block(&body);
@@ -637,11 +648,11 @@ fn field(line: &str) -> Option<(&str, &str)> {
 fn sphinx(text: &str) -> Docs {
     let mut docs = Docs::default();
     let mut body = Vec::new();
-    // (field name words, text lines)
-    let mut fields: Vec<(Vec<String>, Vec<&str>)> = Vec::new();
+    // (field name words, text lines, the number of the first)
+    let mut fields: Vec<(Vec<String>, Vec<&str>, usize)> = Vec::new();
     // Whether the last field goes on: to the next unindented line.
     let mut open = false;
-    for line in text.lines() {
+    for (number, line) in text.lines().enumerate() {
         let trimmed = line.trim_start();
         if indent_of(line) == 0
             && let Some((name, value)) = field(trimmed)
@@ -650,12 +661,12 @@ fn sphinx(text: &str) -> Docs {
                 .split_whitespace()
                 .map(|w| w.replace("\\:", ":"))
                 .collect();
-            fields.push((words, vec![value.trim()]));
+            fields.push((words, vec![value.trim()], number));
             open = true;
             continue;
         }
         match fields.last_mut() {
-            Some((_, lines)) if open && (line.trim().is_empty() || indent_of(line) > 0) => {
+            Some((_, lines, _)) if open && (line.trim().is_empty() || indent_of(line) > 0) => {
                 lines.push(line);
             }
             _ => {
@@ -670,7 +681,7 @@ fn sphinx(text: &str) -> Docs {
     }
     let mut types: Vec<(String, String)> = Vec::new();
     let mut rtype = None;
-    for (words, lines) in fields {
+    for (words, lines, first) in fields {
         let text = join_continued(&lines);
         let kind = words.first().map_or("", String::as_str);
         match (kind, &words[1..]) {
@@ -709,7 +720,10 @@ fn sphinx(text: &str) -> Docs {
             }
             ("deprecated", _) => docs.deprecated = Some(text),
             ("versionadded" | "since", _) => docs.since = Some(text),
-            ("seealso" | "see", _) => docs.see_also.extend(tags::related(&text)),
+            ("seealso" | "see", _) => {
+                docs.see_also.extend(tags::related(&text));
+                docs.see_also_lines.push((first, first + lines.len()));
+            }
             (other, _) => docs.sections.push((other.to_owned(), text)),
         }
     }
@@ -999,6 +1013,44 @@ impl<'a> Locator<'a> {
         }
         out
     }
+
+    /// The bytes in the source of `name`, one of [`Docs::see_also`] of the
+    /// comment, `docs`: a name or a URL. `None` if unknown.
+    pub fn locate_related(&self, docs: &Docs, name: &str) -> Option<[u32; 2]> {
+        let mut numbers = docs.see_also_lines.iter().flat_map(|&(from, to)| from..to);
+        let (number, column) = numbers.find_map(|number| {
+            let line = self.lines.get(number)?;
+            let mut found = line.match_indices(name);
+            let (column, _) = found.find(|(at, _)| {
+                starts_related(&line[..*at]) && ends_related(&line[at + name.len()..])
+            })?;
+            Some((number, column))
+        })?;
+        let from = self.starts[number] + column;
+        let to = from + name.len();
+        let mapped = map_run(self.pairs(from, to), from, to, 0)?;
+        Some([mapped.first()?.source[0], mapped.last()?.source[1]])
+    }
+}
+
+/// Whether one of a list of related items may start after `before`, on its
+/// line: there is a comma, a tag or the marker of a list item, or nothing.
+fn starts_related(before: &str) -> bool {
+    let trimmed = before.trim_end();
+    if trimmed.is_empty() || trimmed.ends_with(',') {
+        return true;
+    }
+    let word = trimmed.rsplit(char::is_whitespace).next();
+    trimmed.len() < before.len()
+        && word.is_some_and(|w| matches!(w, "-" | "*") || w.starts_with(['@', '\\', ':']))
+}
+
+/// Whether one of a list of related items may end before `after`, on its
+/// line: there is a comma, or a full stop or a description's colon and then
+/// a space, or nothing.
+fn ends_related(after: &str) -> bool {
+    let after = after.strip_prefix(['.', ':']).unwrap_or(after);
+    after.is_empty() || after.starts_with(|c: char| c == ',' || c.is_whitespace())
 }
 
 /// The bytes of `line` from its end, without the whitespace there.
@@ -1464,6 +1516,64 @@ mod locate_tests {
             starts(&locate("x: x\n", &docs_map_of_lines("x: x\n", &[5]), "x")),
             [8]
         );
+    }
+
+    /// The text of each related item of `docs` where it is found, with its
+    /// line.
+    fn related(docs: &str, style: DocStyle) -> Vec<(usize, String)> {
+        // Each byte is twice as far in the source.
+        let map: Vec<DocSpan> = (0..)
+            .take(docs.len())
+            .map(|i| DocSpan {
+                text: [i, i + 1],
+                source: [2 * i, 2 * i + 2],
+            })
+            .collect();
+        let parsed = parse(docs, style);
+        let locator = Locator::new(docs, &map);
+        parsed
+            .see_also
+            .iter()
+            .filter_map(|name| locator.locate_related(&parsed, name))
+            .map(|[from, to]| (from as usize / 2, to as usize / 2))
+            .map(|(from, to)| (docs[..from].matches('\n').count(), docs[from..to].into()))
+            .collect()
+    }
+
+    #[test]
+    fn locate_related_in_every_style() {
+        let found = |lines: &[(usize, &str)]| -> Vec<(usize, String)> {
+            lines.iter().map(|&(l, n)| (l, n.to_owned())).collect()
+        };
+        let tags = "b, a and f\n@param a b\n@see b.a, a, f(int, char).\n@see - b\n";
+        let expected = [(2, "b.a"), (2, "a"), (2, "f(int, char)"), (3, "b")];
+        assert_eq!(related(tags, DocStyle::Jsdoc), found(&expected));
+        assert_eq!(related(tags, DocStyle::Doxygen), found(&expected));
+        assert_eq!(
+            related("a\n\n:param a: b\n:see: b,\n    a\n", DocStyle::Sphinx),
+            found(&[(3, "b"), (4, "a")])
+        );
+        assert_eq!(
+            related(
+                "a\n\nSee Also:\n    b: Not a.\n    a.b, a\n",
+                DocStyle::Google
+            ),
+            found(&[(3, "b"), (4, "a.b"), (4, "a")])
+        );
+        assert_eq!(
+            related(
+                "a\n\nSee Also\n--------\nb : Not a.\na\n\nNotes\n-----\nb\n",
+                DocStyle::Numpy
+            ),
+            found(&[(4, "b"), (5, "a")])
+        );
+    }
+
+    #[test]
+    fn locate_related_not_in_the_source() {
+        let docs = "@see a\n";
+        let parsed = parse(docs, DocStyle::Jsdoc);
+        assert_eq!(Locator::new(docs, &[]).locate_related(&parsed, "a"), None);
     }
 
     #[test]

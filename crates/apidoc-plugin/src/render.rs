@@ -911,7 +911,14 @@ impl<'a, L: Language> Renderer<'a, L> {
         }
         if !docs.see_also.is_empty() {
             out.push(field_title("See also"));
-            out.extend(self.related(&docs.see_also, &get));
+            let place = |name: &str| {
+                self.file(item)?;
+                let [start, end] = locator.locate_related(&docs, name)?;
+                Some(Span::new(start, end))
+            };
+            // Names and URLs are at their places in the file, like the rest.
+            let named = |node| self.for_page(item, vec![node]);
+            out.extend(self.related(&docs.see_also, &get, &place, &named));
         }
         let problems = self.resolve(&mut out, item, page, index);
         for problem in problems.into_iter().filter_map(|p| place.locate(p)) {
@@ -921,8 +928,16 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 
     /// The "see also" of a doc comment: `items` in one paragraph, up to
-    /// one that is more than a paragraph.
-    fn related(&self, items: &[String], parsed: &dyn Fn(&str) -> Vec<Node>) -> Vec<Node> {
+    /// one that is more than a paragraph. `place` is where a name or a URL
+    /// is in the item's file, and `named` puts a node with such a span on
+    /// the page.
+    fn related(
+        &self,
+        items: &[String],
+        parsed: &dyn Fn(&str) -> Vec<Node>,
+        place: &dyn Fn(&str) -> Option<Span>,
+        named: &dyn Fn(Node) -> Vec<Node>,
+    ) -> Vec<Node> {
         let mut out = Vec::new();
         let mut children: Vec<Node> = Vec::new();
         let paragraph = |children| {
@@ -934,8 +949,8 @@ impl<'a, L: Language> Renderer<'a, L> {
         for item in items {
             let nodes = if docstring::is_name(item) {
                 let name = docstring::without_parameters(item);
-                vec![Node::Role(Role {
-                    span: None,
+                named(Node::Role(Role {
+                    span: place(item),
                     name: format!("{}:obj", self.language.domain()),
                     text: if name == item {
                         item.clone()
@@ -943,13 +958,14 @@ impl<'a, L: Language> Renderer<'a, L> {
                         format!("{item} <{name}>")
                     },
                     children: vec![text(item)],
-                })]
+                }))
             } else if docstring::is_url(item) {
-                vec![Node::Link(Link {
+                named(Node::Link(Link {
+                    span: place(item),
                     url: item.clone(),
                     children: vec![text(item)],
                     ..Link::default()
-                })]
+                }))
             } else {
                 let mut nodes = parsed(item);
                 match nodes.as_mut_slice() {
