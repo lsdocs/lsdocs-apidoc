@@ -17,6 +17,7 @@ mod pages_layout;
 mod pages_templates;
 mod placed_directives;
 mod reexports;
+mod signature_links;
 
 use std::path::Path;
 

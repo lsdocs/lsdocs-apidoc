@@ -100,10 +100,14 @@ impl Extract {
     }
 }
 
+/// Bumped when an extraction holds more than one cached before did.
+const FORMAT: u32 = 1;
+
 /// The cache key of an extraction: the plugin's version, its settings but
 /// for `pages`, and the family's own key (a toolchain's version).
 pub(crate) fn cache_key(version: &str, settings: &Value, own: &str) -> String {
     let mut hasher = DefaultHasher::new();
+    FORMAT.hash(&mut hasher);
     version.hash(&mut hasher);
     let mut settings = settings.clone();
     if let Some(settings) = settings.as_object_mut() {

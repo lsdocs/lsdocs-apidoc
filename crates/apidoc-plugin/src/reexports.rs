@@ -49,7 +49,8 @@ pub trait Reexports {
     fn text(&self, name: &str, module: &str, item: Option<&str>) -> String;
 
     /// Gives `item` the name `name` where its signature shows it, before it
-    /// is moved to where it is exported so.
+    /// is moved to where it is exported so ([`Signature::replace`] keeps
+    /// its links right).
     fn rename(&self, _item: &mut Item, _name: &str) {}
 
     /// Makes `item`, moved to where it is exported, with its new path, what
@@ -83,7 +84,8 @@ enum Found {
 /// a re-export ([`Item::reexport_of`]) of an item that is public where it is
 /// defined, and otherwise the item itself, by the name it has here. An item
 /// several modules export so is in the one with the shortest path, and a
-/// re-export in the others.
+/// re-export in the others. The links in signatures lead to where the items
+/// are then.
 ///
 /// `read` reads the module at a path that is not one of `modules`, if there
 /// is one and it is not documented itself. It is asked for those that
@@ -123,8 +125,41 @@ pub fn resolve(
         .into_iter()
         .map(|(i, slots)| (i, resolver.fill(slots, &mut vec![i])))
         .collect();
+    let moved: BTreeMap<Vec<String>, Vec<String>> = resolver
+        .moved
+        .iter()
+        .filter_map(|(found, to)| {
+            let (m, name) = match found {
+                Found::Item(m, name) => (m, Some(name)),
+                Found::Module(m) => (m, None),
+                Found::Elsewhere(_) => return None,
+            };
+            let mut from = resolver.modules[*m].item.path.clone();
+            from.extend(name.cloned());
+            Some((from, to.clone()))
+        })
+        .collect();
     for (i, items) in added {
         modules[i].item.members.extend(items);
+    }
+    for module in modules.iter_mut() {
+        retarget(&mut module.item, &moved);
+    }
+}
+
+/// Lets the links in the signatures of `item` and all it holds lead to
+/// where what they stand for has `moved`, itself or with what it is in.
+fn retarget(item: &mut Item, moved: &BTreeMap<Vec<String>, Vec<String>>) {
+    for link in item.signature.iter_mut().flat_map(|s| &mut s.links) {
+        let found = (1..=link.target.len())
+            .rev()
+            .find_map(|depth| Some((depth, moved.get(&link.target[..depth])?)));
+        if let Some((depth, to)) = found {
+            link.target.splice(..depth, to.iter().cloned());
+        }
+    }
+    for one in item.overloads.iter_mut().chain(&mut item.members) {
+        retarget(one, moved);
     }
 }
 
