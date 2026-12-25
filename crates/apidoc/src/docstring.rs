@@ -870,9 +870,10 @@ fn has_command(line: &str, name: &str) -> bool {
 /// `piece` (offsets in the piece) and its bytes in the source. The piece's
 /// first line must end a line of `docs`, and its other lines must be the
 /// lines after it, in order, each with its leading and trailing whitespace
-/// ignored; blank lines map nothing. Empty when that fails (the piece was
-/// rewrapped), when more than one place fits (the same text twice), or when
-/// `map` does not cover a line of the piece: its place is then unknown.
+/// ignored; blank lines map nothing, nor do those `map` does not cover
+/// (text copied from another comment). Empty when that fails (the piece was
+/// rewrapped) or when more than one place fits (the same text twice): its
+/// place is then unknown.
 ///
 /// For more than one piece of the same comment, use [`Locator`].
 ///
@@ -982,11 +983,8 @@ impl<'a> Locator<'a> {
             // (trailing-whitespace) needs a place.
             let trailing = |l: &str| l.len() - l.trim_end().len();
             let len = content.len() + trailing(want).min(trailing(line));
-            let Some(mapped) = map_run(self.pairs(from, from + len), from, from + len, in_piece)
-            else {
-                return Vec::new();
-            };
-            out.extend(mapped);
+            let mapped = map_run(self.pairs(from, from + len), from, from + len, in_piece);
+            out.extend(mapped.into_iter().flatten());
         }
         out
     }
@@ -1421,6 +1419,15 @@ mod locate_tests {
     fn uncovered_line_is_unknown() {
         let short = docs_map_of_lines(DOCS, &LINES[..4]);
         assert!(locate(DOCS, &short, "and more.").is_empty());
+    }
+
+    #[test]
+    fn lines_of_unknown_place_are_left_out() {
+        let docs = "one\ntwo\nthree\n";
+        let map = docs_map_of_lines(docs, &[10, 20, 30]);
+        let found = locate(docs, &[map[0], map[2]], docs);
+        assert_eq!(found, [map[0], map[2]]);
+        assert!(locate(docs, &[map[0], map[2]], "two").is_empty());
     }
 
     #[test]

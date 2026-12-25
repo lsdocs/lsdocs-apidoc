@@ -351,18 +351,14 @@ impl<'a, L: Language> Renderer<'a, L> {
         let mut spans = Vec::new();
         let mut at = 0;
         for part in parts {
-            let found = locator.locate(part);
-            if found.is_empty() {
-                return None;
-            }
-            spans.extend(found.into_iter().map(|s| OriginSpan {
+            spans.extend(locator.locate(part).into_iter().map(|s| OriginSpan {
                 text: Span::new(s.text[0] + at, s.text[1] + at),
                 source: Span::new(s.source[0], s.source[1]),
             }));
             // A blank line joins the parts.
             at += u32::try_from(part.len() + 2).ok()?;
         }
-        Some(Origin {
+        (!spans.is_empty()).then_some(Origin {
             source,
             offset: 0,
             spans,
@@ -412,6 +408,9 @@ impl<'a, L: Language> Renderer<'a, L> {
                 continue;
             }
             let from = origin.clone();
+            // A problem without a place may then be in copied text, which
+            // is not of the file.
+            let copies = from.as_ref().is_some_and(|o| has_copies(&text, o));
             let params = HostParseParams {
                 extension: syntax.format.clone(),
                 source: page.to_owned(),
@@ -426,11 +425,14 @@ impl<'a, L: Language> Renderer<'a, L> {
             let nodes = match self.ctx.host_parse(params).await {
                 Ok(result) => {
                     for d in result.diagnostics {
-                        if from.is_some() {
+                        let is_config = d.code.as_deref() == Some("config");
+                        if from.is_some() && (d.span.is_some() || !copies || is_config) {
                             // Spans and source point into the doc comment.
                             self.push(located(d));
                         } else if !d.lint {
-                            // Spans are the piece's own: report without.
+                            // Spans, if any, are the piece's own: report
+                            // without. Copied text is linted where it is
+                            // written.
                             self.warn(format!("in a doc comment: {}", d.message));
                         }
                     }
@@ -441,12 +443,14 @@ impl<'a, L: Language> Renderer<'a, L> {
                         None => pin_spans(&mut nodes, None),
                     }
                     let mut problem = |node: &Node, message: String| match &from {
-                        Some(origin) => self.push(Diagnostic {
-                            source: Some(origin.source.clone()),
-                            code: Some("broken-link".to_owned()),
-                            ..warning(node.span(), message)
-                        }),
-                        None => self.warn(format!("in a doc comment: {message}")),
+                        Some(origin) if node.span().is_some() || !copies => {
+                            self.push(Diagnostic {
+                                source: Some(origin.source.clone()),
+                                code: Some("broken-link".to_owned()),
+                                ..warning(node.span(), message)
+                            });
+                        }
+                        _ => self.warn(format!("in a doc comment: {message}")),
                     };
                     let domain = self.language.domain();
                     self.images
@@ -1277,6 +1281,18 @@ pub(crate) fn located(mut d: Diagnostic) -> Diagnostic {
         d.severity = Severity::Warning;
     }
     d
+}
+
+/// Whether a line of `text`, a piece of a doc comment, is not from where
+/// `origin` says the others are: it was copied from another comment.
+fn has_copies(text: &str, origin: &Origin) -> bool {
+    let mut at = 0;
+    text.split('\n').any(|line| {
+        let start = at + line.len() - line.trim_start().len();
+        at += line.len() + 1;
+        let holds = |s: &OriginSpan| (s.text.start as usize..s.text.end as usize).contains(&start);
+        !line.trim().is_empty() && !origin.spans.iter().any(holds)
+    })
 }
 
 /// The pieces of a doc comment that are markup to parse.
