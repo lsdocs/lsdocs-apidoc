@@ -269,10 +269,11 @@ pub(super) fn parse(text: &str, style: DocStyle, fences: bool) -> Docs {
     }
     let mut docs = Docs::default();
     for ((tag, lines), start) in tagged.into_iter().zip(starts) {
-        if tag == Tag::SeeAlso {
-            docs.see_also_lines.push((start, start + lines.len()));
-        }
         add(&mut docs, tag, &lines, style);
+        // Those it added.
+        let end = start + lines.len();
+        docs.see_also_lines
+            .resize(docs.see_also.len(), (start, end));
     }
     let mut parts: Vec<String> = body.iter().map(|lines| block(lines)).collect();
     parts.retain(|p| !p.is_empty());

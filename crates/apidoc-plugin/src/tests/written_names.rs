@@ -445,4 +445,9 @@ async fn a_name_after_a_scope_is_in_it() {
     let md = "```{fk:current-module} shapes\n```\n\n```{fk:function} shapes.twice(x)\n```\n";
     let out = page(Fake, md, json!({"items": []})).await;
     assert_eq!(shown(&out), ["shapes.shapes.twice"]);
+
+    let md = ":::{fk:class} shapes.Square\n```{fk:current-module} shapes\n```\n\n\
+              ```{fk:function} Square.Square.f(x)\n```\n:::\n";
+    let out = page(Fake, md, json!({"items": []})).await;
+    assert_eq!(shown(&out), ["shapes.Square", "shapes.Square.Square.f"]);
 }

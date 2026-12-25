@@ -134,8 +134,8 @@ pub struct Docs {
     /// text in the comment's markup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub see_also: Vec<String>,
-    /// The runs of lines of the comment that `see_also` is written in: the
-    /// first of each, counted from 0, and the one after its last. For
+    /// The lines of the comment that each of `see_also` is somewhere in: the
+    /// first, counted from 0, and the one after the last. For
     /// [`Locator::locate_related`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub see_also_lines: Vec<(usize, usize)>,
@@ -339,8 +339,16 @@ fn is_underline(line: &str) -> bool {
     line.len() >= 3 && line.chars().all(|c| c == '-')
 }
 
-/// Adds a section's text to `docs`.
-fn add_section(docs: &mut Docs, kind: Section, title: &str, entries: Vec<Entry>, text: String) {
+/// Adds a section to `docs`: its `entries`, or else the text of its `lines`,
+/// the first of which has the number `start`.
+fn add_section(
+    docs: &mut Docs,
+    kind: Section,
+    title: &str,
+    entries: Vec<Entry>,
+    (lines, start): (&[&str], usize),
+) {
+    let text = block(lines);
     match kind {
         Section::Params => docs.params.extend(entries),
         Section::TypeParams => docs.type_params.extend(entries),
@@ -352,17 +360,27 @@ fn add_section(docs: &mut Docs, kind: Section, title: &str, entries: Vec<Entry>,
             text,
             ..Example::default()
         }),
-        Section::SeeAlso => docs.see_also.extend(
-            text.lines()
-                .flat_map(|l| l.split(','))
-                .map(|s| match s.trim() {
+        Section::SeeAlso => {
+            for (number, line) in (start..).zip(lines) {
+                let related = line.split(',').map(|s| match s.trim() {
                     url if is_url(url) => url.to_owned(),
                     s => before_description(s).to_owned(),
-                })
-                .filter(|s| !s.is_empty()),
-        ),
+                });
+                add_related(
+                    docs,
+                    related.filter(|s| !s.is_empty()),
+                    (number, number + 1),
+                );
+            }
+        }
         Section::Other => docs.sections.push((title.trim().to_owned(), text)),
     }
+}
+
+/// Adds what is `related` to `docs`, written in `lines`.
+fn add_related(docs: &mut Docs, related: impl IntoIterator<Item = String>, lines: (usize, usize)) {
+    docs.see_also.extend(related);
+    docs.see_also_lines.resize(docs.see_also.len(), lines);
 }
 
 /// The name `text` starts with, before the `:` of its description: one at
@@ -432,10 +450,7 @@ fn google(text: &str) -> Docs {
             Section::Returns | Section::Yields => google_return(content),
             _ => Vec::new(),
         };
-        if kind == Section::SeeAlso {
-            docs.see_also_lines.push((start, i));
-        }
-        add_section(&mut docs, kind, title, entries, block(content));
+        add_section(&mut docs, kind, title, entries, (content, start));
     }
     docs.body = block(&body);
     docs
@@ -575,10 +590,7 @@ fn numpy(text: &str) -> Docs {
         } else {
             entries
         };
-        if kind == Section::SeeAlso {
-            docs.see_also_lines.push((start, i));
-        }
-        add_section(&mut docs, kind, title, entries, block(content));
+        add_section(&mut docs, kind, title, entries, (content, start));
     }
     docs.body = block(&body);
     docs
@@ -721,8 +733,11 @@ fn sphinx(text: &str) -> Docs {
             ("deprecated", _) => docs.deprecated = Some(text),
             ("versionadded" | "since", _) => docs.since = Some(text),
             ("seealso" | "see", _) => {
-                docs.see_also.extend(tags::related(&text));
-                docs.see_also_lines.push((first, first + lines.len()));
+                add_related(
+                    &mut docs,
+                    tags::related(&text),
+                    (first, first + lines.len()),
+                );
             }
             (other, _) => docs.sections.push((other.to_owned(), text)),
         }
@@ -1014,22 +1029,38 @@ impl<'a> Locator<'a> {
         out
     }
 
-    /// The bytes in the source of `name`, one of [`Docs::see_also`] of the
-    /// comment, `docs`: a name or a URL. `None` if unknown.
-    pub fn locate_related(&self, docs: &Docs, name: &str) -> Option<[u32; 2]> {
-        let mut numbers = docs.see_also_lines.iter().flat_map(|&(from, to)| from..to);
-        let (number, column) = numbers.find_map(|number| {
-            let line = self.lines.get(number)?;
-            let mut found = line.match_indices(name);
-            let (column, _) = found.find(|(at, _)| {
-                starts_related(&line[..*at]) && ends_related(&line[at + name.len()..])
-            })?;
-            Some((number, column))
-        })?;
-        let from = self.starts[number] + column;
-        let to = from + name.len();
-        let mapped = map_run(self.pairs(from, to), from, to, 0)?;
-        Some([mapped.first()?.source[0], mapped.last()?.source[1]])
+    /// The bytes in the source of each of [`Docs::see_also`] of the comment,
+    /// `docs`: `None` for one that is no name or URL, or whose place is
+    /// unknown.
+    pub fn locate_related(&self, docs: &Docs) -> Vec<Option<[u32; 2]>> {
+        // Where the one before ends: its line and column.
+        let mut last = (0, 0);
+        let lines = docs.see_also_lines.iter().map(|&(from, to)| from..to);
+        let lines = lines.chain(std::iter::repeat(0..0));
+        docs.see_also
+            .iter()
+            .zip(lines)
+            .map(|(name, mut numbers)| {
+                if !(is_name(name) || is_url(name)) {
+                    return None;
+                }
+                let (number, column) = numbers.find_map(|number| {
+                    let line = self.lines.get(number)?;
+                    let mut found = line.match_indices(name.as_str()).map(|(at, _)| at);
+                    let column = found.find(|&at| {
+                        (number, at) >= last
+                            && starts_related(&line[..at])
+                            && ends_related(&line[at + name.len()..])
+                    })?;
+                    Some((number, column))
+                })?;
+                last = (number, column + name.len());
+                let from = self.starts[number] + column;
+                let to = from + name.len();
+                let mapped = map_run(self.pairs(from, to), from, to, 0)?;
+                Some([mapped.first()?.source[0], mapped.last()?.source[1]])
+            })
+            .collect()
     }
 }
 
@@ -1042,15 +1073,18 @@ fn starts_related(before: &str) -> bool {
     }
     let word = trimmed.rsplit(char::is_whitespace).next();
     trimmed.len() < before.len()
-        && word.is_some_and(|w| matches!(w, "-" | "*") || w.starts_with(['@', '\\', ':']))
+        && word.is_some_and(|w| w == "-" || w.starts_with(['@', '\\']) || w.ends_with(':'))
 }
 
 /// Whether one of a list of related items may end before `after`, on its
-/// line: there is a comma, or a full stop or a description's colon and then
-/// a space, or nothing.
+/// line: there is a comma or nothing, or first a full stop or the colon of a
+/// description.
 fn ends_related(after: &str) -> bool {
-    let after = after.strip_prefix(['.', ':']).unwrap_or(after);
-    after.is_empty() || after.starts_with(|c: char| c == ',' || c.is_whitespace())
+    let after = after.trim_start();
+    if let Some(rest) = after.strip_prefix(['.', ':']) {
+        return rest.is_empty() || rest.starts_with(|c: char| c == ',' || c.is_whitespace());
+    }
+    after.is_empty() || after.starts_with(',')
 }
 
 /// The bytes of `line` from its end, without the whitespace there.
@@ -1519,8 +1553,8 @@ mod locate_tests {
     }
 
     /// The text of each related item of `docs` where it is found, with its
-    /// line.
-    fn related(docs: &str, style: DocStyle) -> Vec<(usize, String)> {
+    /// line and column.
+    fn related_at(docs: &str, style: DocStyle) -> Vec<Option<(usize, usize, String)>> {
         // Each byte is twice as far in the source.
         let map: Vec<DocSpan> = (0..)
             .take(docs.len())
@@ -1530,14 +1564,72 @@ mod locate_tests {
             })
             .collect();
         let parsed = parse(docs, style);
-        let locator = Locator::new(docs, &map);
-        parsed
-            .see_also
-            .iter()
-            .filter_map(|name| locator.locate_related(&parsed, name))
-            .map(|[from, to]| (from as usize / 2, to as usize / 2))
-            .map(|(from, to)| (docs[..from].matches('\n').count(), docs[from..to].into()))
-            .collect()
+        let places = Locator::new(docs, &map).locate_related(&parsed);
+        assert_eq!(places.len(), parsed.see_also.len());
+        let text = |[from, to]: [u32; 2]| {
+            let (from, to) = (from as usize / 2, to as usize / 2);
+            let line = docs[..from].matches('\n').count();
+            let start = docs[..from].rfind('\n').map_or(0, |at| at + 1);
+            (line, from - start, docs[from..to].to_owned())
+        };
+        places.into_iter().map(|p| p.map(text)).collect()
+    }
+
+    /// Those found, with their lines.
+    fn related(docs: &str, style: DocStyle) -> Vec<(usize, String)> {
+        let found = related_at(docs, style).into_iter().flatten();
+        found.map(|(line, _, text)| (line, text)).collect()
+    }
+
+    /// Each at its own place, not where the same text is before.
+    #[test]
+    fn locate_related_after_the_others() {
+        let at = |line, column, text: &str| Some((line, column, text.to_owned()));
+        let of = related_at;
+        for style in [DocStyle::Jsdoc, DocStyle::Doxygen] {
+            assert_eq!(
+                of("@see nope for details.\n@see nope", style),
+                [None, at(1, 5, "nope")]
+            );
+            assert_eq!(of("@see - a - b\n@see b", style), [None, at(1, 5, "b")]);
+            assert_eq!(of("@see\n  a\n  b\n@see b", style), [None, at(3, 5, "b")]);
+            assert_eq!(
+                of("@see f(A, B, C), B", style),
+                [at(0, 5, "f(A, B, C)"), at(0, 17, "B")]
+            );
+            assert_eq!(
+                of("@see a, a\n@see \u{e9}a, a", style),
+                [
+                    at(0, 5, "a"),
+                    at(0, 8, "a"),
+                    at(1, 5, "\u{e9}a"),
+                    at(1, 10, "a")
+                ]
+            );
+        }
+        assert_eq!(
+            of(
+                "T.\n\nSee Also:\n\n    b: one, nope extra\n    nope: x\n",
+                DocStyle::Google
+            ),
+            [at(4, 4, "b"), None, at(5, 4, "nope")]
+        );
+        assert_eq!(
+            of("T.\n\n:seealso: a, b\n:see: a", DocStyle::Sphinx),
+            [at(2, 10, "a"), at(2, 13, "b"), at(3, 6, "a")]
+        );
+    }
+
+    /// Copied text has no place, and what is after it has.
+    #[test]
+    fn locate_related_after_a_copy() {
+        let docs = "@see a\n@see a";
+        let map = [DocSpan {
+            text: [7, 13],
+            source: [107, 113],
+        }];
+        let places = Locator::new(docs, &map).locate_related(&parse(docs, DocStyle::Jsdoc));
+        assert_eq!(places, [None, Some([112, 113])]);
     }
 
     #[test]
@@ -1573,7 +1665,7 @@ mod locate_tests {
     fn locate_related_not_in_the_source() {
         let docs = "@see a\n";
         let parsed = parse(docs, DocStyle::Jsdoc);
-        assert_eq!(Locator::new(docs, &[]).locate_related(&parsed, "a"), None);
+        assert_eq!(Locator::new(docs, &[]).locate_related(&parsed), [None]);
     }
 
     #[test]

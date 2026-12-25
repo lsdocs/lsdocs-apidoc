@@ -85,7 +85,7 @@ fn object_scope(language: &impl Language, c: &DirectiveNode, scope: &[String]) -
 /// The item the object directive `c` of `construct` describes, written in
 /// `scope`; `None` if its signature makes no sense. In the content of
 /// `enclosing`, its name may repeat the end of that one's: `Square.scale`
-/// in `Square` is `scale`, as in Sphinx.
+/// in `Square` is `scale`.
 fn described_item(
     language: &impl Language,
     construct: &Construct,
