@@ -86,10 +86,12 @@ enum Found {
 /// several modules export so is in the one with the shortest path, and a
 /// re-export in the others.
 ///
-/// The links in signatures lead to where the items are then. An extractor
-/// may give one the path of the module it reads and a name as that module
-/// has it, imported (`shapes.Circle`, by `import shapes`) or its own; what
-/// the module does not have is a global, and loses the module's path.
+/// The links in signatures lead to where the items are then. The target of
+/// one that starts with the path of the module it is read in goes on with a
+/// name as that module has it: that of one of its items ([`Item::name`]) or
+/// of an import, with what is in it (`shapes.Circle`, by `import shapes`).
+/// A name the module does not have is a global and loses the module's path,
+/// unless there is a module at that path. Other targets are full paths.
 ///
 /// `read` reads the module at a path that is not one of `modules`, if there
 /// is one and it is not documented itself. It is asked for those that
@@ -191,8 +193,27 @@ fn read_others(modules: &mut Vec<Module>, read: &mut dyn FnMut(&[String]) -> Opt
         .iter()
         .flat_map(|m| m.imports.iter().filter(|i| i.exported).map(of))
         .collect();
+    let mut linked = false;
     let mut seen = BTreeSet::new();
-    while let Some((path, name)) = wanted.pop() {
+    loop {
+        let Some((path, name)) = wanted.pop() else {
+            if linked {
+                return;
+            }
+            // Then what links name, which may be exported by another way.
+            linked = true;
+            for module in modules.iter() {
+                let mut links = BTreeSet::new();
+                targets(&module.item, &mut links);
+                let names: BTreeSet<&String> = links
+                    .into_iter()
+                    .filter_map(|target| target.strip_prefix(&module.item.path[..])?.first())
+                    .collect();
+                let used = |i: &&Import| i.name.as_ref().is_some_and(|n| names.contains(n));
+                wanted.extend(module.imports.iter().filter(used).map(of));
+            }
+            continue;
+        };
         if !seen.insert((path.clone(), name.clone())) {
             continue;
         }
@@ -234,6 +255,10 @@ fn read_others(modules: &mut Vec<Module>, read: &mut dyn FnMut(&[String]) -> Opt
 struct Resolver<'m, L> {
     modules: &'m [Module],
     by_path: BTreeMap<Vec<String>, usize>,
+    /// The names of the items of each module.
+    own: Vec<BTreeSet<&'m str>>,
+    /// All names a module has; no other is worth looking for.
+    known: BTreeSet<&'m str>,
     language: &'m L,
     /// Where the items that are not public where they are defined are.
     moved: BTreeMap<Found, Vec<String>>,
@@ -255,9 +280,18 @@ impl<'m, L: Reexports> Resolver<'m, L> {
         for (i, module) in modules.iter().enumerate() {
             by_path.entry(module.item.path.clone()).or_insert(i);
         }
+        let own: Vec<BTreeSet<&str>> = modules
+            .iter()
+            .map(|m| m.item.members.iter().map(Item::name).collect())
+            .collect();
+        let imported = modules.iter().flat_map(|m| &m.imports);
+        let imported = imported.filter_map(|i| i.name.as_deref());
+        let known = own.iter().flatten().copied().chain(imported).collect();
         Self {
             modules,
             by_path,
+            own,
+            known,
             language,
             moved: BTreeMap::new(),
             private: BTreeSet::new(),
@@ -555,11 +589,11 @@ impl<'m, L: Reexports> Resolver<'m, L> {
 
     /// What `name` is in the module `i`.
     fn find(&self, i: usize, name: &str, seen: &mut BTreeSet<(usize, String)>) -> Option<Found> {
-        if !seen.insert((i, name.to_owned())) {
+        if !self.known.contains(name) || !seen.insert((i, name.to_owned())) {
             return None;
         }
         let module = &self.modules[i];
-        if module.item.members.iter().any(|m| m.name() == name) {
+        if self.own[i].contains(name) {
             return Some(Found::Item(i, name.to_owned()));
         }
         // The last one written, but rather one that is known: an import may

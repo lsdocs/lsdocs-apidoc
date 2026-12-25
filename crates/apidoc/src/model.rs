@@ -281,7 +281,9 @@ pub struct SignatureLink {
     /// Its byte offsets in the signature as shown ([`Signature::text`], if
     /// it has one), the end exclusive.
     pub at: [u32; 2],
-    /// The full path of what it stands for. One with arguments
+    /// The full path of what it stands for; an extractor whose modules
+    /// name what they import may leave that to the resolution of its
+    /// re-exports. One with arguments
     /// (`Vec<bool>`) stands for the item without them if it has none of
     /// its own.
     pub target: Vec<String>,

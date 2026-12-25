@@ -446,3 +446,64 @@ fn links_to_modules_of_a_package_stay() {
     let signature = modules[0].item.members[0].signature.as_ref().unwrap();
     assert_eq!(signature.links[0].target.join("."), "p.a.X");
 }
+
+/// Modules that are not documented are read for what links name, too, and
+/// overloads have links.
+#[test]
+fn links_follow_modules_only_they_need() {
+    let mut using = module("a", &["Own"], &["-X=_compat:X", "-Unused=_unused:U"]);
+    let link = |name: &str| {
+        Some(Signature {
+            links: vec![SignatureLink {
+                target: path(name),
+                ..SignatureLink::default()
+            }],
+            ..Signature::default()
+        })
+    };
+    let own = &mut using.item.members[0];
+    own.signature = link("a.X");
+    let mut overload = own.clone();
+    overload.signature = link("a.X.m");
+    own.overloads = vec![overload];
+    let mut modules = vec![module("p", &[], &["X=_impl:X"]), using];
+    let mut read = Vec::new();
+    resolve(&mut modules, &Lang, &mut |path| {
+        read.push(path.join("."));
+        match path.join(".").as_str() {
+            "_compat" => Some(module("_compat", &[], &["X=_impl:X"])),
+            "_impl" => Some(module("_impl", &["X"], &[])),
+            _ => None,
+        }
+    });
+    let own = &modules[1].item.members[0];
+    let target = |item: &Item| item.signature.as_ref().unwrap().links[0].target.join(".");
+    assert_eq!(target(own), "p.X");
+    assert_eq!(target(&own.overloads[0]), "p.X.m");
+    assert!(!read.contains(&"_unused".to_owned()), "{read:?}");
+}
+
+/// Names no module has are not looked for in all of them.
+#[test]
+fn links_in_modules_that_import_each_other_whole() {
+    let name = |i: usize| format!("m{i}");
+    let modules = (0..400).map(|i| {
+        let others = [1, 7, 31].map(|step| format!("-*=m{}", (i + step) % 400));
+        let others: Vec<&str> = others.iter().map(String::as_str).collect();
+        let own = format!("C{i}");
+        let mut one = module(&name(i), &[&own], &others);
+        one.item.members[0].signature = Some(Signature {
+            links: (0..40)
+                .map(|n| SignatureLink {
+                    target: vec![name(i), format!("global{n}")],
+                    ..SignatureLink::default()
+                })
+                .collect(),
+            ..Signature::default()
+        });
+        one
+    });
+    let modules = resolved(modules.collect());
+    let signature = modules[3].item.members[0].signature.as_ref().unwrap();
+    assert_eq!(signature.links[0].target, ["global0"]);
+}
