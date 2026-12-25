@@ -1,7 +1,7 @@
 //! The domain's directives and roles in pages: object descriptions,
 //! `module`, `auto`, and references.
 
-use lsdocs_apidoc::index::{Resolved, split_name};
+use lsdocs_apidoc::index::{Resolved, end_of_arguments, split_name};
 use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{
     Custom, Directive as DirectiveNode, Document, Node, PendingReference, Span, Text,
@@ -1262,11 +1262,18 @@ fn title_is_code(shown: &str) -> bool {
     !shown.contains(' ')
 }
 
-/// Where the target of `text <target`, its last `>` removed, opens: at the
-/// `<` that pairs with it, so the target may have arguments (`Map<K, V>`),
+/// Where the target of `text <target>` opens, if it is that: at the `<` that
+/// pairs with the last `>`, so the target may have arguments (`Map<K, V>`),
 /// or for one with an unpaired sign (`operator<`) at the last after a space.
 fn target_start(text: &str) -> Option<usize> {
     let opens = |i: usize| i > 0 && text[..i].ends_with(char::is_whitespace);
+    let whole = text.match_indices('<').map(|(i, _)| i).find(|&i| {
+        !text[..i].ends_with("operator") && end_of_arguments(&text[i..]) == Some(text.len() - i)
+    });
+    if let Some(i) = whole {
+        return Some(i).filter(|i| opens(*i));
+    }
+    let text = text.strip_suffix('>')?;
     let mut depth = 1;
     let paired = text.char_indices().rev().find_map(|(i, c)| {
         match c {
@@ -1284,13 +1291,10 @@ fn target_start(text: &str) -> Option<usize> {
 /// `text <target>`: the text (if any) and the target.
 fn split_title(text: &str) -> (Option<String>, String) {
     let text = text.trim();
-    if let Some(rest) = text.strip_suffix('>')
-        && let Some(i) = target_start(rest)
+    if let Some(i) = target_start(text)
+        && let Some(target) = text[i + 1..].strip_suffix('>')
     {
-        return (
-            Some(rest[..i].trim().to_owned()),
-            rest[i + 1..].trim().to_owned(),
-        );
+        return (Some(text[..i].trim().to_owned()), target.trim().to_owned());
     }
     (None, text.to_owned())
 }
@@ -1310,5 +1314,17 @@ mod tests {
         assert_eq!(split("member <operator->>"), "operator->");
         assert_eq!(split("Hook<Rewrite>"), "Hook<Rewrite>");
         assert_eq!(split("Hook<Rewrite>::run"), "Hook<Rewrite>::run");
+        assert_eq!(split("a <Less<T>::operator<>"), "Less<T>::operator<");
+        assert_eq!(split("a <Vec<T>::operator<=>>"), "Vec<T>::operator<=>");
+        for name in [
+            "Tr<T, sizeof(T) <= 8>",
+            "Sh<1 << 3>",
+            "Esc< '<' >",
+            "Map< K, V >",
+        ] {
+            assert_eq!(split_title(name), (None, name.to_owned()));
+            let titled = split_title(&format!("a <b> c <{name}>"));
+            assert_eq!(titled, (Some("a <b> c".to_owned()), name.to_owned()));
+        }
     }
 }
