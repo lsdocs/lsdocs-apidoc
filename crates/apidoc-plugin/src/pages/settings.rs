@@ -163,8 +163,8 @@ fn read_pattern<F: Family>(family: &F, text: &str) -> Result<Exclude, String> {
         .languages()
         .iter()
         .map(|l| {
-            let pattern = Pattern::parse(&l.read_name(text), l.separator())
-                .map_err(|e| format!("`pages`: `exclude`: {e}"))?;
+            let pattern =
+                crate::read_pattern(l, text).map_err(|e| format!("`pages`: `exclude`: {e}"))?;
             Ok((l.domain().to_owned(), pattern))
         })
         .collect::<Result<_, String>>()?;

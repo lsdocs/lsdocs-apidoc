@@ -67,7 +67,7 @@ impl Patterns {
                     .languages()
                     .iter()
                     .map(|l| {
-                        let pattern = Pattern::parse(&l.read_name(text), l.separator())
+                        let pattern = crate::read_pattern(l, text)
                             .map_err(|e| format!("groups: `{group}`: {e}"))?;
                         Ok((l.domain().to_owned(), pattern))
                     })

@@ -266,3 +266,132 @@ async fn other_languages_keep_the_colon() {
         .collect();
     assert_eq!(left, ["shapes.Square:scale"]);
 }
+
+/// What a comment may refer to is found by the written name, and shown so.
+#[tokio::test]
+async fn a_mention_takes_the_written_name() {
+    let mut items = shapes(&format!("See {}.", lsdocs_apidoc::placeholder(0)));
+    items[0]["members"][1]["docs_nodes"] = json!([{
+        "node": {"kind": "mention", "domain": "fk", "target": "Square:scale()"},
+        "original": "Square:scale()",
+    }]);
+    let md = format!("{SQUARE}\n```{{fk:auto-function}} shapes.twice\n```\n");
+    let out = page(Colons, &md, json!({"items": items})).await;
+    let twice = block(&out.documents[0].0, "fk.shapes.twice");
+    assert_eq!(
+        links(twice.children()),
+        ["Square:scale() -> #fk.shapes.Square.scale"]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_target_has_no_empty_part() {
+    let out = page(Colons, "{fk:obj}`:nope`\n", json!({"items": []})).await;
+    assert_eq!(pending(&out.documents[0].0)[0].target, "nope");
+}
+
+#[tokio::test]
+async fn warnings_have_the_written_name() {
+    let mut items = shapes("");
+    let mut other = items[0].clone();
+    other["path"] = json!(["round"]);
+    other["members"] = json!([{
+        "kind": "class", "path": ["round", "Square"],
+        "members": [{"kind": "method", "path": ["round", "Square", "scale"]}],
+    }]);
+    items.as_array_mut().unwrap().push(other);
+    let md =
+        format!("{SQUARE}\n```{{fk:auto-class}} round.Square\n```\n\n{{fk:obj}}`Square:scale`\n");
+    let out = page(Colons, &md, json!({"items": items})).await;
+    let found = warnings(&out);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("more than one target for \"Square:scale\": "),
+        "{found:?}"
+    );
+    let problem = super::super::read_pattern(&Colons, "a:***").unwrap_err();
+    assert_eq!(problem, "`a:***`: more than two `*` in a row");
+}
+
+/// Two languages that fall back to each other: `aa`, which writes `:`, and
+/// `bb`, which does not.
+#[derive(Clone, Copy)]
+enum Pair {
+    Aa,
+    Bb,
+}
+
+impl Language for Pair {
+    fn domain(&self) -> &str {
+        match self {
+            Pair::Aa => "aa",
+            Pair::Bb => "bb",
+        }
+    }
+    fn name(&self) -> &str {
+        self.domain()
+    }
+    fn code_language(&self) -> &str {
+        "text"
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        let other = match self {
+            Pair::Aa => "bb",
+            Pair::Bb => "aa",
+        };
+        Vocabulary {
+            fallback: vec![other.into()],
+            ..Fake.vocabulary()
+        }
+    }
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Fake.extract(options, root, run)
+    }
+    fn read_name<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        match self {
+            Pair::Aa => Colons.read_name(name),
+            Pair::Bb => Cow::Borrowed(name),
+        }
+    }
+}
+
+struct Both;
+
+impl Family for Both {
+    type Language = Pair;
+    fn name(&self) -> &str {
+        "both"
+    }
+    fn languages(&self) -> &[Pair] {
+        &[Pair::Aa, Pair::Bb]
+    }
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Fake.extract(options, root, run)
+    }
+}
+
+/// A name is in the language of the comment it is in, wherever it leads.
+#[tokio::test]
+async fn a_copy_reads_the_name_as_its_own_language() {
+    for (from, to, copied) in [("aa", "bb", true), ("bb", "aa", false)] {
+        let items = json!([
+            {"kind": "module", "path": ["m"], "domain": from, "members": [
+                {"kind": "function", "path": ["m", "f"], "docs": "{@inheritDoc Square:scale}"},
+            ]},
+            {"kind": "class", "path": ["Square"], "domain": to, "members": [
+                {"kind": "method", "path": ["Square", "scale"], "docs": "Grows it."},
+            ]},
+        ]);
+        let md = format!("```{{{from}:auto-function}} m.f\n```\n");
+        let out = build_plugin(
+            family(Both, "0.0.0"),
+            &family_syntax(&Both, None),
+            &[("a.md", &md)],
+            json!({"items": items, "doc_style": "jsdoc"}),
+        )
+        .await;
+        let text = plain_text(&out.documents[0].0.children);
+        assert_eq!(text.contains("Grows it."), copied, "{from}: {text}");
+        assert_eq!(warnings(&out).is_empty(), copied, "{from}");
+    }
+}

@@ -1018,7 +1018,7 @@ fn resolve_scoped(
             && c.kind == MENTION
             && of_domain(c, language.domain())
         {
-            let resolved = mention(lookup, language.domain(), c, page, scope);
+            let resolved = mention(language, lookup, c, page, scope);
             let len = resolved.len();
             nodes.splice(i..=i, resolved);
             i += len;
@@ -1094,8 +1094,8 @@ pub(crate) fn resolve_roles(
 /// A link to what `mention`, a [`MENTION`], names in a scope around it (its
 /// own, or else `scope`), or its text.
 fn mention(
+    language: &impl Language,
     lookup: &Lookup<'_>,
-    domain: &str,
     mention: &mut Custom,
     page: &str,
     scope: &[String],
@@ -1113,10 +1113,10 @@ fn mention(
     let name = target.strip_suffix("()");
     let accept =
         |e: &lsdocs_apidoc::index::Entry| name.is_none() || e.kind.links_with_parentheses();
-    let name = name.unwrap_or(target);
+    let name = &language.read_name(name.unwrap_or(target));
     let found = lookup
         .index
-        .in_scope(domain, name, scope, &accept)
+        .in_scope(language.domain(), name, scope, &accept)
         .or_else(|| {
             let mut fallbacks = lookup.fallbacks.iter();
             fallbacks.find_map(|domain| lookup.index.in_scope(domain, name, &[], &accept))
@@ -1185,7 +1185,8 @@ fn role(
         None => (false, target),
     };
     let shown_target = target.trim_start_matches('.');
-    let target = language.read_name(shown_target).into_owned();
+    let target = language.read_name(shown_target);
+    let target = target.trim_start_matches('.').to_owned();
     let accept =
         |e: &lsdocs_apidoc::index::Entry| takes.is_empty() || takes.contains(&e.object_type);
     let found = match lookup
