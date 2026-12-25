@@ -7,7 +7,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lsdocs_apidoc::docstring::{self, Docs, Entry, Locator};
-use lsdocs_apidoc::{DocNode, DocStyle, Index, Item, RecordedNode};
+use lsdocs_apidoc::index::Entry as Indexed;
+use lsdocs_apidoc::{DocNode, DocStyle, Index, Item, RecordedNode, SignatureLink};
 use lsdocs_plugin_sdk::doctree::{
     Admonition, CodeBlock, Custom, DefinitionDescription, DefinitionList, DefinitionTerm, Document,
     Emphasis, InlineCode, Link, LinkTarget, Node, Paragraph, PendingReference, Role, Span, Strong,
@@ -532,7 +533,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             ));
         }
         for (signatures, documented) in self.layout(item) {
-            children.push(self.signature(&signatures));
+            children.push(self.signature(&signatures, page, state));
             let Some(one) = documented else {
                 continue;
             };
@@ -635,13 +636,89 @@ impl<'a, L: Language> Renderer<'a, L> {
         out
     }
 
-    /// The signatures of `items`, below each other.
-    fn signature(&self, items: &[&Item]) -> Node {
-        let signatures: Vec<String> = items.iter().map(|i| self.language.signature(i)).collect();
+    /// The signatures of `items`, below each other, with links to what
+    /// their names stand for.
+    fn signature(&self, items: &[&Item], page: &str, state: &State) -> Node {
+        let mut value = String::new();
+        let mut children = Vec::new();
+        // Where the text after the last link starts.
+        let mut rest = 0;
+        for item in items {
+            if !value.is_empty() {
+                value.push('\n');
+            }
+            let start = value.len();
+            value.push_str(&self.language.signature(item));
+            for one in self.language.signature_links(item) {
+                let [from, to] = one.at.map(|at| start + at as usize);
+                let (Some(before), Some(name)) = (value.get(rest..from), value.get(from..to))
+                else {
+                    continue;
+                };
+                let link = match name.is_empty() {
+                    true => None,
+                    false => self.signature_link(item, &one, name, page, state),
+                };
+                if let Some(link) = link {
+                    if !before.is_empty() {
+                        children.push(text(before));
+                    }
+                    children.push(link);
+                    rest = to;
+                }
+            }
+        }
+        if !children.is_empty() && rest < value.len() {
+            children.push(text(&value[rest..]));
+        }
         Node::CodeBlock(CodeBlock {
             language: Some(self.language.code_language().to_owned()),
-            value: signatures.join("\n"),
+            value,
+            children,
             ..CodeBlock::default()
+        })
+    }
+
+    /// `name`, which stands for `to` in the signature of `item`: a link if
+    /// that is documented here, or else a reference for other plugins.
+    /// `None` if it is `item` itself.
+    fn signature_link(
+        &self,
+        item: &Item,
+        to: &SignatureLink,
+        name: &str,
+        page: &str,
+        state: &State,
+    ) -> Option<Node> {
+        let domain = self.language.domain();
+        let takes = |entry: &Indexed| {
+            let role = self.vocabulary.role(&to.role);
+            role.is_none_or(|r| r.takes.is_empty() || r.takes.contains(&entry.object_type))
+        };
+        let without: Vec<String> = to.target.iter().map(|p| template(p).to_owned()).collect();
+        let domains = std::iter::once(domain).chain(self.vocabulary.fallback.iter().map(|d| &**d));
+        let entry = domains
+            .flat_map(|domain| [(domain, &to.target), (domain, &without)])
+            .find_map(|(domain, path)| {
+                let path = state.names.0.stands_for(domain, path).unwrap_or(path);
+                state.index.0.at(domain, path).find(|e| takes(e))
+            });
+        // Another item may have the same path: a function and a type.
+        if entry.is_some_and(|e| e.path == item.path && e.kind == item.kind) {
+            return None;
+        }
+        let children = vec![text(name)];
+        Some(match entry {
+            Some(entry) => link(page, &entry.page, Some(&entry.anchor), children),
+            None => Node::PendingReference(PendingReference {
+                domain: domain.to_owned(),
+                role: to.role.clone(),
+                target: without.join(self.language.separator()),
+                explicit: true,
+                optional: true,
+                children,
+                ..PendingReference::default()
+            }),
         })
     }
 
@@ -1357,6 +1434,15 @@ pub(crate) fn api_item(domain: &str, item: &Item, children: Vec<Node>) -> Node {
         .into(),
         children,
     })
+}
+
+/// `part` of a path without the arguments of a specialization: `Vec` of
+/// `Vec<bool>`.
+fn template(part: &str) -> &str {
+    match part.find('<') {
+        Some(at) if at > 0 && !part.starts_with("operator") => &part[..at],
+        _ => part,
+    }
 }
 
 pub(crate) fn field_title(title: &str) -> Node {

@@ -1,6 +1,7 @@
 //! The API model: items, their signatures and where they are.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -242,6 +243,50 @@ pub struct Signature {
     /// prefers that to formatting the parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The names in the signature that stand for other items, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<SignatureLink>,
+}
+
+impl Signature {
+    /// Replaces the bytes `range` of [`text`](Self::text), if there are
+    /// such, with `with`: the links after it move, those in it are gone.
+    pub fn replace(&mut self, range: Range<usize>, with: &str) {
+        let Some(text) = self
+            .text
+            .as_mut()
+            .filter(|t| t.get(range.clone()).is_some())
+        else {
+            return;
+        };
+        text.replace_range(range.clone(), with);
+        let moved = |at: u32| {
+            let at = at as usize - range.end + range.start + with.len();
+            u32::try_from(at).unwrap_or(u32::MAX)
+        };
+        self.links
+            .retain(|link| link.at[1] as usize <= range.start || link.at[0] as usize >= range.end);
+        for link in &mut self.links {
+            if link.at[0] as usize >= range.end {
+                link.at = link.at.map(moved);
+            }
+        }
+    }
+}
+
+/// A name in a signature that stands for another item: usually a type,
+/// documented or not.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureLink {
+    /// Its byte offsets in the signature as shown ([`Signature::text`], if
+    /// it has one), the end exclusive.
+    pub at: [u32; 2],
+    /// The full path of what it stands for. One with arguments
+    /// (`Vec<bool>`) stands for the item without them if it has none of
+    /// its own.
+    pub target: Vec<String>,
+    /// The role it is looked up as, without its domain: `type`.
+    pub role: String,
 }
 
 /// A run of doc comment text and the bytes of the source file it was
@@ -690,6 +735,25 @@ mod tests {
 
     fn path(s: &str) -> Vec<String> {
         s.split('.').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn replaced_text_moves_links() {
+        let link = |at: [u32; 2]| SignatureLink {
+            at,
+            ..SignatureLink::default()
+        };
+        let mut signature = Signature {
+            text: Some("A f(B b)".into()),
+            links: vec![link([0, 1]), link([2, 3]), link([4, 5])],
+            ..Signature::default()
+        };
+        signature.replace(2..3, "solve");
+        assert_eq!(signature.text.as_deref(), Some("A solve(B b)"));
+        assert_eq!(signature.links, [link([0, 1]), link([8, 9])]);
+        signature.replace(2..7, "g");
+        assert_eq!(signature.text.as_deref(), Some("A g(B b)"));
+        assert_eq!(signature.links, [link([0, 1]), link([4, 5])]);
     }
 
     #[test]

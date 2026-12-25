@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use lsdocs_apidoc::{Item, ItemKind, Visibility};
+use lsdocs_apidoc::{Item, ItemKind, Signature, SignatureLink, Visibility};
 
 use crate::reexports::{Import, Module, Reexports, resolve};
 
@@ -304,4 +304,51 @@ fn private_items_are_not_listed() {
     assert_eq!(members(&modules, "p"), ["p.s", "p.s.m"]);
     assert_eq!(modules[0].item.members[0].visibility, Visibility::Private);
     assert_eq!(members(&modules, "p.q"), Vec::<String>::new());
+}
+
+/// The links in signatures lead to where the items are.
+#[test]
+fn links_follow_moved_items() {
+    let targets = [
+        "p._x.C",
+        "p._x.C.m",
+        "p._y.sub.D",
+        "p.a.A",
+        "p._x._H",
+        "q.Z",
+    ];
+    let mut hidden = module("p._x", &["C", "_H"], &[]);
+    let signature = Signature {
+        links: targets
+            .iter()
+            .map(|target| SignatureLink {
+                target: path(target),
+                ..SignatureLink::default()
+            })
+            .collect(),
+        ..Signature::default()
+    };
+    let method = &mut hidden.item.members[0].members[0];
+    method.signature = Some(signature.clone());
+    let mut overload = method.clone();
+    overload.overloads = Vec::new();
+    method.overloads = vec![overload];
+    let mut own = module("p.a", &["A"], &[]);
+    own.item.members[0].signature = Some(signature);
+    let modules = resolved(vec![
+        module("p", &[], &["C=p._x:C", "y=p._y"]),
+        own,
+        hidden,
+        module("p._y", &[], &["sub=p._y.sub"]),
+        module("p._y.sub", &["D"], &[]),
+    ]);
+    let links = |item: &Item| -> Vec<String> {
+        let links = item.signature.as_ref().unwrap().links.iter();
+        links.map(|l| l.target.join(".")).collect()
+    };
+    let moved = ["p.C", "p.C.m", "p.y.sub.D", "p.a.A", "p._x._H", "q.Z"];
+    let method = &modules[0].item.members[0].members[0];
+    assert_eq!(links(method), moved);
+    assert_eq!(links(&method.overloads[0]), moved);
+    assert_eq!(links(&modules[1].item.members[0]), moved);
 }

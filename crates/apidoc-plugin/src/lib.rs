@@ -144,6 +144,11 @@
 //! tag is text; in `jsdoc`, it ends at the next tag, and an unknown tag
 //! titles a section. A `jsdoc` example without a code fence is code.
 //!
+//! The types in a signature are links to where they are documented, in the
+//! block's `children` ([`Language::signature_links`]). One the plugin does
+//! not document is a `pending_reference` that is `optional`: another plugin
+//! may know it, and nothing is reported if none does.
+//!
 //! The extraction runs in the background: the first hook of a session
 //! (`pages`, `collect`, or `generate` if no page has a directive) starts
 //! [`Family::extract`] on a blocking thread, and the hooks wait for it.
@@ -232,7 +237,7 @@ pub use extraction::Run;
 pub use family::{Family, Single, family_problems, family_syntax};
 pub use lsdocs_apidoc;
 use lsdocs_apidoc::index::Entry;
-use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind, Param, ParamKind, Signature};
+use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind, Param, ParamKind, Signature, SignatureLink};
 use lsdocs_plugin_sdk::doctree::{CodeBlock, Document, LinkTarget, Node};
 use lsdocs_plugin_sdk::hooks::{
     Collection, DocumentOutput, Hook, InspectDocument, Kind, Priority, ProjectOutput, Rewrite,
@@ -320,6 +325,15 @@ pub trait Language: Send + Sync + 'static {
     /// An item's signature, as shown above its documentation.
     fn signature(&self, item: &Item) -> String {
         default_signature(item, self.separator())
+    }
+
+    /// The names in [`Language::signature`] that stand for other items,
+    /// in order: each becomes a link if that item is documented, here or
+    /// where the site's resolver finds it, and stays text if not. Those
+    /// the extractor recorded, by default.
+    fn signature_links(&self, item: &Item) -> Vec<SignatureLink> {
+        let signature = item.signature.as_ref();
+        signature.map_or_else(Vec::new, |s| s.links.clone())
     }
 
     /// Whether a re-export ([`Item::reexport_of`]) of an extracted item is

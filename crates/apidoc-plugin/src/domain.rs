@@ -452,11 +452,15 @@ impl<L: Language> Expansion<'_, L> {
 
 /// Gives those of `nodes` and all below them that have no span that of the
 /// node they are in, or else `span`, that of the directive that placed
-/// them.
+/// them. Not the links in code: a link with the directive's span is what an
+/// editor takes the directive to lead to, and that is no type in a signature.
 fn fill_spans(nodes: &mut [Node], span: Option<Span>) {
     for node in nodes {
         let own = node.span().or(span);
         *node.span_mut() = own;
+        if matches!(node, Node::CodeBlock(_)) {
+            continue;
+        }
         if let Some(children) = node.children_mut() {
             fill_spans(children, own);
         }
