@@ -237,11 +237,13 @@ impl<F: Family> Sources<'_, F> {
         scope: &[String],
         accept: &dyn Fn(&Entry) -> bool,
     ) -> Resolved<'_> {
-        split_name(name)
+        let name = language_of(self.family, domain)
+            .map_or(Cow::Borrowed(name), |language| language.read_name(name));
+        split_name(&name)
             .last()
             .and_then(|last| self.indexes.get(last))
             .map_or(Resolved::Missing, |index| {
-                index.resolve(domain, name, scope, accept)
+                index.resolve(domain, &name, scope, accept)
             })
     }
 

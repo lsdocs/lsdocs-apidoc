@@ -13,7 +13,7 @@ use crate::anchors::{AnchorKey, Anchors};
 use crate::domain::{self, AutoMiss};
 use crate::items::Items;
 use crate::names::Names;
-use crate::{Placement, State, Vocabulary};
+use crate::{Language, Placement, State, Vocabulary};
 
 /// An item: its domain and path.
 pub(crate) type Key = (String, Vec<String>);
@@ -132,6 +132,7 @@ impl<'s> Listing<'s, '_> {
 
 /// The items `placement` places, each as its own auto directive would.
 pub(crate) fn resolve<'s>(
+    language: &impl Language,
     state: &'s State,
     vocabulary: &Vocabulary,
     placement: &Placement,
@@ -139,9 +140,9 @@ pub(crate) fn resolve<'s>(
     let domain = placement.domain.as_str();
     if !placement.group {
         return domain::find_auto(
+            language,
             state,
             vocabulary,
-            domain,
             &placement.name,
             &placement.scope,
             &placement.construct,

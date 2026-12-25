@@ -228,6 +228,7 @@ mod syntax;
 mod tests;
 mod vocabulary;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -269,6 +270,15 @@ pub trait Language: Send + Sync + 'static {
     /// or `::`.
     fn separator(&self) -> &str {
         "."
+    }
+
+    /// `name` with the separators its path is found by (`.` or `::`),
+    /// where the language also writes others: Lua's method `Square:scale`
+    /// is `Square.scale`. It is given the names that pages, doc comments
+    /// and settings write, patterns included, and in a signature the name
+    /// of what can be called. As it is by default.
+    fn read_name<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        Cow::Borrowed(name)
     }
 
     /// The extension of the parser for doc comments: `md` or `rst`.
@@ -353,8 +363,13 @@ pub trait Language: Send + Sync + 'static {
     /// `signature` is the directive's argument, `scope` the module (or
     /// type) it is in. `None` if the signature makes no sense.
     fn describe(&self, construct: &Construct, signature: &str, scope: &[String]) -> Option<Item> {
+        let signature = if construct.kind.is_callable() {
+            named_as_written(self, signature)
+        } else {
+            Cow::Borrowed(signature)
+        };
         let mut item =
-            default_describe(construct.kind.clone(), signature, scope, self.separator())?;
+            default_describe(construct.kind.clone(), &signature, scope, self.separator())?;
         item.construct = Some(construct.name.clone());
         Some(item)
     }
@@ -1387,7 +1402,7 @@ impl<F: Family> RunProject for Generate<F> {
                 item: known,
             } = queued;
             let domain = placement.domain.clone();
-            let Some((_, vocabulary, renderer)) =
+            let Some((language, vocabulary, renderer)) =
                 renderers.iter().find(|(l, _, _)| l.domain() == domain)
             else {
                 continue;
@@ -1395,7 +1410,7 @@ impl<F: Family> RunProject for Generate<F> {
             let renderer = &renderer.with_preset(placement.preset.0);
             let found = match &known {
                 Some(path) => state.items.0.at(&domain, path).collect(),
-                None => match showing::resolve(&state, vocabulary, &placement) {
+                None => match showing::resolve(*language, &state, vocabulary, &placement) {
                     Ok(items) => items,
                     Err(_) => continue,
                 },
@@ -1526,7 +1541,9 @@ impl<F: Family> RunProject for Generate<F> {
                                 });
                             let members: Vec<String> = placed
                                 .iter()
-                                .filter_map(|p| showing::resolve(&state, vocabulary, p).ok())
+                                .filter_map(|p| {
+                                    showing::resolve(language, &state, vocabulary, p).ok()
+                                })
                                 .flatten()
                                 .flat_map(|i| {
                                     let members = direct.get(i.path.as_slice());
@@ -1836,6 +1853,20 @@ fn param(p: &Param) -> String {
         out.push_str(default);
     }
     out
+}
+
+/// `signature`, of something that can be called, with the name it starts
+/// with as [`Language::read_name`] reads it.
+fn named_as_written<'s, L: Language + ?Sized>(language: &L, signature: &'s str) -> Cow<'s, str> {
+    let signature = signature.trim_start();
+    let end = signature
+        .find(|c: char| matches!(c, '(' | '<') || c.is_whitespace())
+        .unwrap_or(signature.len());
+    let (name, rest) = signature.split_at(end);
+    match language.read_name(name) {
+        Cow::Borrowed(read) if read == name => Cow::Borrowed(signature),
+        read => Cow::Owned(format!("{read}{rest}")),
+    }
 }
 
 /// Reads a signature in the generic notation [`default_signature`]
