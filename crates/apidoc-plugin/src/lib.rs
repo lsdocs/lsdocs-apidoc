@@ -53,7 +53,7 @@
 //!   styles `doxygen` and `jsdoc`), an overloaded one in any overload's
 //!   comment, and the setting `groups` gives items without a tag theirs. The
 //!   title and text a doc comment gives a group ([`GroupDocs`]) come before
-//!   its items, unless the directive has `:no-text:`;
+//!   its items (or stand alone, if it has a text and no items), unless the directive has `:no-text:`;
 //! - **declares the domain's directives and roles** (syntax extensions),
 //!   all from the language's [`Vocabulary`] and nothing else: for each
 //!   construct, `.. <domain>:<construct>:: signature` describes one by
@@ -601,6 +601,8 @@ pub(crate) struct Placement {
     pub within: Option<Vec<String>>,
     /// The anchor of that item, which tells it from another of its path.
     pub within_anchor: Option<String>,
+    /// The anchor of the group's text it is in, if any.
+    pub within_text: Option<String>,
     /// The scope it is written in.
     pub scope: Vec<String>,
     /// Whether its members are placed with it, if it says.
@@ -1463,6 +1465,8 @@ impl<F: Family> RunProject for Generate<F> {
                 Some(path) => state.items.0.at(&domain, path).collect(),
                 None => match showing::resolve(*language, &state, vocabulary, &placement) {
                     Ok(items) => items,
+                    // Its text may place other groups.
+                    Err(domain::AutoMiss::EmptyGroup) => Vec::new(),
                     Err(_) => continue,
                 },
             };
@@ -1470,26 +1474,28 @@ impl<F: Family> RunProject for Generate<F> {
             // Placements found in the doc comments, placed next, before
             // later pages' own: the first page in document order owns.
             let mut nested = Vec::new();
-            let of_group = (domain.clone(), showing::anchor_of_group(&placement.name));
-            let is_in_itself = inside.contains(&of_group)
-                || enclosing.iter().any(|shown| shown.contains(&of_group.1));
             let text = Some(&placement)
-                .filter(|p| p.has_text() && known.is_none() && !is_in_itself)
-                .and_then(|p| showing::description(&state, p).text);
-            if let Some(text) = text {
+                .filter(|p| p.has_text() && known.is_none())
+                .and_then(|p| showing::description(&state, p).text)
+                .filter(|text| {
+                    !inside.contains(&text.key())
+                        && !enclosing.iter().any(|shown| shown.contains(&text.anchor))
+                });
+            if let Some(shown) = text {
+                let (key, text) = (shown.key(), shown.item);
                 let page_parsed = parsed.entry(page.clone()).or_default();
                 let pieces = renderer.parse_docs(&[&text], &page, page_parsed).await;
                 page_parsed.extend(pieces);
                 let keys = renderer.piece_keys(&text);
                 let pieces = keys.iter().filter_map(|key| page_parsed.get(key));
                 let nodes: Vec<Node> = pieces.flatten().cloned().collect();
-                let again = owners.0.contains_key(&of_group);
+                let again = owners.0.contains_key(&key);
                 let mut now = enclosing.clone();
-                now.push(Arc::new([of_group.1.clone()].into()));
+                now.push(Arc::new([key.1.clone()].into()));
                 for language in languages {
                     let own = language.domain();
                     let (described, placed) =
-                        domain::found_in_group(language, &nodes, &text.path, &placement);
+                        domain::found_in_group(language, &nodes, &text.path, &key.1, &placement);
                     for (path, kind, construct) in described.into_iter().filter(|_| !again) {
                         state.index.0.add(Entry {
                             domain: own.to_owned(),
@@ -1516,12 +1522,12 @@ impl<F: Family> RunProject for Generate<F> {
                             page: page.clone(),
                             grouped,
                             again,
-                            inside: inside.iter().chain([&of_group]).cloned().collect(),
+                            inside: inside.iter().chain([&key]).cloned().collect(),
                             item: None,
                         }
                     }));
                 }
-                owners.0.entry(of_group).or_insert(showing::Owner {
+                owners.0.entry(key).or_insert(showing::Owner {
                     page: page.clone(),
                     grouped,
                     by_group: true,
@@ -1651,7 +1657,43 @@ impl<F: Family> RunProject for Generate<F> {
                                         .push(m);
                                     direct
                                 });
-                            let members: Vec<String> = placed
+                            // Those in the text of a group it places too.
+                            let mut all = placed.clone();
+                            let mut texts = inside.clone();
+                            let mut next = 0;
+                            while let Some(p) = all.get(next).cloned() {
+                                next += 1;
+                                let text = Some(&p)
+                                    .filter(|p| p.has_text())
+                                    .and_then(|p| showing::description(&state, p).text)
+                                    .filter(|text| !texts.contains(&text.key()));
+                                let Some(text) = text else {
+                                    continue;
+                                };
+                                texts.push(text.key());
+                                let renderer = renderer.with_preset(p.preset.0);
+                                let known = parsed.entry(page.clone()).or_default();
+                                let pieces = renderer.parse_docs(&[&text.item], &page, known).await;
+                                known.extend(pieces);
+                                let keys = renderer.piece_keys(&text.item);
+                                let pieces = keys.iter().filter_map(|k| known.get(k));
+                                let nodes: Vec<Node> = pieces.flatten().cloned().collect();
+                                let scope = &text.item.path;
+                                let found = domain::found_in_group(
+                                    language,
+                                    &nodes,
+                                    scope,
+                                    &text.anchor,
+                                    &p,
+                                );
+                                all.extend(found.1.into_iter().map(|mut inner| {
+                                    inner.preset.0 = inner.preset.0.or(p.preset.0);
+                                    let own = language.domain();
+                                    inner.fill(&defaults::AutoDefaults::of(&options, own));
+                                    inner
+                                }));
+                            }
+                            let members: Vec<String> = all
                                 .iter()
                                 .filter_map(|p| {
                                     showing::resolve(language, &state, vocabulary, p).ok()

@@ -748,6 +748,7 @@ fn declares_hooks() {
             "group": "boolean",
             "within": {"optional": {"list": "string"}},
             "within_anchor": {"optional": "string"},
+            "within_text": {"optional": "string"},
             "scope": {"list": "string"},
             "members": {"optional": "boolean"},
             "preset": "any",

@@ -140,17 +140,15 @@ fn enclosing<'s>(state: &'s State, placement: &Placement) -> Option<&'s Item> {
     items.find(is_it).or_else(|| state.item(domain, within))
 }
 
-/// What tells the group `name` of a domain from the items, whose anchors
-/// start with their domain and a dot.
-pub(crate) fn anchor_of_group(name: &str) -> String {
-    format!("group:{name}")
-}
-
 /// What describes the group `placement` places.
 pub(crate) fn description(state: &State, placement: &Placement) -> Description {
-    let file = enclosing(state, placement).and_then(|item| item.location.as_ref());
-    let file = file.map(|location| location.file.as_str());
     let groups = &state.groups.0;
+    let file = match &placement.within_text {
+        Some(text) => groups.file_of(text),
+        None => enclosing(state, placement)
+            .and_then(|item| item.location.as_ref())
+            .map(|location| location.file.as_str()),
+    };
     groups.description(&placement.domain, &placement.name, file)
 }
 
@@ -273,9 +271,13 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
-    /// What tells its item from others.
+    /// What tells its item, or the text, from others.
     pub fn anchor_key(&self) -> AnchorKey {
-        (self.key.0.clone(), self.written.anchor.clone())
+        let domain = match self.is_group {
+            true => String::new(),
+            false => self.key.0.clone(),
+        };
+        (domain, self.written.anchor.clone())
     }
 }
 
@@ -405,7 +407,8 @@ fn settle_in(nodes: &mut Vec<Node>, inside: bool, strip: bool, seen: &mut Seen) 
                     let Written {
                         anchor, elsewhere, ..
                     } = placed.written;
-                    strip |= elsewhere || !seen.items.insert(anchor);
+                    // Not as the item it is in: that may be shown again.
+                    strip = elsewhere || !seen.items.insert(anchor);
                     inside = true;
                 } else if placed(custom).is_some() {
                     let target = match custom.attrs.remove(TARGET) {

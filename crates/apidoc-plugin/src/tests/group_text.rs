@@ -315,3 +315,184 @@ async fn domains_of_a_family() {
         assert_eq!(outline(&page(&out, "a.md").children), expected);
     }
 }
+
+/// The ids and labels on a page.
+fn ids(document: &Document) -> Vec<String> {
+    let of = |n: &Node| match n {
+        Node::ObjectTarget(t) => Some(t.id.clone()),
+        Node::Anchor(a) => Some(a.id.clone()),
+        _ => None,
+    };
+    document.descendants().filter_map(of).collect()
+}
+
+/// Which text a group shows depends on where the directive is: each is on
+/// its own, its ids and problems too.
+#[tokio::test]
+async fn different_texts_of_a_group() {
+    let text = |name: &str| {
+        format!(
+            "({name})=\n\n{name}.\n\n```{{fk:function}} gone_{name}()\n```\n\n\
+             ```{{fk:auto-function}} nope_{name}\n```\n"
+        )
+    };
+    let mut options = options(json!([
+        io("src/a.fk", None, Some(&text("a"))),
+        io("src/pkg.fk", None, Some(&text("p"))),
+    ]));
+    options["items"][0]["docs"] = json!(group("io", ""));
+    let module = "```{fk:auto-module} pkg\n```\n";
+    let both = format!("{}\n{module}", group("io", ""));
+    for (pages, sources) in [
+        (
+            vec![("a.md", group("io", "")), ("b.md", module.to_owned())],
+            ["a.md", "b.md"],
+        ),
+        (vec![("a.md", both)], ["a.md", "a.md"]),
+    ] {
+        let pages: Vec<(&str, &str)> = pages.iter().map(|(s, t)| (*s, t.as_str())).collect();
+        let out = build_run(&pages, options.clone()).await;
+        for (name, source) in ["a", "p"].into_iter().zip(sources) {
+            let found = ids(page(&out, source));
+            for id in [name.to_owned(), format!("fk.gone_{name}")] {
+                let times = found.iter().filter(|i| **i == id).count();
+                assert_eq!(times, 1, "{id} on {source}: {found:?}");
+            }
+            let found = warnings(&out);
+            let of_it = found.iter().filter(|w| w.contains(&format!("nope_{name}")));
+            assert_eq!(of_it.count(), 1, "{name}: {found:?}");
+        }
+    }
+}
+
+/// The text in the doc comment of an item that is shown again further down.
+#[tokio::test]
+async fn in_a_comment_shown_first_without_ids() {
+    let options = json!({
+        "items": [{"kind": "module", "path": ["pkg"], "members": [
+            {"kind": "class", "path": ["pkg", "C"], "groups": ["cls"], "docs": group("io", ""),
+             "members": [{"kind": "function", "path": ["pkg", "C", "read"], "groups": ["io"]}]},
+        ]}],
+        "group_docs": [io("src/a.fk", None, Some("(lab)=\n\n```{fk:function} gone()\n```\n"))],
+    });
+    let md = format!("{}\n```{{fk:auto-class}} pkg.C\n```\n", group("cls", ""));
+    let out = build_run(&[("a.md", &md)], options).await;
+    let found = ids(page(&out, "a.md"));
+    for id in ["lab", "fk.pkg.C"] {
+        assert_eq!(
+            found.iter().filter(|i| *i == id).count(),
+            1,
+            "{id}: {found:?}"
+        );
+    }
+    assert!(found.iter().any(|i| i.ends_with("gone")), "{found:?}");
+}
+
+/// A text of several domains is one text, and one of each domain is not.
+#[tokio::test]
+async fn texts_of_domains() {
+    let items = json!([
+        {"kind": "function", "domain": "c", "path": ["add"], "groups": ["io"]},
+        {"kind": "function", "domain": "tl", "path": ["sub"], "groups": ["io"]},
+    ]);
+    let c = "```{c:auto-group} io\n```\n";
+    let tl = "```{tl:auto-group} io\n```\n";
+    let shared = json!([{"name": "io", "docs": "(lab)=\n\nText.",
+        "location": {"file": "src/a.h", "line": 1}}]);
+    let options = json!({"items": items, "group_docs": shared});
+    let out = build_family(&[("a.md", c), ("b.md", tl)], options).await;
+    assert_eq!(ids(page(&out, "a.md")), ["lab", "c.add"]);
+    assert_eq!(ids(page(&out, "b.md")), ["tl.sub"]);
+
+    let each = json!([
+        {"name": "io", "domain": "c", "docs": "(one)=\n\nC."},
+        {"name": "io", "domain": "tl", "docs": "(two)=\n\nTL."},
+    ]);
+    let options = json!({"items": items, "group_docs": each});
+    let out = build_family(&[("a.md", &format!("{c}\n{tl}"))], options).await;
+    assert_eq!(ids(page(&out, "a.md")), ["one", "c.add", "two", "tl.sub"]);
+
+    // Nor is it shown in itself for another domain.
+    let both = json!([{"name": "io", "docs": format!("Text.\n\n{c}\n{tl}")}]);
+    let options = json!({"items": items, "group_docs": both});
+    let out = build_family(&[("a.md", c)], options).await;
+    let shown = outline(&page(&out, "a.md").children);
+    assert_eq!(shown, ["Text.", "[add]", "[sub]", "[add]"]);
+}
+
+/// The members a text in a doc comment places are not listed after it.
+#[tokio::test]
+async fn members_placed_by_a_text() {
+    let docs = "First:\n\n```{fk:auto-function} pkg.other\n```\n\n```{fk:auto-group} net\n```\n";
+    let mut net = io("src/pkg.fk", Some("Net"), None);
+    net["name"] = json!("net");
+    let mut options = options(json!([io("src/pkg.fk", None, Some(docs)), net]));
+    options["items"][0]["docs"] = json!(group("io", ""));
+    options["items"][0]["members"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind": "function", "path": ["pkg", "send"], "groups": ["net"]}));
+    let out = build_run(&[("a.md", "```{fk:auto-module} pkg\n```\n")], options).await;
+    let Node::Custom(module) = &page(&out, "a.md").children[0] else {
+        panic!()
+    };
+    assert_eq!(
+        outline(&module.children)[2..],
+        [
+            "First:",
+            "[pkg.other]",
+            "Net",
+            "[pkg.send]",
+            "[pkg.read]",
+            "[pkg.write]"
+        ]
+    );
+    assert_eq!(warnings(&out), [""; 0]);
+}
+
+/// In a text, what its own file says of another group comes first.
+#[tokio::test]
+async fn in_a_text_its_file_wins() {
+    let of_net = |file: &str, title: &str| {
+        let mut net = io(file, Some(title), None);
+        net["name"] = json!("net");
+        net
+    };
+    let mut options = options(json!([
+        io("src/z.fk", None, Some(&group("net", ""))),
+        of_net("src/a.fk", "A"),
+        of_net("src/z.fk", "Z"),
+    ]));
+    options["items"][0]["members"][2]["groups"] = json!(["net"]);
+    let out = build_run(&[("a.md", &group("io", ""))], options).await;
+    let shown = outline(&page(&out, "a.md").children);
+    assert_eq!(shown[..2], ["Z", "[pkg.other]"]);
+}
+
+#[tokio::test]
+async fn paths_are_ordered_however_written() {
+    let described = json!([
+        io("./z/a.fk", Some("Z"), None),
+        io("a\\b.fk", Some("Later"), None),
+        io("a/./a.fk", Some("A"), None),
+    ]);
+    let out = build_run(&[("a.md", &group("io", ""))], options(described)).await;
+    assert_eq!(outline(&page(&out, "a.md").children)[0], "A");
+}
+
+/// A group of groups has no items of its own.
+#[tokio::test]
+async fn a_text_without_items() {
+    let mut all = io("src/a.fk", Some("All"), Some(&group("io", "")));
+    all["name"] = json!("all");
+    let options = options(json!([all]));
+    let md = group("all", ":with-summary:");
+    let out = build_run(&[("a.md", &md)], options.clone()).await;
+    let shown = outline(&page(&out, "a.md").children);
+    assert_eq!(shown, ["All", "[pkg.read]", "[pkg.write]"]);
+    assert_eq!(warnings(&out), [""; 0]);
+
+    // With nothing to show, it is a mistake.
+    let out = build_run(&[("a.md", &group("all", ":no-text:"))], options).await;
+    assert_eq!(warnings(&out).len(), 1);
+}

@@ -8,7 +8,7 @@ use lsdocs_apidoc::{DocSpan, Item, ItemKind, Location, RecordedNode};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde::{Deserialize, Serialize};
 
-use crate::anchors::Anchors;
+use crate::anchors::{AnchorKey, Anchors};
 use crate::names::Names;
 use crate::{Family, ItemPattern, Language, Options, article, warning};
 
@@ -51,18 +51,50 @@ impl GroupDocs {
     }
 
     /// Its file and line, which order the descriptions of a group.
-    fn place(&self) -> Option<(&str, Option<u32>)> {
+    fn place(&self) -> Option<(String, Option<u32>)> {
         let location = self.location.as_ref()?;
-        Some((&location.file, location.line))
+        Some((plain(&location.file), location.line))
     }
 }
+
+/// The path `file`, as each way to write it: `a/b` for `./a\\b`.
+fn plain(file: &str) -> String {
+    let file = file.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for (i, part) in file.split('/').enumerate() {
+        if part != "." && (i == 0 || !part.is_empty()) {
+            parts.push(part);
+        }
+    }
+    parts.join("/")
+}
+
+/// The text of a group.
+#[derive(Debug)]
+pub(crate) struct GroupText {
+    /// What tells it from other texts, those of the same group too, and
+    /// from the items, whose anchors start with their domain and a dot.
+    pub anchor: String,
+    /// An item whose doc comment it is.
+    pub item: Item,
+}
+
+impl GroupText {
+    /// Its key among those of the items: it is of no domain, as several may
+    /// show it.
+    pub fn key(&self) -> AnchorKey {
+        (String::new(), self.anchor.clone())
+    }
+}
+
+/// What the anchor of a text starts with, before its place among them.
+const TEXT: &str = "group-text:";
 
 /// What is shown of a group itself.
 #[derive(Debug, Default)]
 pub(crate) struct Description {
     pub title: Option<String>,
-    /// An item whose doc comment is the text.
-    pub text: Option<Item>,
+    pub text: Option<GroupText>,
 }
 
 /// The groups of each domain.
@@ -79,25 +111,39 @@ impl Groups {
     /// Adds what describes the groups.
     pub fn describe(&mut self, described: &[GroupDocs]) {
         self.described = described.to_vec();
-        self.described.sort_by(|a, b| a.place().cmp(&b.place()));
+        self.described.sort_by_cached_key(GroupDocs::place);
+    }
+
+    /// The file of the text whose anchor is `anchor`.
+    pub fn file_of(&self, anchor: &str) -> Option<&str> {
+        let at: usize = anchor.strip_prefix(TEXT)?.parse().ok()?;
+        let location = self.described.get(at)?.location.as_ref()?;
+        Some(&location.file)
     }
 
     /// What describes `domain`'s group `name`, for a directive in `file` if
     /// that is a source file.
     pub fn description(&self, domain: &str, name: &str, file: Option<&str>) -> Description {
-        let of_group = |docs: &&GroupDocs| {
+        let of_group = |(_, docs): &(usize, &GroupDocs)| {
             docs.name == name && docs.domain.as_deref().is_none_or(|d| d == domain)
         };
-        let mut found: Vec<&GroupDocs> = self.described.iter().filter(of_group).collect();
-        found.sort_by_key(|docs| file.is_none() || docs.place().map(|(f, _)| f) != file);
+        let all = self.described.iter().enumerate();
+        let mut found: Vec<(usize, &GroupDocs)> = all.filter(of_group).collect();
+        let file = file.map(plain);
+        found.sort_by_key(|(_, docs)| file.is_none() || docs.place().map(|(f, _)| f) != file);
         let says = |text: &&str| !text.trim().is_empty();
-        let title = found.iter().find_map(|d| d.title.as_deref().filter(says));
+        let title = found
+            .iter()
+            .find_map(|(_, d)| d.title.as_deref().filter(says));
         let text = found
             .iter()
-            .find(|d| d.docs.as_deref().filter(says).is_some());
+            .find(|(_, d)| d.docs.as_deref().filter(says).is_some());
         Description {
             title: title.map(|t| t.trim().to_owned()),
-            text: text.map(|docs| docs.item(domain)),
+            text: text.map(|(at, docs)| GroupText {
+                anchor: format!("{TEXT}{at}"),
+                item: docs.item(domain),
+            }),
         }
     }
 
