@@ -1,12 +1,16 @@
 //! The extracted items as the hooks take them: each in its domain, with
 //! the documentation it copies, without those left out.
 
-use lsdocs_apidoc::{Item, Visibility};
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
+use lsdocs_apidoc::{Item, Location, Visibility};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use lsdocs_plugin_sdk::{Context, PluginError, PluginResult};
 
 use crate::anchors::Anchors;
-use crate::groups::{self, Groups};
+use crate::extraction::Extract;
+use crate::groups::{self, GroupDocs, Groups};
 use crate::items::Items;
 use crate::names::{self, Names};
 use crate::syntax::{self, FileSyntaxes};
@@ -26,15 +30,15 @@ pub(crate) struct Prepared {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Prepares the items `extracted`.
+/// Prepares what was `extracted`.
 pub(crate) fn items<F: Family>(
     family: &F,
     options: &Options,
-    extracted: &[Item],
+    extracted: &Extract,
     ctx: &Context,
 ) -> PluginResult<Prepared> {
     let mut diagnostics = Vec::new();
-    let mut items = extracted.to_vec();
+    let mut items = extracted.items.clone();
     let domains = family::domains(family);
     for item in &mut items {
         if item.domain.is_none() {
@@ -63,14 +67,14 @@ pub(crate) fn items<F: Family>(
     }
     let names = Names::read(family, &items);
     let anchors = Anchors::read(family, &items);
-    let syntax = syntaxes(family, options, &items, ctx)?;
+    let syntax = syntaxes(family, options, &items, &extracted.groups, ctx)?;
     let patterns = groups::Patterns::read(family, options).map_err(PluginError::new)?;
     let renderers: Vec<_> = family
         .languages()
         .iter()
         .map(|l| (l.domain(), render::Renderer::new(l, options, &syntax, ctx)))
         .collect();
-    let (groups, problems) = groups::resolve(
+    let (mut groups, problems) = groups::resolve(
         family,
         &patterns,
         &items,
@@ -84,6 +88,7 @@ pub(crate) fn items<F: Family>(
                 .unwrap_or_default()
         },
     );
+    groups.describe(&extracted.groups);
     diagnostics.extend(problems);
     drop(renderers);
     Ok(Prepared {
@@ -108,29 +113,48 @@ fn name_overloads(item: &mut Item) {
     }
 }
 
-/// The doc comment syntax of the files `items` are in.
+/// The doc comment syntax of the files `items` and `groups` are in.
 fn syntaxes<F: Family>(
     family: &F,
     options: &Options,
     items: &[Item],
+    groups: &[GroupDocs],
     ctx: &Context,
 ) -> PluginResult<FileSyntaxes> {
     let root = ctx.project().root.as_deref();
     let mut out = FileSyntaxes::default();
+    let mut files: Vec<(&str, &Location)> = Vec::new();
     for top in items {
         let Some(domain) = top.domain.as_deref() else {
             continue;
         };
+        let declared = top.walk().into_iter().flat_map(Item::declarations);
+        let locations = declared.filter_map(|i| i.location.as_ref());
+        files.extend(locations.map(|location| (domain, location)));
+    }
+    for group in groups {
+        let domains = match group.domain.as_deref() {
+            Some(domain) => vec![domain],
+            None => family::domains(family),
+        };
+        let locations = group.location.iter();
+        files.extend(locations.flat_map(|l| domains.iter().map(move |domain| (*domain, l))));
+    }
+    let mut entries_of = BTreeMap::new();
+    for (domain, location) in files {
         let Some(language) = language_of(family, domain) else {
             continue;
         };
-        let entries = syntax::read_entries(ctx.settings(), language.entries_option())
-            .map_err(PluginError::new)?;
-        let declared = top.walk().into_iter().flat_map(Item::declarations);
-        for location in declared.filter_map(|i| i.location.as_ref()) {
-            let key = syntax::file_key(root, &location.file);
-            let found = entries.syntax_of(language, options, Some(&key));
-            out.entry(domain.to_owned()).or_default().insert(key, found);
+        if !entries_of.contains_key(domain) {
+            let entries = syntax::read_entries(ctx.settings(), language.entries_option())
+                .map_err(PluginError::new)?;
+            entries_of.insert(domain, entries);
+        }
+        let key = syntax::file_key(root, &location.file);
+        let files = out.entry(domain.to_owned()).or_default();
+        if let Entry::Vacant(place) = files.entry(key) {
+            let found = entries_of[domain].syntax_of(language, options, Some(place.key()));
+            place.insert(found);
         }
     }
     Ok(out)

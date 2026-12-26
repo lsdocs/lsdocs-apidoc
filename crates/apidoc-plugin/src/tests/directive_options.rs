@@ -496,12 +496,12 @@ fn wrong_defaults_are_errors() {
         (
             json!({"summary": true}),
             "`auto_directive_defaults`: unknown option `summary` (one of `no-members`, \
-             `with-summary`, `dialect-preset`, or a table for a domain: `tl`, `c`)",
+             `with-summary`, `no-text`, `dialect-preset`, or a table for a domain: `tl`, `c`)",
         ),
         (
             json!({"c": {"tl": {}}}),
             "`auto_directive_defaults.c`: unknown option `tl` (one of `no-members`, \
-             `with-summary`, `dialect-preset`)",
+             `with-summary`, `no-text`, `dialect-preset`)",
         ),
         (
             json!({"no-members": "yes"}),

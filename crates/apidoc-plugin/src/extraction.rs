@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
-use crate::{Family, stash_cache};
+use crate::{Family, GroupDocs, stash_cache};
 
 /// What an extractor gets besides its options: a way to report progress,
 /// and whether to stop.
@@ -85,6 +85,8 @@ pub(crate) struct Extract {
     /// The files read and directories listed, relative to the project
     /// directory (or absolute), each with its digest when it was read (`None`: it could not be).
     pub files: Vec<(String, Option<Digest>)>,
+    /// What describes the groups.
+    pub groups: Vec<GroupDocs>,
     /// Problems found.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -101,7 +103,7 @@ impl Extract {
 }
 
 /// Bumped when an extraction holds more than one cached before did.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// The cache key of an extraction: the plugin's version, its settings but
 /// for `pages`, and the family's own key (a toolchain's version).
@@ -294,6 +296,7 @@ impl<F: Family> Job<F> {
             Ok::<_, String>(Extract {
                 items: extracted.items,
                 files,
+                groups: extracted.groups,
                 diagnostics: extracted.diagnostics,
             })
         })

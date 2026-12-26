@@ -51,8 +51,9 @@
 //!   doc comment those among the members of its item. A doc comment tags
 //!   its item with `:group: name` (`@group name` or `@ingroup a b` in the
 //!   styles `doxygen` and `jsdoc`), an overloaded one in any overload's
-//!   comment, and the setting `groups` gives items without a tag theirs. A
-//!   group has no page, title or text of its own;
+//!   comment, and the setting `groups` gives items without a tag theirs. The
+//!   title and text a doc comment gives a group ([`GroupDocs`]) come before
+//!   its items, unless the directive has `:no-text:`;
 //! - **declares the domain's directives and roles** (syntax extensions),
 //!   all from the language's [`Vocabulary`] and nothing else: for each
 //!   construct, `.. <domain>:<construct>:: signature` describes one by
@@ -117,8 +118,9 @@
 //! dialect-preset = "doxygen"
 //! ```
 //!
-//! It takes `no-members`, `with-summary` and `dialect-preset`. A directive
-//! deviates with `:with-members:`, `:no-summary:` or a preset of its own.
+//! It takes `no-members`, `with-summary`, `dialect-preset`, and `no-text` for
+//! `auto-group`. A directive deviates with `:with-members:`, `:no-summary:`,
+//! `:with-text:` or a preset of its own.
 //! The default preset is a setting like `doc_style`, which it comes before:
 //! the group tags and `\copydoc` go by it too, and an entry for a path with
 //! a `doc_style` of its own does not take it.
@@ -237,6 +239,7 @@ use std::sync::Arc;
 use extraction::Extractor;
 pub use extraction::Run;
 pub use family::{Family, Single, family_problems, family_syntax};
+pub use groups::GroupDocs;
 pub use lsdocs_apidoc;
 use lsdocs_apidoc::index::{Entry, Resolved};
 use lsdocs_apidoc::{
@@ -404,6 +407,8 @@ pub struct Extracted {
     /// The files read, so the pages are made again when one changes, and
     /// the directories they were found in, for when one is added.
     pub files: Vec<String>,
+    /// What the sources say of groups themselves.
+    pub groups: Vec<GroupDocs>,
     /// Problems found.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -605,6 +610,8 @@ pub(crate) struct Placement {
     /// Whether tables of its members, or of the group's items, come first,
     /// if it says.
     pub summary: Option<bool>,
+    /// Whether the title and text of the group come first, if it says.
+    pub text: Option<bool>,
     /// Whether its page is generated: written ones are where links go.
     pub generated: bool,
     /// Where the directive is.
@@ -616,6 +623,7 @@ impl Placement {
     fn fill(&mut self, defaults: &defaults::AutoDefaults) {
         self.members = self.members.or(defaults.no_members.map(|no| !no));
         self.summary = self.summary.or(defaults.with_summary);
+        self.text = self.text.or(defaults.no_text.map(|no| !no));
     }
 
     /// Whether its members are placed with it.
@@ -626,6 +634,11 @@ impl Placement {
     /// Whether it has a summary.
     pub(crate) fn has_summary(&self) -> bool {
         self.summary.unwrap_or(false)
+    }
+
+    /// Whether it shows the title and text of its group.
+    pub(crate) fn has_text(&self) -> bool {
+        self.group && self.text.unwrap_or(true)
     }
 }
 
@@ -1091,12 +1104,27 @@ pub(crate) fn syntax(language: &impl Language, primary: bool) -> Syntax {
         "auto-group".to_owned(),
         DirectiveSyntax {
             description: Some(format!(
-                "Places every {lang} item in a group; in a doc comment, those among the \
-                 members of its item.\n\nArgument: the group's name."
+                "Places every {lang} item in a group, after the group's title and text; in a \
+                 doc comment, those among the members of its item.\n\nArgument: the group's name."
             )),
             required_arguments: 1,
             final_argument_whitespace: true,
-            options: auto_options("Leaves out the members of each item."),
+            options: auto_options("Leaves out the members of each item.")
+                .into_iter()
+                .chain(options(&[
+                    (
+                        "no-text",
+                        OptionSyntax::Flag,
+                        "Leaves out the title and text of the group.",
+                    ),
+                    (
+                        "with-text",
+                        OptionSyntax::Flag,
+                        "Shows the title and text of the group where the settings leave \
+                         them out by default.",
+                    ),
+                ]))
+                .collect(),
             argument: ArgumentSyntax::Text,
             ..DirectiveSyntax::default()
         },
@@ -1295,7 +1323,7 @@ impl<F: Family> RunProject for Generate<F> {
             syntax,
             groups: found,
             diagnostics,
-        } = prepare::items(family, &options, &extracted.items, ctx)?;
+        } = prepare::items(family, &options, &extracted, ctx)?;
         for diagnostic in diagnostics {
             out.diagnostic(diagnostic);
         }
@@ -1442,6 +1470,64 @@ impl<F: Family> RunProject for Generate<F> {
             // Placements found in the doc comments, placed next, before
             // later pages' own: the first page in document order owns.
             let mut nested = Vec::new();
+            let of_group = (domain.clone(), showing::anchor_of_group(&placement.name));
+            let is_in_itself = inside.contains(&of_group)
+                || enclosing.iter().any(|shown| shown.contains(&of_group.1));
+            let text = Some(&placement)
+                .filter(|p| p.has_text() && known.is_none() && !is_in_itself)
+                .and_then(|p| showing::description(&state, p).text);
+            if let Some(text) = text {
+                let page_parsed = parsed.entry(page.clone()).or_default();
+                let pieces = renderer.parse_docs(&[&text], &page, page_parsed).await;
+                page_parsed.extend(pieces);
+                let keys = renderer.piece_keys(&text);
+                let pieces = keys.iter().filter_map(|key| page_parsed.get(key));
+                let nodes: Vec<Node> = pieces.flatten().cloned().collect();
+                let again = owners.0.contains_key(&of_group);
+                let mut now = enclosing.clone();
+                now.push(Arc::new([of_group.1.clone()].into()));
+                for language in languages {
+                    let own = language.domain();
+                    let (described, placed) =
+                        domain::found_in_group(language, &nodes, &text.path, &placement);
+                    for (path, kind, construct) in described.into_iter().filter(|_| !again) {
+                        state.index.0.add(Entry {
+                            domain: own.to_owned(),
+                            anchor: lsdocs_apidoc::anchor(own, &path),
+                            object_type: object_type(own, &kind, construct.as_deref()),
+                            path,
+                            kind,
+                            page: page.clone(),
+                        });
+                    }
+                    nested.extend(placed.into_iter().map(|mut p| {
+                        p.preset.0 = p.preset.0.or(placement.preset.0);
+                        p.generated = placement.generated;
+                        p.fill(&defaults::AutoDefaults::of(&options, own));
+                        Queued {
+                            by_group: true,
+                            file: p.span.0.and_then(|_| renderer.file(&text)),
+                            showing: if own == domain {
+                                now.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            placement: p,
+                            page: page.clone(),
+                            grouped,
+                            again,
+                            inside: inside.iter().chain([&of_group]).cloned().collect(),
+                            item: None,
+                        }
+                    }));
+                }
+                owners.0.entry(of_group).or_insert(showing::Owner {
+                    page: page.clone(),
+                    grouped,
+                    by_group: true,
+                    generated: placement.generated,
+                });
+            }
             for item in &items {
                 let own = state.anchors.0.key(&domain, item);
                 let owner = owners.0.get_mut(&own);
