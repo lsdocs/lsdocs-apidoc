@@ -104,7 +104,7 @@ impl Language for Counted {
         Ok(Extracted {
             items: vec![module],
             files,
-            diagnostics: Vec::new(),
+            ..Extracted::default()
         })
     }
 }

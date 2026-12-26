@@ -769,7 +769,7 @@ impl<'a, L: Language> Renderer<'a, L> {
 
     /// An item's documentation: its doc comment's parts, with references
     /// in them resolved from the item.
-    fn documentation(
+    pub fn documentation(
         &self,
         item: &Item,
         page: &str,

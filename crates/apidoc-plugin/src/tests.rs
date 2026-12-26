@@ -9,6 +9,7 @@ mod doc_nodes;
 mod doc_syntax;
 mod exports;
 mod extraction;
+mod group_text;
 mod groups;
 mod images;
 mod overloads;
@@ -89,7 +90,9 @@ impl Language for Fake {
     fn extract(&self, options: &Value, _root: &Path, _run: &Run) -> Result<Extracted, String> {
         let items: Vec<Item> =
             serde_json::from_value(options["items"].clone()).map_err(|e| e.to_string())?;
+        let groups = options.get("group_docs").cloned().unwrap_or(json!([]));
         Ok(Extracted {
+            groups: serde_json::from_value(groups).map_err(|e| e.to_string())?,
             items,
             files: vec!["src/pkg.fk".into()],
             diagnostics: Vec::new(),
@@ -745,10 +748,12 @@ fn declares_hooks() {
             "group": "boolean",
             "within": {"optional": {"list": "string"}},
             "within_anchor": {"optional": "string"},
+            "within_text": {"optional": "string"},
             "scope": {"list": "string"},
             "members": {"optional": "boolean"},
             "preset": "any",
             "summary": {"optional": "boolean"},
+            "text": {"optional": "boolean"},
             "generated": "boolean",
             "span": "any"
         }}

@@ -113,7 +113,7 @@ impl<F: Family> RunProject for Pages<F> {
             out.depends_on(file.clone());
         }
         // `generate` reports the problems with the items.
-        let prepared = prepare::items(family, &options, &extracted.items, ctx)?;
+        let prepared = prepare::items(family, &options, &extracted, ctx)?;
         let (pages, diagnostics) = lay_out(family, &settings, &prepared);
         for diagnostic in diagnostics {
             out.diagnostic(diagnostic);

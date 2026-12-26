@@ -41,7 +41,10 @@ fn render<F: Family>(
     let mut settings = pages.clone();
     settings["root"] = json!("api");
     let options = json!({"items": items, "private": true, "groups": {"shapes": ["pkg.C"]}});
-    let extracted: Vec<lsdocs_apidoc::Item> = serde_json::from_value(items.clone()).unwrap();
+    let extracted = crate::extraction::Extract {
+        items: serde_json::from_value(items.clone()).unwrap(),
+        ..Default::default()
+    };
     let setup = Setup::with_settings(InitializeParams::default(), options.clone());
     let ctx = context_with_parsers(&crate::plugin(Fake, "0"), &setup, Vec::new());
     let read = Options::read(&options).unwrap();

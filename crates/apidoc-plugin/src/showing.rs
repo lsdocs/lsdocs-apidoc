@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::anchors::{AnchorKey, Anchors};
 use crate::domain::{self, AutoMiss};
+use crate::groups::Description;
 use crate::items::Items;
 use crate::names::Names;
 use crate::{Language, Placement, State, Vocabulary};
@@ -130,6 +131,27 @@ impl<'s> Listing<'s, '_> {
     }
 }
 
+/// The item whose doc comment `placement` is in.
+fn enclosing<'s>(state: &'s State, placement: &Placement) -> Option<&'s Item> {
+    let domain = placement.domain.as_str();
+    let within = placement.within.as_ref()?;
+    let mut items = state.items.0.at(domain, within);
+    let is_it = |i: &&Item| Some(state.anchors.0.of(domain, i)) == placement.within_anchor;
+    items.find(is_it).or_else(|| state.item(domain, within))
+}
+
+/// What describes the group `placement` places.
+pub(crate) fn description(state: &State, placement: &Placement) -> Description {
+    let groups = &state.groups.0;
+    let file = match &placement.within_text {
+        Some(text) => groups.file_of(text),
+        None => enclosing(state, placement)
+            .and_then(|item| item.location.as_ref())
+            .map(|location| location.file.as_str()),
+    };
+    groups.description(&placement.domain, &placement.name, file)
+}
+
 /// The items `placement` places, each as its own auto directive would.
 pub(crate) fn resolve<'s>(
     language: &impl Language,
@@ -157,12 +179,7 @@ pub(crate) fn resolve<'s>(
     // The last item of an anchor, as `State::item` finds it.
     let by_anchor: BTreeMap<String, &Item> = match &placement.within {
         // In a doc comment: the members of its item.
-        Some(within) => state
-            .items
-            .0
-            .at(domain, within)
-            .find(|i| Some(anchor(i)) == placement.within_anchor)
-            .or_else(|| state.item(domain, within))
+        Some(_) => enclosing(state, placement)
             .into_iter()
             .flat_map(|i| &i.members)
             .flat_map(|m| state.named(domain, m))
@@ -249,19 +266,26 @@ pub(crate) struct Placed {
     /// Whether a group placed it.
     pub grouped: bool,
     pub written: Written,
+    /// Whether it is no item, but the text of a group.
+    pub is_group: bool,
 }
 
 impl Placed {
-    /// What tells its item from others.
+    /// What tells its item, or the text, from others.
     pub fn anchor_key(&self) -> AnchorKey {
-        (self.key.0.clone(), self.written.anchor.clone())
+        let domain = match self.is_group {
+            true => String::new(),
+            false => self.key.0.clone(),
+        };
+        (domain, self.written.anchor.clone())
     }
 }
 
-/// The placed item `custom` is; `None` for anything else, an item
-/// described by hand included.
+/// The placed item or group's text `custom` is; `None` for anything else, an
+/// item described by hand included.
 pub(crate) fn placed(custom: &Custom) -> Option<Placed> {
-    if custom.kind != "api-item" || !custom.attrs.contains_key(TARGET) {
+    let is_group = is_group_text(custom);
+    if !is_group && (custom.kind != "api-item" || !custom.attrs.contains_key(TARGET)) {
         return None;
     }
     let grouped = custom.attrs.get(GROUPED).and_then(Value::as_bool);
@@ -274,7 +298,38 @@ pub(crate) fn placed(custom: &Custom) -> Option<Placed> {
         written: written
             .and_then(|w| serde_json::from_value(w).ok())
             .unwrap_or_default(),
+        is_group,
     })
+}
+
+const GROUP_TEXT: &str = "api-group-text";
+
+/// The text of a group of `domain`, `nodes`, for as long as its page is
+/// being put together: a doc comment in `scope`.
+pub(crate) fn group_text(
+    domain: &str,
+    scope: &[String],
+    nodes: Vec<Node>,
+    grouped: bool,
+    written: &Written,
+) -> Node {
+    Node::Custom(Custom {
+        span: None,
+        kind: GROUP_TEXT.to_owned(),
+        attrs: [
+            ("domain".to_owned(), json!(domain)),
+            ("scope".to_owned(), json!(scope)),
+            (GROUPED.to_owned(), json!(grouped)),
+            (WRITTEN.to_owned(), json!(written)),
+        ]
+        .into(),
+        children: nodes,
+    })
+}
+
+/// Whether `custom` is a [`group_text`].
+pub(crate) fn is_group_text(custom: &Custom) -> bool {
+    custom.kind == GROUP_TEXT
 }
 
 const OVERLOAD: &str = "api-overload";
@@ -299,15 +354,15 @@ pub(crate) fn written_of_overload(custom: &Custom) -> Option<Written> {
     serde_json::from_value(written.clone()).ok()
 }
 
-/// Puts what the [`overload`]s among `nodes` hold in their place.
-fn unwrap_overloads(nodes: &mut Vec<Node>) {
-    let is_overload = |n: &Node| matches!(n, Node::Custom(c) if c.kind == OVERLOAD);
-    if !nodes.iter().any(is_overload) {
+/// Puts what those of `nodes` that are of `kind` hold in their place.
+fn unwrap(nodes: &mut Vec<Node>, kind: &str) {
+    let is_of_kind = |n: &Node| matches!(n, Node::Custom(c) if c.kind == kind);
+    if !nodes.iter().any(is_of_kind) {
         return;
     }
     for node in std::mem::take(nodes) {
         match node {
-            Node::Custom(c) if c.kind == OVERLOAD => nodes.extend(c.children),
+            Node::Custom(c) if c.kind == kind => nodes.extend(c.children),
             node => nodes.push(node),
         }
     }
@@ -335,7 +390,7 @@ struct Seen {
 /// `inside` is whether `nodes` are in a placed item, and `strip` whether
 /// that lost its ids.
 fn settle_in(nodes: &mut Vec<Node>, inside: bool, strip: bool, seen: &mut Seen) {
-    unwrap_overloads(nodes);
+    unwrap(nodes, OVERLOAD);
     nodes.retain(|n| match n {
         Node::ObjectTarget(_) | Node::Anchor(_) if strip => false,
         Node::ObjectTarget(t) if inside && t.domain == "std" => {
@@ -344,11 +399,18 @@ fn settle_in(nodes: &mut Vec<Node>, inside: bool, strip: bool, seen: &mut Seen) 
         }
         _ => true,
     });
-    for node in nodes {
+    for node in nodes.iter_mut() {
         let (mut inside, mut strip) = (inside, strip);
         match node {
             Node::Custom(custom) => {
-                if placed(custom).is_some() {
+                if let Some(placed) = placed(custom).filter(|p| p.is_group) {
+                    let Written {
+                        anchor, elsewhere, ..
+                    } = placed.written;
+                    // Not as the item it is in: that may be shown again.
+                    strip = elsewhere || !seen.items.insert(anchor);
+                    inside = true;
+                } else if placed(custom).is_some() {
                     let target = match custom.attrs.remove(TARGET) {
                         Some(Value::String(anchor)) => Some(anchor),
                         _ => None,
@@ -377,4 +439,5 @@ fn settle_in(nodes: &mut Vec<Node>, inside: bool, strip: bool, seen: &mut Seen) 
             settle_in(children, inside, strip, seen);
         }
     }
+    unwrap(nodes, GROUP_TEXT);
 }

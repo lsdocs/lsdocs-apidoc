@@ -12,8 +12,9 @@ use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde_json::{Value, json};
 
 use crate::anchors::AnchorKey;
+use crate::groups::GroupText;
 use crate::render::MENTION;
-use crate::render::{Block, Renderer, api_item, code, link};
+use crate::render::{Block, Renderer, api_item, code, field_title, link};
 use crate::showing::{self, Placed, Written};
 use crate::syntax::style_named;
 use crate::{
@@ -147,6 +148,25 @@ pub(crate) fn found_in(
     (found.described, found.placed)
 }
 
+/// The items the `nodes` of a group's text describe and place, its names
+/// looked up in `scope`: the directive `of` shows it, whose anchor is
+/// `anchor`, where it is.
+pub(crate) fn found_in_group(
+    language: &impl Language,
+    nodes: &[Node],
+    scope: &[String],
+    anchor: &str,
+    of: &Placement,
+) -> (Vec<Described>, Vec<Placement>) {
+    let mut found = walk_nodes(language, nodes, scope);
+    for placement in &mut found.placed {
+        placement.within.clone_from(&of.within);
+        placement.within_anchor.clone_from(&of.within_anchor);
+        placement.within_text = Some(anchor.to_owned());
+    }
+    (found.described, found.placed)
+}
+
 /// Walks `nodes`, in `scope`, for `language`'s directives.
 fn walk_nodes(language: &impl Language, nodes: &[Node], scope: &[String]) -> Found {
     /// `enclosing` is the item whose content `nodes` are (empty on the
@@ -261,9 +281,11 @@ fn placement(
         scope: scope.to_vec(),
         within: within.map(|item| item.key.1.clone()),
         within_anchor: within.map(|item| item.written.anchor.clone()),
+        within_text: None,
         members: either(c, "with-members", "no-members"),
         preset: Opaque(preset(c).unwrap_or_default()),
         summary: either(c, "with-summary", "no-summary"),
+        text: either(c, "with-text", "no-text"),
         generated: false,
         span: Opaque(c.span),
     }
@@ -401,8 +423,21 @@ impl<L: Language> Expansion<'_, L> {
                 let (span, construct, name) =
                     (placement.span.0, &placement.construct, &placement.name);
                 let found = showing::resolve(language, self.state, &self.vocabulary, &placement);
+                // Not a text in itself.
+                let described = placement
+                    .has_text()
+                    .then(|| showing::description(self.state, &placement))
+                    .filter(|d| {
+                        let is_shown = |text: &GroupText| {
+                            self.showing.contains(&text.anchor) || inside.contains(&text.key())
+                        };
+                        !d.text.as_ref().is_some_and(is_shown)
+                    })
+                    .unwrap_or_default();
                 let items = match found {
                     Ok(items) => items,
+                    // The text may place other groups.
+                    Err(AutoMiss::EmptyGroup) if described.text.is_some() => Vec::new(),
                     Err(miss) => {
                         let what = match miss {
                             AutoMiss::WrongConstruct(is) => format!(
@@ -429,12 +464,41 @@ impl<L: Language> Expansion<'_, L> {
                 };
                 let renderer = self.renderer.with_preset(placement.preset.0);
                 let mut blocks = Vec::new();
-                if placement.has_summary() && placement.group {
+                blocks.extend(described.title.as_deref().map(field_title));
+                if let Some(shown) = &described.text {
+                    let text = &shown.item;
+                    let more = renderer.parse_docs(&[text], self.page, &self.parsed).await;
+                    self.parsed.extend(more);
+                    let owner = self.state.owners.0.0.get(&shown.key());
+                    let written = Written {
+                        anchor: shown.anchor.clone(),
+                        file: renderer.file(text),
+                        elsewhere: owner.is_some_and(|owner| owner.page != self.page),
+                        preset: placement.preset.0,
+                    };
+                    let index = &self.state.index.0;
+                    let nodes =
+                        renderer.documentation(text, self.page, &self.parsed, index, &written);
+                    // Its names are in its scope, and those after it in
+                    // the directive's.
+                    let mut children = vec![scope_marker(None, domain, &text.path)];
+                    children.extend(nodes);
+                    children.push(scope_marker(None, domain, &placement.scope));
+                    let block =
+                        showing::group_text(domain, &text.path, children, grouped, &written);
+                    self.placed = true;
+                    self.showing.push(shown.anchor.clone());
+                    blocks.extend(self.nodes(vec![block], text.path.clone()).await);
+                    self.showing.pop();
+                }
+                fill_spans(&mut blocks, span);
+                if placement.has_summary() && placement.group && !items.is_empty() {
                     let (page, state) = (self.page, self.state);
-                    blocks = renderer
+                    let mut summary = renderer
                         .group_summary(&items, page, state, &self.parsed)
                         .await;
-                    fill_spans(&mut blocks, span);
+                    fill_spans(&mut summary, span);
+                    blocks.extend(summary);
                 }
                 for item in items {
                     // Placed inside its own doc comment: not shown again.
@@ -657,7 +721,7 @@ fn expand(
             // A placed item's block: its doc comment is in its scope.
             let item_scope = match &node {
                 // Of any domain: `generate` scopes them the same way.
-                Node::Custom(c) if c.kind == "api-item" => c
+                Node::Custom(c) if c.kind == "api-item" || showing::is_group_text(c) => c
                     .attrs
                     .get("scope")
                     .and_then(|s| serde_json::from_value::<Vec<String>>(s.clone()).ok()),
@@ -814,7 +878,11 @@ fn expand(
                     Directive::Auto(construct) => Some(construct.name),
                     _ => None,
                 };
-                let mut placement = placement(language, c, construct, scope, inside.last());
+                // A group's text is where the directive showing it is.
+                let within = inside.iter().rev().find(|p| !p.is_group);
+                let mut placement = placement(language, c, construct, scope, within);
+                let text = inside.last().filter(|p| p.is_group);
+                placement.within_text = text.map(|p| p.written.anchor.clone());
                 let written = inside.last().map(|p| p.written.clone());
                 if let Err(unknown) = preset(c) {
                     let message = format!("{}: unknown `dialect-preset` {unknown}", c.name);

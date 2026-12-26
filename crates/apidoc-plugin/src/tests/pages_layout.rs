@@ -14,8 +14,10 @@ use crate::prepare::{self, Prepared};
 use crate::{Family, Options, Single, extraction, family};
 
 fn prepared<F: Family>(of: F, options: &Value) -> (std::sync::Arc<F>, Prepared) {
-    let extracted: Vec<lsdocs_apidoc::Item> =
-        serde_json::from_value(options["items"].clone()).unwrap();
+    let extracted = crate::extraction::Extract {
+        items: serde_json::from_value(options["items"].clone()).unwrap(),
+        ..Default::default()
+    };
     let setup = Setup::with_settings(InitializeParams::default(), options.clone());
     let plugin = crate::plugin(Fake, "0.0.0");
     let ctx = context_with_parsers(&plugin, &setup, Vec::new());

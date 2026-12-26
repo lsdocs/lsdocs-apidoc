@@ -8,13 +8,14 @@ use crate::syntax::style_named;
 use crate::{Family, Options, family};
 
 /// The options the setting sets, for messages.
-const OPTIONS: &str = "`no-members`, `with-summary`, `dialect-preset`";
+const OPTIONS: &str = "`no-members`, `with-summary`, `no-text`, `dialect-preset`";
 
 /// The defaults of a domain's auto directives; `None` for what is not set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct AutoDefaults {
     pub no_members: Option<bool>,
     pub with_summary: Option<bool>,
+    pub no_text: Option<bool>,
     pub preset: Option<DocStyle>,
 }
 
@@ -29,6 +30,7 @@ impl AutoDefaults {
         Self {
             no_members: own.no_members.or(all.no_members),
             with_summary: own.with_summary.or(all.with_summary),
+            no_text: own.no_text.or(all.no_text),
             preset: own.preset.or(all.preset),
         }
     }
@@ -38,6 +40,7 @@ impl AutoDefaults {
         Self {
             no_members: table.get("no-members").and_then(Value::as_bool),
             with_summary: table.get("with-summary").and_then(Value::as_bool),
+            no_text: table.get("no-text").and_then(Value::as_bool),
             preset: preset.and_then(|name| style_named(name).ok()),
         }
     }
@@ -68,8 +71,8 @@ pub(crate) fn check<F: Family>(family: &F, options: &Options) -> Result<(), Stri
 /// options the table may hold.
 fn check_option(place: &str, key: &str, value: &Value, or: &str) -> Result<(), String> {
     match (key, value) {
-        ("no-members" | "with-summary", Value::Bool(_)) => Ok(()),
-        ("no-members" | "with-summary", _) => Err(format!(
+        ("no-members" | "with-summary" | "no-text", Value::Bool(_)) => Ok(()),
+        ("no-members" | "with-summary" | "no-text", _) => Err(format!(
             "`{place}`: `{key}` must be `true` or `false`, not `{value}`"
         )),
         ("dialect-preset", Value::String(name)) => style_named(name)
