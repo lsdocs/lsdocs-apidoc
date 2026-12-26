@@ -80,7 +80,7 @@
 //!   name; a role takes the object types its vocabulary says. A reference
 //!   this domain lacks tries the fallback domains in order (`cpp` falls
 //!   back to `c`), which are domains of the same plugin, in pages and
-//!   placed doc comments alike. There a role also takes what is of a kind it
+//!   placed doc comments alike. There a role also takes a type of a kind it
 //!   takes, if its object type has another name. A name that says what kind it
 //!   is of ([`Language::kinds_in_name`]) has no target if only an item of
 //!   another kind has that name. Item anchors are

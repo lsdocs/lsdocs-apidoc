@@ -1300,16 +1300,27 @@ fn role(
     let target = language.read_name(shown_target);
     let target = target.trim_start_matches('.').to_owned();
     let kinds = language.kinds_in_name(shown_target);
-    let resolve = |domain: &str, scope: &[String]| {
+    let resolve_any = |domain: &str, scope: &[String], is_no_constructor: bool| {
         crate::resolve_kinds(&kinds, |is_kind| {
             let accept = |e: &Entry| {
                 let is_taken = takes.is_empty()
                     || takes.contains(&e.object_type)
                     || domain != language.domain() && takes_kind(vocabulary, &takes, e);
-                is_taken && is_kind(&e.kind)
+                is_taken
+                    && is_kind(&e.kind)
+                    && !(is_no_constructor && e.kind == ItemKind::Constructor)
             };
             lookup.index.resolve(domain, &target, scope, &accept)
         })
+    };
+    // A constructor may have the name of its class, which that is first:
+    // `Shape` in `Shape`.
+    let may_be_class = !shown_target.ends_with(')') && split_name(&target).len() == 1;
+    let resolve = |domain: &str, scope: &[String]| {
+        let found = may_be_class.then(|| resolve_any(domain, scope, true));
+        found
+            .filter(|found| !matches!(found, Resolved::Missing))
+            .unwrap_or_else(|| resolve_any(domain, scope, false))
     };
     let found = match resolve(language.domain(), scope) {
         Resolved::Found(entry) => Some(entry),
@@ -1396,13 +1407,12 @@ fn role(
     // One of the name, but not of the kind it says: other resolvers know
     // only the name, and would find that.
     let is_other = || {
-        let mut domains =
-            std::iter::once(language.domain()).chain(lookup.fallbacks.iter().map(String::as_str));
-        !kinds.is_empty()
-            && domains.any(|domain| {
-                let found = lookup.index.resolve(domain, &target, scope, &|_| true);
-                !matches!(found, Resolved::Missing)
-            })
+        let accept = |e: &Entry| !kinds.contains(&e.kind);
+        let found = || {
+            let index = lookup.index;
+            index.resolve(language.domain(), &target, scope, &accept)
+        };
+        !kinds.is_empty() && !matches!(found(), Resolved::Missing)
     };
     Some(match found {
         None if is_other() => {
@@ -1434,14 +1444,15 @@ fn role(
     })
 }
 
-/// Whether a role that takes the object types `takes` takes `entry`, of
-/// another domain, for its kind: that may have another object type there (a
+/// Whether a role that takes the object types `takes` takes the type `entry`,
+/// of another domain, for its kind: that may have another object type there (a
 /// C++ struct is a `class`). Only what is ordinary of its kind in both: not
 /// the category of a class.
 fn takes_kind(vocabulary: &Vocabulary, takes: &[String], entry: &Entry) -> bool {
     let mut constructs = vocabulary.constructs.iter();
     let ordinary = constructs.find(|c| c.kind == entry.kind);
-    entry.object_type == entry.kind.objtype(&entry.domain)
+    entry.kind.is_type()
+        && entry.object_type == entry.kind.objtype(&entry.domain)
         && ordinary.is_some_and(|c| takes.contains(&c.object_type))
 }
 
