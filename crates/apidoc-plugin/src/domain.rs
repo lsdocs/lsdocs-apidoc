@@ -1256,8 +1256,10 @@ fn role(
     // object type it takes callable).
     let callable = match found {
         Some(entry) => {
-            language.shows_parentheses(&entry.kind, &entry.path)
-                && names_callables(vocabulary, &takes)
+            // Only the item's own language has a say.
+            let shows = entry.domain != language.domain()
+                || language.shows_parentheses(&entry.kind, &entry.path);
+            shows && entry.kind.links_with_parentheses() && names_callables(vocabulary, &takes)
         }
         None => {
             let path = split_name(&target);

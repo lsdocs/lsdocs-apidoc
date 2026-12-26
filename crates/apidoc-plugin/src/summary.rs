@@ -185,8 +185,9 @@ impl<L: Language> Renderer<'_, L> {
     fn name(&self, row: &Row<'_>, page: &str, state: &State) -> Node {
         let (domain, item) = (self.language.domain(), row.item);
         // `operator()` has its own.
-        let called =
-            self.language.shows_parentheses(&item.kind, &item.path) && !row.name.ends_with(')');
+        let called = item.kind.links_with_parentheses()
+            && self.language.shows_parentheses(&item.kind, &item.path)
+            && !row.name.ends_with(')');
         let parentheses = if called { "()" } else { "" };
         let name = code(&format!("{}{parentheses}", row.name));
         let entries = || state.index.0.at(domain, &item.path);

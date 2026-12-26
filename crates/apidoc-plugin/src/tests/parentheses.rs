@@ -24,8 +24,60 @@ impl Language for Bare {
     fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
         Fake.extract(options, root, run)
     }
-    fn shows_parentheses(&self, kind: &ItemKind, path: &[String]) -> bool {
-        kind.links_with_parentheses() && path.len() < 3
+    fn shows_parentheses(&self, _kind: &ItemKind, path: &[String]) -> bool {
+        path.len() < 3
+    }
+}
+
+/// Two languages: `aa`, whose links show none, falls back to `bb`.
+#[derive(Clone, Copy)]
+enum Two {
+    Aa,
+    Bb,
+}
+
+impl Language for Two {
+    fn domain(&self) -> &str {
+        match self {
+            Two::Aa => "aa",
+            Two::Bb => "bb",
+        }
+    }
+    fn name(&self) -> &str {
+        self.domain()
+    }
+    fn code_language(&self) -> &str {
+        "text"
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        Vocabulary {
+            fallback: match self {
+                Two::Aa => vec!["bb".into()],
+                Two::Bb => Vec::new(),
+            },
+            ..Fake.vocabulary()
+        }
+    }
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Fake.extract(options, root, run)
+    }
+    fn shows_parentheses(&self, _kind: &ItemKind, _path: &[String]) -> bool {
+        matches!(self, Two::Bb)
+    }
+}
+
+struct Both;
+
+impl Family for Both {
+    type Language = Two;
+    fn name(&self) -> &str {
+        "both"
+    }
+    fn languages(&self) -> &[Two] {
+        &[Two::Aa, Two::Bb]
+    }
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Fake.extract(options, root, run)
     }
 }
 
@@ -74,4 +126,27 @@ async fn a_language_says_which_links_show_parentheses() {
     assert!(tables.contains(&"f()".to_owned()), "{tables:?}");
     assert!(tables.contains(&"go".to_owned()), "{tables:?}");
     assert!(!tables.contains(&"go()".to_owned()), "{tables:?}");
+}
+
+/// An item of another language has the parentheses that has, whatever the
+/// language of the role.
+#[tokio::test]
+async fn a_fallback_domain_shows_its_own_parentheses() {
+    let items = json!([
+        {"kind": "function", "path": ["f"], "domain": "aa"},
+        {"kind": "function", "path": ["g"], "domain": "bb"},
+    ]);
+    let md = "```{aa:auto-function} f\n```\n\n```{bb:auto-function} g\n```\n\n\
+              {aa:func}`f` {aa:func}`g` {bb:func}`g`\n";
+    let out = build_plugin(
+        family(Both, "0.0.0"),
+        &family_syntax(&Both, None),
+        &[("a.md", md)],
+        json!({"items": items}),
+    )
+    .await;
+    assert_eq!(
+        links(&out.documents[0].0.children),
+        ["f -> #aa.f", "g() -> #bb.g", "g() -> #bb.g"]
+    );
 }
