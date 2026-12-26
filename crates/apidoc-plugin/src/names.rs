@@ -13,6 +13,10 @@ use crate::{Family, Language, language_of};
 /// give it any number.
 const MAX: usize = 64;
 
+/// How many re-exports in a row give a name that is known: modules that lead
+/// to each other in a circle have ever longer ones.
+const STEPS: usize = 8;
+
 /// Ends the path of a re-export set aside for the module it shares its
 /// name with: `geo.solve`, the function, beside the module `geo.solve`. No
 /// name of a language has it.
@@ -167,41 +171,41 @@ impl Names {
         })
     }
 
-    /// The other names of the item at `path`.
+    /// The other names of the item at `path`, those by the fewest re-exports
+    /// first.
     pub fn of(&self, domain: &str, path: &[String]) -> Vec<Vec<String>> {
-        let mut out = Vec::new();
-        if !self.names.0.is_empty() {
-            self.collect(domain, path, &mut Vec::new(), &mut out);
+        let mut out: Vec<Vec<String>> = Vec::new();
+        // The names found last, each with the re-exports that led to it.
+        let mut last = vec![(path.to_vec(), Vec::new())];
+        for _ in 0..STEPS {
+            for (path, used) in std::mem::take(&mut last) {
+                for (name, depth) in self.renamed(domain, &path) {
+                    if out.len() >= MAX {
+                        break;
+                    }
+                    let full = [name, &path[depth..]].concat();
+                    if used.contains(&name) || out.contains(&full) {
+                        continue;
+                    }
+                    out.push(full.clone());
+                    let used = used.iter().copied().chain([name]).collect();
+                    last.push((full, used));
+                }
+            }
         }
         out.iter().map(|path| written(path)).collect()
     }
 
-    /// Adds the names `path` has by the re-exports not in `used`, which led
-    /// to it.
-    fn collect(
-        &self,
-        domain: &str,
-        path: &[String],
-        used: &mut Vec<Vec<String>>,
-        out: &mut Vec<Vec<String>>,
-    ) {
-        for depth in (1..=path.len()).rev() {
+    /// The re-exports of `path` and of what it is in, each with how many
+    /// parts of `path` it stands for.
+    fn renamed(&self, domain: &str, path: &[String]) -> Vec<(&[String], usize)> {
+        let mut out = Vec::new();
+        for depth in (1..=path.len()).rev().filter(|_| !self.names.0.is_empty()) {
             let key = (domain.to_owned(), path[..depth].to_vec());
-            for name in self.names.0.get(&key).into_iter().flatten() {
-                if used.contains(name) || out.len() >= MAX {
-                    continue;
-                }
-                let mut full = name.clone();
-                full.extend_from_slice(&path[depth..]);
-                if out.contains(&full) {
-                    continue;
-                }
-                out.push(full.clone());
-                used.push(name.clone());
-                self.collect(domain, &full, used, out);
-                used.pop();
-            }
+            let names = self.names.0.get(&key).into_iter().flatten();
+            out.extend(names.map(|name| (name.as_slice(), depth)));
         }
+        out
     }
 }
 
@@ -224,4 +228,43 @@ fn follow(
         path = next;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Modules in a circle give an item a name for each way around.
+    #[test]
+    fn names_through_many_modules() {
+        let path = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let mut names = Names::default();
+        for i in 0..40 {
+            let (module, next) = (format!("m{i}"), format!("m{}", (i + 1) % 40));
+            let key = ("lua".to_owned(), path(&[&next]));
+            names.names.0.insert(key, vec![path(&[&module, "next"])]);
+        }
+        let found = names.of("lua", &path(&["m20", "f"]));
+        assert_eq!(found.first(), Some(&path(&["m19", "next", "f"])));
+        assert_eq!(found.get(1), Some(&path(&["m18", "next", "next", "f"])));
+        assert_eq!(found.len(), STEPS);
+    }
+
+    /// Of too many names, those by the fewest links are known.
+    #[test]
+    fn short_names_come_first() {
+        let path = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let mut names = Names::default();
+        let key = |parts: &[&str]| ("lua".to_owned(), path(parts));
+        let links = ["a", "b", "c", "d"].map(|link| path(&["m", link]));
+        names.names.0.insert(key(&["m"]), links.to_vec());
+        let direct = vec![path(&["m", "g"]), path(&["other"])];
+        names.names.0.insert(key(&["m", "f"]), direct);
+        let found = names.of("lua", &path(&["m", "f"]));
+        assert_eq!(found.len(), MAX);
+        // By one link, before any by two.
+        for direct in [&["other"][..], &["m", "g"], &["m", "d", "f"]] {
+            assert!(found[..6].contains(&path(direct)), "{direct:?}");
+        }
+    }
 }
