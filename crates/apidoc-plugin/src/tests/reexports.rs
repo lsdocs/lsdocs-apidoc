@@ -367,3 +367,31 @@ async fn roles_of_reexports_from_elsewhere() {
     .await;
     assert_eq!(links(&page(&out, "a.md").children), ["#fk.geo.fast"]);
 }
+
+/// Only a module shows what else is shown nowhere: a class that has another
+/// one as its base does not hold all of that.
+#[tokio::test]
+async fn a_name_in_a_class_does_not_show_its_item() {
+    let class = |n: usize, of: usize| {
+        let (name, next) = (format!("C{n}"), format!("C{of}"));
+        json!({
+            "kind": "class", "path": [name], "docs": "A class.",
+            "members": [reexport(&[&name, "next"], &[&next])],
+        })
+    };
+    let classes: Vec<Value> = (0..200).map(|n| class(n, (n + 1) % 200)).collect();
+    let items = json!([
+        module(&["m"], classes),
+        module(&["top"], vec![reexport(&["top", "C0"], &["C0"])]),
+    ]);
+    for place in [
+        "```{fk:auto-class} C0\n```\n",
+        "```{fk:auto-module} top\n```\n",
+    ] {
+        let out = run(items.clone(), &[("a.md", place)]).await;
+        assert_eq!(warnings(&out), Vec::<String>::new());
+        let mut shown = shown(page(&out, "a.md"));
+        shown.retain(|name| name != "top");
+        assert_eq!(shown, ["C0", "C0.next"], "{place}");
+    }
+}

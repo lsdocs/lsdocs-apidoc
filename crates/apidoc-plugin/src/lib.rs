@@ -352,7 +352,8 @@ pub trait Language: Send + Sync + 'static {
     /// Whether a re-export ([`Item::reexport_of`]) of an extracted item is
     /// one more name of it: directives, references and patterns take
     /// either, and lead to the one item. A module that re-exports it shows
-    /// it if no other place does, or else where it is. Not by default: a
+    /// it if no other place does, or else where it is. In a class, it is
+    /// only a name. Not by default: a
     /// re-export is an item of its own.
     fn reexports_are_names(&self) -> bool {
         false
@@ -1458,11 +1459,14 @@ impl<F: Family> RunProject for Generate<F> {
                 }
                 let from = nested.len();
                 let mut shown: Vec<&Item> = Vec::new();
-                // Each with how many of the items around it are open.
-                let mut stack = vec![(item, 0)];
+                // Each with how many of the items around it are open, and
+                // whether it is a name in a class or the like: only a module
+                // shows an item in the place of a name.
+                let mut stack = vec![(item, 0, false)];
                 let mut around: Vec<anchors::AnchorKey> = Vec::new();
-                while let Some((one, depth)) = stack.pop() {
-                    if let Some(of) = state.names.0.stands_for(&domain, &one.path)
+                while let Some((one, depth, only_name)) = stack.pop() {
+                    if !only_name
+                        && let Some(of) = state.names.0.stands_for(&domain, &one.path)
                         && state.items.0.at(&domain, of).any(|i| !i.kind.is_module())
                     {
                         reexports.push_back(Reexport {
@@ -1587,7 +1591,9 @@ impl<F: Family> RunProject for Generate<F> {
                             in_place: &state.in_place.0,
                         };
                         let members = listing.listed(one, &domain);
-                        stack.extend(members.into_iter().rev().map(|m| (m, depth + 1)));
+                        let only_names = !one.kind.is_module();
+                        let members = members.into_iter().rev();
+                        stack.extend(members.map(|m| (m, depth + 1, only_names)));
                     }
                 }
                 let mut now = enclosing.clone();
