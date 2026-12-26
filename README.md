@@ -77,8 +77,6 @@ documentation (https://lsdocs.github.io, "API documentation").
   index for `place`: every plugin process reading the index receives all
   of it.
 - The language server does not rebuild when a source file is saved.
-- A newly added source file is not noticed until another file the
-  extraction read changes, or the build is clean.
 - Any change to the index re-runs `place` and `apply` on every page with the
   plugin's directives or roles.
 - An in-process builtin is not sent `shutdown`, so an extraction running
