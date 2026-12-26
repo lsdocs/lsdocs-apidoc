@@ -330,14 +330,20 @@ impl<F: Family> Sources<'_, F> {
         let itself = own;
         let of = &self.all[of];
         let language = language_of(self.family, &of.domain);
+        let kinds = language.map_or_else(Vec::new, |l| l.kinds_in_name(name));
         let name = &language.map_or(Cow::Borrowed(name), |l| l.read_name(name));
         let fallback = language
             .map(|l| l.vocabulary().fallback)
             .unwrap_or_default();
         let own = lsdocs_apidoc::anchor(&of.domain, &of.path);
-        let accept = |e: &Entry| itself || e.anchor != own || e.kind != of.kind;
         for domain in std::iter::once(&of.domain).chain(&fallback) {
-            match self.resolve(domain, name, scope, &accept) {
+            let found = crate::resolve_kinds(&kinds, |is_kind| {
+                let accept = |e: &Entry| {
+                    (itself || e.anchor != own || e.kind != of.kind) && is_kind(&e.kind)
+                };
+                self.resolve(domain, name, scope, &accept)
+            });
+            match found {
                 Resolved::Found(e) => {
                     return self
                         .item_at(&e.domain, &e.path, Some(&e.kind))
@@ -566,11 +572,17 @@ impl<F: Family> Sources<'_, F> {
                 continue;
             };
             let name = without_parameters(target);
-            let name = &language_of(self.family, domain)
-                .map_or(Cow::Borrowed(name), |l| l.read_name(name));
-            let find = |scope: &[String]| match self.resolve(domain, name, scope, &|_| true) {
-                Resolved::Found(e) => Some(&e.path),
-                _ => None,
+            let language = language_of(self.family, domain);
+            let kinds = language.map_or_else(Vec::new, |l| l.kinds_in_name(name));
+            let name = &language.map_or(Cow::Borrowed(name), |l| l.read_name(name));
+            let find = |scope: &[String]| {
+                let found = crate::resolve_kinds(&kinds, |is_kind| {
+                    self.resolve(domain, name, scope, &|e| is_kind(&e.kind))
+                });
+                match found {
+                    Resolved::Found(e) => Some(&e.path),
+                    _ => None,
+                }
             };
             if let Some(path) = find(&from.path)
                 && find(&to.path) != Some(path)

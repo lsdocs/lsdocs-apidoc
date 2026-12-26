@@ -674,3 +674,78 @@ async fn tags_of_items_sharing_a_name_all_count() {
     .await;
     assert_eq!(shown(page(&out, "guide.md")), ["pkg.f", "pkg.f"]);
 }
+
+/// Two items may share a name, as a class and a function do: each is in the
+/// groups its own comment or a pattern says.
+#[tokio::test]
+async fn items_of_one_name_are_each_in_their_groups() {
+    let items = |class: &str, function_docs: &str| {
+        let class = json!({"kind": "class", "path": ["pkg", "f"], "docs": class});
+        json!([module(
+            &["pkg"],
+            "",
+            vec![class, function(&["pkg", "f"], function_docs)]
+        )])
+    };
+    let signatures = async |items: Value, name: &str, groups: Value| {
+        let options = json!({"items": items, "groups": groups});
+        let out = build_run(&[("a.md", &group(name))], options).await;
+        assert_eq!(warnings(&out), [""; 0]);
+        ids(page(&out, "a.md"))
+    };
+    let both = ["fk.pkg.f", "fk.pkg.f-function"];
+    let tagged = items("C.\n\n:group: g", "F.\n\n:group: g");
+    assert_eq!(signatures(tagged, "g", json!({})).await, both);
+    let by_pattern = json!({"g": ["pkg.f"]});
+    assert_eq!(signatures(items("", ""), "g", by_pattern).await, both);
+
+    let apart = items("C.\n\n:group: a", "F.\n\n:group: b");
+    assert_eq!(signatures(apart.clone(), "a", json!({})).await, both[..1]);
+    assert_eq!(signatures(apart, "b", json!({})).await, both[1..]);
+
+    // The comment of `pkg` lays both out.
+    let mut within = items("C.\n\n:group: g", "F.\n\n:group: g");
+    within[0]["docs"] = json!(group("g"));
+    let md = place_module("pkg");
+    let out = build_run(&[("a.md", &md)], json!({"items": within})).await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(shown(page(&out, "a.md")), ["pkg", "pkg.f", "pkg.f"]);
+}
+
+/// What an item of the group shows is not placed again, but another of its
+/// name is.
+#[tokio::test]
+async fn a_member_is_told_from_another_of_its_name() {
+    let mut top = module(&["pkg"], "", vec![]);
+    top["members"] = json!([
+        {
+            "kind": "class", "path": ["pkg", "C"], "docs": "C.\n\n:group: g",
+            "members": [{"kind": "method", "path": ["pkg", "C", "x"], "docs": "M.\n\n:group: g"}],
+        },
+        {"kind": "function", "path": ["pkg", "C", "x"], "docs": "Apart.\n\n:group: g"},
+    ]);
+    let out = build_run(&[("a.md", &group("g"))], json!({"items": [top]})).await;
+    assert_eq!(shown(page(&out, "a.md")), ["pkg.C", "pkg.C.x", "pkg.C.x"]);
+    let text = plain_text(&page(&out, "a.md").children);
+    assert_eq!(text.matches("Apart.").count(), 1, "{text}");
+}
+
+/// Each of two items of one name lays out its own members.
+#[tokio::test]
+async fn a_comment_places_the_members_of_its_own_item() {
+    let item = |kind: &str, member: &str| {
+        json!({
+            "kind": kind, "path": ["S"], "docs": group("g"),
+            "members": [
+                {"kind": "method", "path": ["S", member], "docs": format!("{member}.\n\n:group: g")},
+            ],
+        })
+    };
+    let options = json!({"items": [item("class", "a"), item("function", "b")]});
+    for (construct, member) in [("class", "S.a"), ("function", "S.b")] {
+        let md = format!("```{{fk:auto-{construct}}} S\n```\n");
+        let out = build_run(&[("a.md", &md)], options.clone()).await;
+        assert_eq!(warnings(&out), [""; 0]);
+        assert_eq!(shown(page(&out, "a.md")), ["S", member], "{construct}");
+    }
+}

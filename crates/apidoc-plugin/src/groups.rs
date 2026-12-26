@@ -3,45 +3,46 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lsdocs_apidoc::{Item, Pattern};
+use lsdocs_apidoc::Item;
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde::{Deserialize, Serialize};
 
+use crate::anchors::Anchors;
 use crate::names::Names;
-use crate::{Family, Language, Options, article, warning};
+use crate::{Family, ItemPattern, Language, Options, article, warning};
 
-/// The groups of each domain: by domain, then by name, the paths of their
-/// items in the order they were extracted.
+/// The groups of each domain: by domain, then by name, the anchors of their
+/// items in the order they were extracted. (Two items may share a path.)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Groups(BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>>);
+pub(crate) struct Groups(BTreeMap<String, BTreeMap<String, Vec<String>>>);
 
 impl Groups {
-    /// The paths of `domain`'s items in the group `name`.
-    pub fn paths(&self, domain: &str, name: &str) -> &[Vec<String>] {
+    /// The anchors of `domain`'s items in the group `name`.
+    pub fn anchors(&self, domain: &str, name: &str) -> &[String] {
         self.0
             .get(domain)
             .and_then(|groups| groups.get(name))
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The groups of each of `domain`'s items, by its path.
-    pub fn by_path(&self, domain: &str) -> BTreeMap<&[String], Vec<&str>> {
-        let mut out: BTreeMap<&[String], Vec<&str>> = BTreeMap::new();
-        for (name, paths) in self.0.get(domain).into_iter().flatten() {
-            for path in paths {
-                out.entry(path).or_default().push(name);
+    /// The groups of each of `domain`'s items, by its anchor.
+    pub fn by_anchor(&self, domain: &str) -> BTreeMap<&str, Vec<&str>> {
+        let mut out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, anchors) in self.0.get(domain).into_iter().flatten() {
+            for anchor in anchors {
+                out.entry(anchor).or_default().push(name);
             }
         }
         out
     }
 
-    fn add(&mut self, domain: &str, name: &str, path: &[String]) {
+    fn add(&mut self, domain: &str, name: &str, anchor: &str) {
         self.0
             .entry(domain.to_owned())
             .or_default()
             .entry(name.to_owned())
             .or_default()
-            .push(path.to_vec());
+            .push(anchor.to_owned());
     }
 }
 
@@ -50,7 +51,7 @@ struct GroupPattern {
     group: String,
     text: String,
     /// Read for each domain, with its separator, in the family's order.
-    by_domain: Vec<(String, Pattern)>,
+    by_domain: Vec<(String, ItemPattern)>,
 }
 
 /// The patterns of the `groups` setting.
@@ -85,11 +86,12 @@ impl Patterns {
 
 /// The groups of `items`, whose tags `tags` reads. Warns of a tag on an
 /// item no directive places, and of a pattern no item fits.
-pub(crate) fn resolve<'i, F: Family>(
+pub(crate) fn resolve<F: Family>(
     family: &F,
     patterns: &Patterns,
-    items: &'i [Item],
+    items: &[Item],
     names: &Names,
+    anchors: &Anchors,
     tags: impl Fn(&str, &Item) -> Vec<String>,
 ) -> (Groups, Vec<Diagnostic>) {
     let mut groups = Groups::default();
@@ -98,17 +100,18 @@ pub(crate) fn resolve<'i, F: Family>(
     for language in family.languages() {
         let domain = language.domain();
         let vocabulary = language.vocabulary();
-        // Each path once, where it is first; its item is the last one, as
+        // Each anchor once, where it is first; its item is the last one, as
         // a directive naming it finds, with the tags of all of them.
         let mut order: Vec<(&Item, Vec<String>)> = Vec::new();
-        let mut at: BTreeMap<&'i [String], usize> = BTreeMap::new();
+        let mut at: BTreeMap<String, usize> = BTreeMap::new();
         for item in items
             .iter()
             .filter(|top| top.domain.as_deref() == Some(domain))
             .flat_map(Item::walk)
             .filter(|item| names.stands_for(domain, &item.path).is_none())
         {
-            match at.get(item.path.as_slice()) {
+            let anchor = anchors.of(domain, item);
+            match at.get(&anchor) {
                 Some(&i) => {
                     let (last, tagged) = &mut order[i];
                     *last = item;
@@ -119,7 +122,7 @@ pub(crate) fn resolve<'i, F: Family>(
                     }
                 }
                 None => {
-                    at.insert(&item.path, order.len());
+                    at.insert(anchor, order.len());
                     order.push((item, tags(domain, item)));
                 }
             }
@@ -151,21 +154,21 @@ pub(crate) fn resolve<'i, F: Family>(
             let mut fitting = BTreeSet::new();
             let others = names.of(domain, &item.path);
             for (i, pattern) in patterns.0.iter().enumerate() {
-                let fits = pattern.by_domain.iter().any(|(d, p)| {
-                    d == domain && (p.matches(&item.path) || others.iter().any(|n| p.matches(n)))
-                });
+                let mut by_domain = pattern.by_domain.iter();
+                let fits = by_domain.any(|(d, p)| d == domain && p.fits(item, &others));
                 if fits {
                     matched[i] = true;
                     fitting.insert(pattern.group.as_str());
                 }
             }
+            let anchor = anchors.of(domain, item);
             if tagged.is_empty() {
                 for group in fitting {
-                    groups.add(domain, group, &item.path);
+                    groups.add(domain, group, &anchor);
                 }
             } else {
                 for group in &tagged {
-                    groups.add(domain, group, &item.path);
+                    groups.add(domain, group, &anchor);
                 }
             }
         }

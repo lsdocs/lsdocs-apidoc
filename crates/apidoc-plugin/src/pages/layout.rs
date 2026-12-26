@@ -73,9 +73,7 @@ pub(crate) fn lay_out<'i, F: Family>(
         for item in tops.iter().flat_map(|top| top.walk()) {
             let names = prepared.names.of(domain, &item.path);
             for (pattern, matched) in settings.exclude.iter().zip(&mut matched) {
-                *matched |= std::iter::once(&item.path)
-                    .chain(&names)
-                    .any(|path| pattern.matches(domain, path));
+                *matched |= pattern.fits(domain, item, &names);
             }
         }
         if tops.is_empty() {
@@ -278,11 +276,8 @@ impl<'i> Layout<'_, 'i> {
 
     fn excluded(&self, item: &Item) -> bool {
         let names = self.prepared.names.of(self.domain, &item.path);
-        self.settings.exclude.iter().any(|pattern| {
-            std::iter::once(&item.path)
-                .chain(&names)
-                .any(|path| pattern.matches(self.domain, path))
-        })
+        let mut exclude = self.settings.exclude.iter();
+        exclude.any(|pattern| pattern.fits(self.domain, item, &names))
     }
 
     fn is_header(&self, item: &Item) -> bool {

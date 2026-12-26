@@ -236,6 +236,28 @@ async fn patterns_take_the_written_name() {
     assert_eq!(shown(&out), ["shapes.Square.scale"]);
 }
 
+/// As in references, `::` separates names too, unless it is part of one.
+#[tokio::test]
+async fn patterns_take_two_colons() {
+    let mut items = shapes("");
+    let square = &mut items[0]["members"][0]["members"];
+    let odd = json!({"kind": "method", "path": ["shapes", "Square", "a::b"]});
+    square.as_array_mut().unwrap().push(odd);
+    let (scale, odd) = ("shapes.Square.scale", "shapes.Square.a::b");
+    for (pattern, fits) in [
+        ("shapes::Square::scale", vec![scale]),
+        (" shapes.Square::scale ", vec![scale]),
+        ("shapes::Square::*", vec![scale, odd]),
+        ("shapes.Square.a::b", vec![odd]),
+        ("**a::b", vec![odd]),
+    ] {
+        let options = json!({"items": items, "groups": {"g": [pattern]}});
+        let out = page(Fake, "```{fk:auto-group} g\n```\n", options).await;
+        assert_eq!(warnings(&out), [""; 0], "{pattern}");
+        assert_eq!(shown(&out), fits, "{pattern}");
+    }
+}
+
 /// What a pattern with a written name fits has no page of its own.
 #[tokio::test]
 async fn excluded_by_the_written_name() {

@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use lsdocs_apidoc::index::{Resolved, end_of_arguments, split_name};
+use lsdocs_apidoc::index::{Entry, Resolved, end_of_arguments, split_name};
 use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{
     Custom, Directive as DirectiveNode, Document, Node, PendingReference, Span, Text,
@@ -17,7 +17,7 @@ use crate::render::{Block, Renderer, api_item, code, link};
 use crate::showing::{self, Placed, Written};
 use crate::syntax::style_named;
 use crate::{
-    Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, reexports, warning,
+    Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, is_of, reexports, warning,
 };
 
 /// What a directive node of the domain is.
@@ -131,15 +131,18 @@ fn walk_page(language: &impl Language, document: &Document) -> Found {
 }
 
 /// The items a placed doc comment's `nodes` describe and place, its
-/// directives written in the scope of its item, `scope`.
+/// directives written in the scope of its item, `scope`, whose anchor is
+/// `anchor`.
 pub(crate) fn found_in(
     language: &impl Language,
     nodes: &[Node],
     scope: &[String],
+    anchor: &str,
 ) -> (Vec<Described>, Vec<Placement>) {
     let mut found = walk_nodes(language, nodes, scope);
     for placement in &mut found.placed {
         placement.within = Some(scope.to_vec());
+        placement.within_anchor = Some(anchor.to_owned());
     }
     (found.described, found.placed)
 }
@@ -248,7 +251,7 @@ fn placement(
     c: &DirectiveNode,
     construct: Option<String>,
     scope: &[String],
-    within: Option<&[String]>,
+    within: Option<&Placed>,
 ) -> Placement {
     Placement {
         domain: language.domain().to_owned(),
@@ -256,7 +259,8 @@ fn placement(
         group: construct.is_none(),
         construct: construct.unwrap_or_else(|| "group".to_owned()),
         scope: scope.to_vec(),
-        within: within.map(<[String]>::to_vec),
+        within: within.map(|item| item.key.1.clone()),
+        within_anchor: within.map(|item| item.written.anchor.clone()),
         members: either(c, "with-members", "no-members"),
         preset: Opaque(preset(c).unwrap_or_default()),
         summary: either(c, "with-summary", "no-summary"),
@@ -526,6 +530,10 @@ pub(crate) fn find_auto<'s>(
     // A header's name is whole: `rect.h` is not the member `h` of `rect`.
     let whole = wanted.is_some_and(|c| c.scope == ScopeKind::Page);
     let domain = language.domain();
+    let kinds = match whole {
+        true => Vec::new(),
+        false => language.kinds_in_name(name),
+    };
     let name = if whole {
         Cow::Borrowed(name)
     } else {
@@ -536,12 +544,19 @@ pub(crate) fn find_auto<'s>(
     } else {
         split_name(&name)
     };
-    let mut found = state.find(domain, &path);
+    let find = |path: &[String]| {
+        let mut found = state.find(domain, path);
+        found.retain(|item| is_of(&kinds, &item.kind));
+        found.sort_by_key(|item| kinds.iter().position(|kind| *kind == item.kind));
+        found
+    };
+    let accept = |e: &Entry| is_of(&kinds, &e.kind);
+    let mut found = find(&path);
     if found.is_empty()
         && !whole
-        && let Resolved::Found(entry) = state.extracted.0.resolve(domain, &name, scope, &|_| true)
+        && let Resolved::Found(entry) = state.extracted.0.resolve(domain, &name, scope, &accept)
     {
-        found = state.find(domain, &entry.path);
+        found = find(&entry.path);
     }
     let generic = |wanted: &Construct| {
         vocabulary
@@ -799,8 +814,7 @@ fn expand(
                     Directive::Auto(construct) => Some(construct.name),
                     _ => None,
                 };
-                let within = inside.last().map(|p| p.key.1.as_slice());
-                let mut placement = placement(language, c, construct, scope, within);
+                let mut placement = placement(language, c, construct, scope, inside.last());
                 let written = inside.last().map(|p| p.written.clone());
                 if let Err(unknown) = preset(c) {
                     let message = format!("{}: unknown `dialect-preset` {unknown}", c.name);
@@ -1133,16 +1147,24 @@ fn mention(
         .and_then(|s| serde_json::from_value(s.clone()).ok());
     let scope = own.as_deref().unwrap_or(scope);
     let name = target.strip_suffix("()");
-    let accept =
-        |e: &lsdocs_apidoc::index::Entry| name.is_none() || e.kind.links_with_parentheses();
+    let kinds = language.kinds_in_name(name.unwrap_or(target));
+    let accept = |e: &Entry| name.is_none() || e.kind.links_with_parentheses();
     let name = &language.read_name(name.unwrap_or(target));
-    let found = lookup
-        .index
-        .in_scope(language.domain(), name, scope, &accept)
-        .or_else(|| {
-            let mut fallbacks = lookup.fallbacks.iter();
-            fallbacks.find_map(|domain| lookup.index.in_scope(domain, name, &[], &accept))
+    let in_scope = |domain: &str, scope: &[String]| {
+        let found = crate::resolve_kinds(&kinds, |is_kind| {
+            let accept = |e: &Entry| accept(e) && is_kind(&e.kind);
+            let found = lookup.index.in_scope(domain, name, scope, &accept);
+            found.map_or(Resolved::Missing, Resolved::Found)
         });
+        match found {
+            Resolved::Found(entry) => Some(entry),
+            _ => None,
+        }
+    };
+    let found = in_scope(language.domain(), scope).or_else(|| {
+        let mut fallbacks = lookup.fallbacks.iter();
+        fallbacks.find_map(|domain| in_scope(domain, &[]))
+    });
     match found {
         Some(entry) => vec![link(
             page,
@@ -1209,12 +1231,16 @@ fn role(
     let shown_target = target.trim_start_matches('.');
     let target = language.read_name(shown_target);
     let target = target.trim_start_matches('.').to_owned();
-    let accept =
-        |e: &lsdocs_apidoc::index::Entry| takes.is_empty() || takes.contains(&e.object_type);
-    let found = match lookup
-        .index
-        .resolve(language.domain(), &target, scope, &accept)
-    {
+    let kinds = language.kinds_in_name(shown_target);
+    let resolve = |domain: &str, scope: &[String]| {
+        crate::resolve_kinds(&kinds, |is_kind| {
+            let accept = |e: &Entry| {
+                (takes.is_empty() || takes.contains(&e.object_type)) && is_kind(&e.kind)
+            };
+            lookup.index.resolve(domain, &target, scope, &accept)
+        })
+    };
+    let found = match resolve(language.domain(), scope) {
         Resolved::Found(entry) => Some(entry),
         Resolved::Ambiguous(entries) => {
             let names: Vec<String> = entries
@@ -1231,18 +1257,20 @@ fn role(
             entries.first().copied()
         }
         // Not this domain's: the first fallback domain that has it.
-        Resolved::Missing => lookup.fallbacks.iter().find_map(|domain| {
-            match lookup.index.resolve(domain, &target, &[], &accept) {
-                Resolved::Found(entry) => Some(entry),
-                _ => None,
-            }
-        }),
+        Resolved::Missing => {
+            lookup
+                .fallbacks
+                .iter()
+                .find_map(|domain| match resolve(domain, &[]) {
+                    Resolved::Found(entry) => Some(entry),
+                    _ => None,
+                })
+        }
     };
     // What is exported of a module that was not read may be anything.
     let found = found.or_else(|| {
-        let unknown = |e: &lsdocs_apidoc::index::Entry| {
-            matches!(&e.kind, ItemKind::Other(kind) if kind == reexports::KIND)
-        };
+        let unknown =
+            |e: &Entry| matches!(&e.kind, ItemKind::Other(kind) if kind == reexports::KIND);
         match lookup
             .index
             .resolve(language.domain(), &target, scope, &unknown)
