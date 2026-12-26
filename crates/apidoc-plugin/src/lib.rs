@@ -238,7 +238,7 @@ use extraction::Extractor;
 pub use extraction::Run;
 pub use family::{Family, Single, family_problems, family_syntax};
 pub use lsdocs_apidoc;
-use lsdocs_apidoc::index::Entry;
+use lsdocs_apidoc::index::{Entry, Resolved};
 use lsdocs_apidoc::{
     DocStyle, Index, Item, ItemKind, Param, ParamKind, Pattern, Signature, SignatureLink,
 };
@@ -282,6 +282,15 @@ pub trait Language: Send + Sync + 'static {
     /// of what can be called. As it is by default.
     fn read_name<'n>(&self, name: &'n str) -> Cow<'n, str> {
         Cow::Borrowed(name)
+    }
+
+    /// The kinds of what `name` may name, where the way it is written says
+    /// so, the likeliest first: Objective-C's `-[Shape count]` is a method,
+    /// or else a property. Only items of these are then found by it, one of
+    /// an earlier kind before others, or fit it as a pattern. It is given the
+    /// names [`Language::read_name`] is. Empty, as by default, is any kind.
+    fn kinds_in_name(&self, _name: &str) -> Vec<ItemKind> {
+        Vec::new()
     }
 
     /// Whether a link to a function, method or constructor of the
@@ -583,8 +592,10 @@ pub(crate) struct Placement {
     pub construct: String,
     /// Whether it is `auto-group`, its construct then `group`.
     pub group: bool,
-    /// The item whose doc comment it is in; `None` on a page.
+    /// The path of the item whose doc comment it is in; `None` on a page.
     pub within: Option<Vec<String>>,
+    /// The anchor of that item, which tells it from another of its path.
+    pub within_anchor: Option<String>,
     /// The scope it is written in.
     pub scope: Vec<String>,
     /// Whether its members are placed with it, if it says.
@@ -1517,7 +1528,7 @@ impl<F: Family> RunProject for Generate<F> {
                         let mut placed = Vec::new();
                         let mut files = Vec::new();
                         for (file, nodes) in &comments {
-                            let found = domain::found_in(language, nodes, &one.path);
+                            let found = domain::found_in(language, nodes, &one.path, &key.1);
                             described.extend(found.0);
                             files.extend(found.1.iter().map(|_| file.clone()));
                             placed.extend(found.1);
@@ -1872,13 +1883,69 @@ fn param(p: &Param) -> String {
     out
 }
 
-/// The pattern `text` of a setting, written as `language` does. An error
-/// says what is wrong with it.
-fn read_pattern(language: &impl Language, text: &str) -> Result<Pattern, String> {
+/// A pattern of a setting, of the names of one language's items.
+#[derive(Debug, Clone)]
+pub(crate) struct ItemPattern {
+    /// The ways to read it.
+    names: Vec<Pattern>,
+    /// The kinds of what it fits ([`Language::kinds_in_name`]).
+    kinds: Vec<ItemKind>,
+}
+
+impl ItemPattern {
+    /// Whether it fits `item`, whose names besides its own are `others`.
+    pub fn fits(&self, item: &Item, others: &[Vec<String>]) -> bool {
+        is_of(&self.kinds, &item.kind)
+            && std::iter::once(&item.path)
+                .chain(others)
+                .any(|path| self.names.iter().any(|names| names.matches(path)))
+    }
+}
+
+/// The pattern `text` of a setting, written as `language` does. As in
+/// references, `::` may separate names of a language that writes `.`; what
+/// is after the first may be part of a name (`Shape::add::`). An error says
+/// what is wrong with it.
+fn read_pattern(language: &impl Language, text: &str) -> Result<ItemPattern, String> {
     let separator = language.separator();
-    Pattern::parse(&language.read_name(text), separator)
+    let text = text.trim();
+    let read = language.read_name(text);
+    let mut ways = vec![read.to_string()];
+    if separator != "::" && read.contains("::") {
+        ways.push(read.replacen("::", separator, 1));
+        ways.push(read.replace("::", separator));
+    }
+    let names = ways
+        .iter()
+        .map(|way| Pattern::parse(way, separator))
+        .collect::<Result<_, _>>()
         // Of the pattern as it is written.
-        .map_err(|problem| Pattern::parse(text, separator).err().unwrap_or(problem))
+        .map_err(|problem| Pattern::parse(text, separator).err().unwrap_or(problem))?;
+    Ok(ItemPattern {
+        names,
+        kinds: language.kinds_in_name(text),
+    })
+}
+
+/// Whether `kind` is one of `kinds`, those a name says it is of
+/// ([`Language::kinds_in_name`]).
+fn is_of(kinds: &[ItemKind], kind: &ItemKind) -> bool {
+    kinds.is_empty() || kinds.contains(kind)
+}
+
+/// What `find` finds of each of `kinds` in turn, the first that is not
+/// missing; of any kind if there are none.
+fn resolve_kinds<'i>(
+    kinds: &[ItemKind],
+    find: impl Fn(&dyn Fn(&ItemKind) -> bool) -> Resolved<'i>,
+) -> Resolved<'i> {
+    if kinds.is_empty() {
+        return find(&|_| true);
+    }
+    let mut found = kinds.iter().map(|of| find(&|kind| kind == of));
+    found
+        .find(|found| !matches!(found, Resolved::Missing))
+        .unwrap_or(Resolved::Missing)
 }
 
 /// `signature`, of something that can be called, with the name it starts

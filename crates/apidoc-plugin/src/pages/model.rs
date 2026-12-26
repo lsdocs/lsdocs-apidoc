@@ -89,7 +89,7 @@ impl Model {
                 own: &own,
                 shown,
                 by_path,
-                groups: prepared.groups.by_path(domain),
+                groups: prepared.groups.by_anchor(domain),
                 items: &mut items,
                 known: &mut known,
             };
@@ -156,7 +156,8 @@ struct Reader<'r, L> {
     own: &'r HashMap<AnchorKey, usize>,
     shown: HashMap<&'r [String], usize>,
     by_path: HashMap<&'r [String], &'r Item>,
-    groups: BTreeMap<&'r [String], Vec<&'r str>>,
+    /// The groups of each item, by its anchor.
+    groups: BTreeMap<&'r str, Vec<&'r str>>,
     items: &'r mut Vec<ItemData>,
     known: &'r mut HashMap<AnchorKey, usize>,
 }
@@ -190,7 +191,7 @@ impl<L: Language> Reader<'_, L> {
             is_reexport: item.reexport_of.is_some(),
             groups: self
                 .groups
-                .get(item.path.as_slice())
+                .get(self.prepared.anchors.of(domain, item).as_str())
                 .into_iter()
                 .flatten()
                 .map(|g| (*g).to_owned())

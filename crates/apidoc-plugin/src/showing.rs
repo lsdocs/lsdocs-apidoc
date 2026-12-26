@@ -149,31 +149,33 @@ pub(crate) fn resolve<'s>(
         )
         .map(|item| vec![item]);
     }
-    let paths = state.groups.0.paths(domain, &placement.name);
-    if paths.is_empty() {
+    let members = state.groups.0.anchors(domain, &placement.name);
+    if members.is_empty() {
         return Err(AutoMiss::EmptyGroup);
     }
-    // The last item of a path, as `State::item` finds it.
-    let by_path: BTreeMap<&[String], &Item> = match &placement.within {
+    let anchor = |item: &Item| state.anchors.0.of(domain, item);
+    // The last item of an anchor, as `State::item` finds it.
+    let by_anchor: BTreeMap<String, &Item> = match &placement.within {
         // In a doc comment: the members of its item.
         Some(within) => state
-            .item(domain, within)
+            .items
+            .0
+            .at(domain, within)
+            .find(|i| Some(anchor(i)) == placement.within_anchor)
+            .or_else(|| state.item(domain, within))
             .into_iter()
             .flat_map(|i| &i.members)
             .flat_map(|m| state.named(domain, m))
-            .map(|m| (m.path.as_slice(), m))
+            .map(|m| (anchor(m), m))
             .collect(),
-        None => state
-            .items_of(domain)
-            .map(|i| (i.path.as_slice(), i))
-            .collect(),
+        None => state.items_of(domain).map(|i| (anchor(i), i)).collect(),
     };
-    let items: Vec<&Item> = paths
+    let items: Vec<&Item> = members
         .iter()
-        .filter_map(|p| by_path.get(p.as_slice()).copied())
+        .filter_map(|member| by_anchor.get(member).copied())
         .collect();
     // An item another one of them shows is not placed again.
-    let inside: BTreeSet<&[String]> = if placement.has_members() {
+    let inside: BTreeSet<String> = if placement.has_members() {
         let whole = LaidOut::default();
         let listing = Listing {
             laid_out: &whole,
@@ -182,14 +184,14 @@ pub(crate) fn resolve<'s>(
         items
             .iter()
             .flat_map(|i| listing.placed_items(i, domain, true).into_iter().skip(1))
-            .map(|i| i.path.as_slice())
+            .map(anchor)
             .collect()
     } else {
         BTreeSet::new()
     };
     let items: Vec<&Item> = items
         .into_iter()
-        .filter(|i| !inside.contains(i.path.as_slice()))
+        .filter(|i| !inside.contains(&anchor(i)))
         .collect();
     if items.is_empty() {
         return Err(AutoMiss::EmptyGroup);

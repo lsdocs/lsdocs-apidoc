@@ -19,6 +19,7 @@ mod parentheses;
 mod placed_directives;
 mod reexports;
 mod signature_links;
+mod signed_names;
 mod written_names;
 
 use std::path::Path;
@@ -743,6 +744,7 @@ fn declares_hooks() {
             "construct": "string",
             "group": "boolean",
             "within": {"optional": {"list": "string"}},
+            "within_anchor": {"optional": "string"},
             "scope": {"list": "string"},
             "members": {"optional": "boolean"},
             "preset": "any",

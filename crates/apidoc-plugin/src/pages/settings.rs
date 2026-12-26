@@ -2,10 +2,10 @@
 
 use std::path::{Component, Path};
 
-use lsdocs_apidoc::Pattern;
+use lsdocs_apidoc::Item;
 use serde_json::{Map, Value};
 
-use crate::{Family, Language};
+use crate::{Family, ItemPattern, Language};
 
 /// Its keys, for messages.
 const KEYS: &str = "`root`, `title`, `split`, `markup`, `templates`, `exclude`, `context`";
@@ -70,14 +70,16 @@ impl Markup {
 #[derive(Debug, Clone)]
 pub(crate) struct Exclude {
     pub text: String,
-    by_domain: Vec<(String, Pattern)>,
+    by_domain: Vec<(String, ItemPattern)>,
 }
 
 impl Exclude {
-    pub fn matches(&self, domain: &str, path: &[String]) -> bool {
+    /// Whether it is of `item`, of `domain`, whose names besides its own are
+    /// `others`.
+    pub fn fits(&self, domain: &str, item: &Item, others: &[Vec<String>]) -> bool {
         self.by_domain
             .iter()
-            .any(|(d, pattern)| d == domain && pattern.matches(path))
+            .any(|(d, pattern)| d == domain && pattern.fits(item, others))
     }
 }
 

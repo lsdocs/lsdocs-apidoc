@@ -70,13 +70,20 @@ pub(crate) fn items<F: Family>(
         .iter()
         .map(|l| (l.domain(), render::Renderer::new(l, options, &syntax, ctx)))
         .collect();
-    let (groups, problems) = groups::resolve(family, &patterns, &items, &names, |domain, item| {
-        renderers
-            .iter()
-            .find(|(d, _)| *d == domain)
-            .map(|(_, renderer)| renderer.groups(item))
-            .unwrap_or_default()
-    });
+    let (groups, problems) = groups::resolve(
+        family,
+        &patterns,
+        &items,
+        &names,
+        &anchors,
+        |domain, item| {
+            renderers
+                .iter()
+                .find(|(d, _)| *d == domain)
+                .map(|(_, renderer)| renderer.groups(item))
+                .unwrap_or_default()
+        },
+    );
     diagnostics.extend(problems);
     drop(renderers);
     Ok(Prepared {
