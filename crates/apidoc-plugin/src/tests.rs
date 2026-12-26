@@ -15,6 +15,7 @@ mod overloads;
 mod pages;
 mod pages_layout;
 mod pages_templates;
+mod parentheses;
 mod placed_directives;
 mod reexports;
 mod signature_links;
