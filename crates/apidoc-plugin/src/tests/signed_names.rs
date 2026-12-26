@@ -199,3 +199,26 @@ async fn a_copy_and_a_mention_take_what_the_name_says() {
         ["+Counter.next -> #fk.Counter.next-function"]
     );
 }
+
+/// Another resolver would find the item by its name alone.
+#[tokio::test]
+async fn a_name_that_says_another_kind_is_no_open_reference() {
+    for (role, name) in [("obj", "+Counter.reset"), ("class", "-Counter.next")] {
+        let md = format!("{COUNTER}\nSee {{fk:{role}}}`{name}`.\n");
+        let out = page(&md, json!({"items": items("")})).await;
+        let nodes = &out.documents[0].0.children;
+        let is_open = |node: &Node| matches!(node, Node::PendingReference(_));
+        assert!(!nodes.iter().flat_map(Node::descendants).any(is_open));
+        assert!(
+            text(&out).contains(&format!("See {name}")),
+            "{}",
+            text(&out)
+        );
+        let expected = format!("no target for `fk:{role}` `{name}`");
+        assert_eq!(warnings(&out), [expected]);
+    }
+    // One of no item here may be found elsewhere.
+    let out = page("{fk:obj}`+Other.next`\n", json!({"items": items("")})).await;
+    assert_eq!(pending(&out.documents[0].0).target, "Other.next");
+    assert_eq!(warnings(&out), [""; 0]);
+}

@@ -1303,7 +1303,10 @@ fn role(
     let resolve = |domain: &str, scope: &[String]| {
         crate::resolve_kinds(&kinds, |is_kind| {
             let accept = |e: &Entry| {
-                (takes.is_empty() || takes.contains(&e.object_type)) && is_kind(&e.kind)
+                let is_taken = takes.is_empty()
+                    || takes.contains(&e.object_type)
+                    || domain != language.domain() && takes_kind(vocabulary, &takes, e);
+                is_taken && is_kind(&e.kind)
             };
             lookup.index.resolve(domain, &target, scope, &accept)
         })
@@ -1390,7 +1393,28 @@ fn role(
             value: shown.clone(),
         }),
     };
+    // One of the name, but not of the kind it says: other resolvers know
+    // only the name, and would find that.
+    let is_other = || {
+        let mut domains =
+            std::iter::once(language.domain()).chain(lookup.fallbacks.iter().map(String::as_str));
+        !kinds.is_empty()
+            && domains.any(|domain| {
+                let found = lookup.index.resolve(domain, &target, scope, &|_| true);
+                !matches!(found, Resolved::Missing)
+            })
+    };
     Some(match found {
+        None if is_other() => {
+            diagnostics.push(Diagnostic {
+                code: Some("missing-reference".into()),
+                ..warning(
+                    c.span,
+                    format!("no target for `{written}:{role}` `{shown_target}`"),
+                )
+            });
+            vec![shown_node]
+        }
         Some(entry) => {
             let mut node = link(page, &entry.page, Some(&entry.anchor), vec![shown_node]);
             *node.span_mut() = c.span;
@@ -1408,6 +1432,17 @@ fn role(
             ..PendingReference::default()
         })],
     })
+}
+
+/// Whether a role that takes the object types `takes` takes `entry`, of
+/// another domain, for its kind: that may have another object type there (a
+/// C++ struct is a `class`). Only what is ordinary of its kind in both: not
+/// the category of a class.
+fn takes_kind(vocabulary: &Vocabulary, takes: &[String], entry: &Entry) -> bool {
+    let mut constructs = vocabulary.constructs.iter();
+    let ordinary = constructs.find(|c| c.kind == entry.kind);
+    entry.object_type == entry.kind.objtype(&entry.domain)
+        && ordinary.is_some_and(|c| takes.contains(&c.object_type))
 }
 
 /// References show as code unless their text has spaces (a title).
