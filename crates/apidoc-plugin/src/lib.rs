@@ -284,6 +284,14 @@ pub trait Language: Send + Sync + 'static {
         Cow::Borrowed(name)
     }
 
+    /// Whether a link to a function, method or constructor of the
+    /// language, of `kind` and at `path`, shows `()` after its name. For a
+    /// target that is not found, it is asked of each kind the role takes.
+    /// It does by default.
+    fn shows_parentheses(&self, _kind: &ItemKind, _path: &[String]) -> bool {
+        true
+    }
+
     /// The extension of the parser for doc comments: `md` or `rst`.
     fn doc_format(&self) -> &str {
         "md"

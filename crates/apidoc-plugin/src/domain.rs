@@ -1255,8 +1255,21 @@ fn role(
     // own kind decides; a reference left unresolved, the role's (every
     // object type it takes callable).
     let callable = match found {
-        Some(entry) => entry.kind.links_with_parentheses() && names_callables(vocabulary, &takes),
-        None => callable(vocabulary, &takes),
+        Some(entry) => {
+            // Only the item's own language has a say.
+            let shows = entry.domain != language.domain()
+                || language.shows_parentheses(&entry.kind, &entry.path);
+            shows && entry.kind.links_with_parentheses() && names_callables(vocabulary, &takes)
+        }
+        None => {
+            let path = split_name(&target);
+            let mut taken = vocabulary
+                .constructs
+                .iter()
+                .filter(|c| takes.contains(&c.object_type));
+            callable(vocabulary, &takes)
+                && taken.all(|c| language.shows_parentheses(&c.kind, &path))
+        }
     };
     let shown = title.unwrap_or_else(|| {
         let mut shown = if short {
