@@ -470,8 +470,12 @@ pub struct Item {
     /// tags, such as the lines around it (Doxygen's `@{` and `@}`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
-    /// Where `docs` comes from in `location`'s file: pairs of a run of
-    /// `docs` and the bytes of the file it was taken from (see
+    /// The file `docs` comes from, if that is not `location`'s: the comment
+    /// of a method it overrides, for one. Its syntax is that file's. See
+    /// [`Item::file_of_docs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_file: Option<String>,
+    /// Where `docs` comes from in its file: pairs of a run of `docs` and the bytes of the file it was taken from (see
     /// [`DocSpan`]), sorted and not overlapping. Empty when unknown;
     /// findings in the doc comment are then not reported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -525,6 +529,7 @@ impl Item {
             groups: Vec::new(),
             deprecated: None,
             sections: Vec::new(),
+            docs_file: None,
             docs_map: Vec::new(),
             docs_nodes: Vec::new(),
             location: None,
@@ -544,6 +549,7 @@ impl Item {
             let first = Item {
                 signature: self.signature.take(),
                 docs: self.docs.take(),
+                docs_file: self.docs_file.take(),
                 docs_map: std::mem::take(&mut self.docs_map),
                 docs_nodes: std::mem::take(&mut self.docs_nodes),
                 groups: std::mem::take(&mut self.groups),
@@ -562,15 +568,17 @@ impl Item {
             self.overloads.push(other);
             return;
         }
+        let file = other.file_of_docs().map(str::to_owned);
         self.overloads.extend(other.overloads);
         self.groups.extend(other.groups);
         self.merged_docs.extend(other.merged_docs);
         self.sections.extend(other.sections);
         self.deprecated = self.deprecated.take().or(other.deprecated);
         if self.docs.is_none() {
-            let file = |l: &Option<Location>| l.as_ref().map(|l| l.file.clone());
             // Its places are in its own file.
-            if file(&self.location) == file(&other.location) {
+            let is_same = file.as_ref() == self.location.as_ref().map(|l| &l.file);
+            self.docs_file = file.filter(|_| !is_same);
+            if is_same || self.docs_file.is_some() {
                 self.docs_map = other.docs_map;
             }
             self.docs = other.docs;
@@ -587,6 +595,12 @@ impl Item {
         self.merged_docs.extend(other.docs);
         self.merged_docs.extend(other.merged_docs);
         self.groups.extend(other.groups);
+    }
+
+    /// The file its doc comment comes from, if known.
+    pub fn file_of_docs(&self) -> Option<&str> {
+        let own = || self.location.as_ref().map(|l| l.file.as_str());
+        self.docs_file.as_deref().or_else(own)
     }
 
     /// What has a doc comment of its own: the item, then its overloads.
@@ -815,6 +829,40 @@ mod tests {
         }
         assert_eq!(item.merged_docs, ["Later."]);
         assert_eq!(item.overloads.len(), 8);
+    }
+
+    #[test]
+    fn an_introduction_keeps_its_file() {
+        let at = |file: &str| Item {
+            docs: Some("D.".to_owned()),
+            docs_map: docs_map_of_lines("D.", &[7]),
+            location: Some(Location {
+                file: file.to_owned(),
+                line: None,
+            }),
+            ..Item::new(ItemKind::Function, path("m.f"))
+        };
+        let introduced = |file: &str, docs_file: Option<&str>| {
+            let mut other = at(file);
+            other.add_overload(at(file));
+            other.docs = Some("Intro.".to_owned());
+            other.docs_file = docs_file.map(str::to_owned);
+            let mut item = at("a.h");
+            item.add_overload(other);
+            assert_eq!(item.docs.as_deref(), Some("Intro."));
+            item
+        };
+        assert_eq!(introduced("a.h", None).docs_file, None);
+        assert_eq!(introduced("b.h", None).file_of_docs(), Some("b.h"));
+        assert_eq!(introduced("b.h", Some("c.h")).file_of_docs(), Some("c.h"));
+        assert_eq!(introduced("b.h", Some("a.h")).docs_file, None);
+        // Each overload has its own.
+        let mut item = at("a.h");
+        item.docs_file = Some("c.h".to_owned());
+        item.add_overload(at("b.h"));
+        let files: Vec<_> = item.overloads.iter().map(Item::file_of_docs).collect();
+        assert_eq!(files, [Some("c.h"), Some("b.h")]);
+        assert_eq!(item.docs_file, None);
     }
 
     #[test]

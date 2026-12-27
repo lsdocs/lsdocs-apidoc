@@ -173,7 +173,7 @@ impl<F: Family> Sources<'_, F> {
             .push(self.all.len());
         let first = self.all.len() + 1;
         for one in item.declarations() {
-            let file = one.location.as_ref().map(|l| l.file.clone());
+            let file = one.file_of_docs().map(str::to_owned);
             let key = file
                 .as_ref()
                 .map(|f| syntax::file_key(self.root.as_deref(), f));

@@ -66,7 +66,8 @@ documentation (https://lsdocs.github.io, "API documentation").
 - Problems the parser finds in a doc comment (lint findings among them)
   point into the source file only for the parts of it
   `docstring::locate` finds there line by line: an extractor must record
-  `Item::docs_map`, and a parameter description the docstring parser
+  `Item::docs_map` (and `Item::docs_file`, for a comment from another file
+  than its item, such as an inherited one), and a parameter description the docstring parser
   reflowed is not found. Elsewhere they are reported without a place,
   lint findings not at all. Findings in doc comments carry no fixes yet
   (#29).

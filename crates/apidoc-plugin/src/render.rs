@@ -248,13 +248,12 @@ impl<'a, L: Language> Renderer<'a, L> {
         }
     }
 
-    /// The syntax the settings give `item`'s file.
+    /// The syntax the settings give the file of `item`'s doc comment.
     fn syntax_of_file(&self, item: &Item) -> &FileSyntax {
-        item.location
-            .as_ref()
-            .and_then(|l| {
+        item.file_of_docs()
+            .and_then(|file| {
                 self.files?
-                    .get(&file_key(self.ctx.project().root.as_deref(), &l.file))
+                    .get(&file_key(self.ctx.project().root.as_deref(), file))
             })
             .unwrap_or(&self.fallback)
     }
@@ -365,12 +364,11 @@ impl<'a, L: Language> Renderer<'a, L> {
         })
     }
 
-    /// The path of `item`'s file, as an origin names it.
+    /// The path of the file `item`'s doc comment is in, as an origin names it.
     pub fn file(&self, item: &Item) -> Option<String> {
-        let location = item.location.as_ref()?;
         Some(origin_path(
             self.ctx.project().root.as_deref(),
-            &location.file,
+            item.file_of_docs()?,
         ))
     }
 

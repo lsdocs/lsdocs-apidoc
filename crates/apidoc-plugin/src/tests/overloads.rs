@@ -576,3 +576,44 @@ async fn a_name_is_never_first() {
     assert_eq!(warnings(&out), [""; 0]);
     assert_eq!(lines(&out, "fk.pkg.f")[1..], ["Vec."]);
 }
+
+/// A comment that is in another file than its item, such as that of a method
+/// it overrides, is read there: its problems and its syntax.
+#[tokio::test]
+async fn a_comment_from_another_file() {
+    let docs = "Use see:fk:func:`helper` here, :fk:func:`helper`.";
+    let mut g = json!({
+        "kind": "function", "path": ["pkg", "g"], "docs": docs,
+        "docs_map": lsdocs_apidoc::docs_map_of_lines(docs, &[200]),
+        "docs_file": "other/base.fk", "location": {"file": "src/a.fk", "line": 1}
+    });
+    let build = |g: &Value| {
+        let helper = json!({"kind": "function", "path": ["pkg", "helper"], "docs": "Helps."});
+        let options = json!({"paths": [{"path": "other", "doc_format": "rst"}], "items": [
+            {"kind": "module", "path": ["pkg"], "members": [helper, g]}
+        ]});
+        async move {
+            let place =
+                "```{fk:auto-function} pkg.g\n```\n\n```{fk:auto-function} pkg.helper\n```\n";
+            build_run(&[("guide.md", place)], options).await
+        }
+    };
+    let out = build(&g).await;
+    let found: Vec<(String, u32)> = lint(&out).into_iter().map(|f| (f.1, f.2)).collect();
+    assert_eq!(found, [("other/base.fk".to_owned(), 207)]);
+    let links = |out: &TestRun| {
+        let nodes = block(&out.documents[0].0, "fk.pkg.g").descendants();
+        nodes.filter(|n| matches!(n, Node::Link(_))).count()
+    };
+    // The role is one of rST only.
+    assert_eq!(links(&out), 1);
+    // That of an overload too.
+    let mut f = overload(&["A"], docs);
+    f["docs_map"] = g["docs_map"].clone();
+    f["docs_file"] = g["docs_file"].take();
+    f["location"] = g["location"].clone();
+    let g = json!({"kind": "function", "path": ["pkg", "g"], "overloads": [f], "location": g["location"]});
+    let out = build(&g).await;
+    let found: Vec<(String, u32)> = lint(&out).into_iter().map(|f| (f.1, f.2)).collect();
+    assert_eq!(found, [("other/base.fk".to_owned(), 207)]);
+}

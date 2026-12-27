@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use lsdocs_apidoc::{Item, Location, Visibility};
+use lsdocs_apidoc::{Item, Visibility};
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use lsdocs_plugin_sdk::{Context, PluginError, PluginResult};
 
@@ -123,25 +123,25 @@ fn syntaxes<F: Family>(
 ) -> PluginResult<FileSyntaxes> {
     let root = ctx.project().root.as_deref();
     let mut out = FileSyntaxes::default();
-    let mut files: Vec<(&str, &Location)> = Vec::new();
+    let mut files: Vec<(&str, &str)> = Vec::new();
     for top in items {
         let Some(domain) = top.domain.as_deref() else {
             continue;
         };
         let declared = top.walk().into_iter().flat_map(Item::declarations);
-        let locations = declared.filter_map(|i| i.location.as_ref());
-        files.extend(locations.map(|location| (domain, location)));
+        let of_docs = declared.filter_map(Item::file_of_docs);
+        files.extend(of_docs.map(|file| (domain, file)));
     }
     for group in groups {
         let domains = match group.domain.as_deref() {
             Some(domain) => vec![domain],
             None => family::domains(family),
         };
-        let locations = group.location.iter();
-        files.extend(locations.flat_map(|l| domains.iter().map(move |domain| (*domain, l))));
+        let of_docs = group.location.iter().map(|l| l.file.as_str());
+        files.extend(of_docs.flat_map(|file| domains.iter().map(move |domain| (*domain, file))));
     }
     let mut entries_of = BTreeMap::new();
-    for (domain, location) in files {
+    for (domain, file) in files {
         let Some(language) = language_of(family, domain) else {
             continue;
         };
@@ -150,7 +150,7 @@ fn syntaxes<F: Family>(
                 .map_err(PluginError::new)?;
             entries_of.insert(domain, entries);
         }
-        let key = syntax::file_key(root, &location.file);
+        let key = syntax::file_key(root, file);
         let files = out.entry(domain.to_owned()).or_default();
         if let Entry::Vacant(place) = files.entry(key) {
             let found = entries_of[domain].syntax_of(language, options, Some(place.key()));
