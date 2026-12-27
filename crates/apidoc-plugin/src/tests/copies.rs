@@ -297,6 +297,12 @@ async fn copies_that_cannot_be_made() {
     let d = &out.project_diagnostics[0];
     assert!(d.source.as_ref().unwrap().ends_with("src/pkg.fk"));
     assert_eq!(d.span.map(|s| (s.start, s.end)), Some((60, 76)));
+    // In the file the comment is from.
+    let mut f = located("f", "Mine.\n\\copydoc nothing");
+    f["docs_file"] = json!("src/base.fk");
+    let out = run("doxygen", vec![f], PLACE_F).await;
+    let source = out.project_diagnostics[0].source.as_ref();
+    assert!(source.unwrap().ends_with("src/base.fk"));
 }
 
 /// What a private item says may be copied, though it is not shown.

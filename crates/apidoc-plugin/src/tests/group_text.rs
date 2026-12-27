@@ -496,3 +496,25 @@ async fn a_text_without_items() {
     let out = build_run(&[("a.md", &group("all", ":no-text:"))], options).await;
     assert_eq!(warnings(&out).len(), 1);
 }
+
+/// Of a group two files describe, a comment shows what its own file says.
+#[tokio::test]
+async fn a_comment_from_another_file_shows_its_group() {
+    for (docs_file, shown, other) in [(None, "a", "z"), (Some("src/z.fk"), "z", "a")] {
+        let mut items = items();
+        let one = &mut items[0]["members"][2];
+        one["docs"] = json!(group("io", ""));
+        one["location"] = json!({"file": "src/a.fk", "line": 1});
+        one["docs_file"] = json!(docs_file);
+        let each = json!([
+            io("src/a.fk", None, Some("(a)=\n\nA.")),
+            io("src/z.fk", None, Some("(z)=\n\nZ.")),
+        ]);
+        let options = json!({"items": items, "group_docs": each});
+        let page_text = "```{fk:auto-function} pkg.other\n```\n";
+        let out = build_run(&[("a.md", page_text)], options).await;
+        let found = ids(page(&out, "a.md"));
+        assert!(found.iter().any(|id| id == shown), "{found:?}");
+        assert!(!found.iter().any(|id| id == other), "{found:?}");
+    }
+}

@@ -145,9 +145,7 @@ pub(crate) fn description(state: &State, placement: &Placement) -> Description {
     let groups = &state.groups.0;
     let file = match &placement.within_text {
         Some(text) => groups.file_of(text),
-        None => enclosing(state, placement)
-            .and_then(|item| item.location.as_ref())
-            .map(|location| location.file.as_str()),
+        None => enclosing(state, placement).and_then(Item::file_of_docs),
     };
     groups.description(&placement.domain, &placement.name, file)
 }
