@@ -1300,11 +1300,12 @@ fn role(
     let target = language.read_name(shown_target);
     let target = target.trim_start_matches('.').to_owned();
     let kinds = language.kinds_in_name(shown_target);
-    // A role of methods takes the property whose getter the name may be of.
-    let takes_likeliest = vocabulary
-        .constructs
-        .iter()
-        .any(|c| kinds.first() == Some(&c.kind) && takes.contains(&c.object_type));
+    // A role of methods takes the property whose getter the name may be of. The
+    // finest construct of a kind is its last: a role of functions is none of
+    // class methods.
+    let mut finest_first = vocabulary.constructs.iter().rev();
+    let likeliest = finest_first.find(|c| kinds.first() == Some(&c.kind));
+    let takes_likeliest = likeliest.is_some_and(|c| takes.contains(&c.object_type));
     let resolve_any = |domain: &str, scope: &[String], is_no_constructor: bool| {
         crate::resolve_kinds(&kinds, |is_kind| {
             let accept = |e: &Entry| {

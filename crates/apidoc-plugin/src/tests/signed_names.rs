@@ -251,3 +251,51 @@ async fn a_name_that_says_another_kind_is_no_open_reference() {
         assert_eq!(warnings(&out), [""; 0]);
     }
 }
+
+/// [`Signs`], whose functions in classes are a construct of their own, and
+/// where `+Counter.step` may be a property.
+#[derive(Clone, Copy)]
+struct Finer;
+
+impl Language for Finer {
+    fn domain(&self) -> &str {
+        Signs.domain()
+    }
+    fn name(&self) -> &str {
+        Signs.name()
+    }
+    fn code_language(&self) -> &str {
+        Signs.code_language()
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        let mut vocabulary = Signs.vocabulary();
+        vocabulary
+            .constructs
+            .push(Construct::new("static", ItemKind::Function, "static"));
+        vocabulary.roles.push(RoleDecl::new("static", &["static"]));
+        vocabulary
+    }
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Signs.extract(options, root, run)
+    }
+    fn read_name<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        Signs.read_name(name)
+    }
+    fn kinds_in_name(&self, name: &str) -> Vec<ItemKind> {
+        match name.starts_with('+') {
+            true => vec![ItemKind::Function, ItemKind::Property],
+            false => Vec::new(),
+        }
+    }
+}
+
+/// It would not find the function in the class either.
+#[tokio::test]
+async fn a_role_of_other_functions_takes_no_property() {
+    let md = format!("{COUNTER}\n{{fk:static}}`+Counter.step` {{fk:func}}`+Counter.step`\n");
+    let out = build_with(Finer, &[("a.md", &md)], json!({"items": items("")})).await;
+    assert_eq!(
+        links(&out.documents[0].0.children),
+        ["+Counter.step -> #fk.Counter.step"]
+    );
+}

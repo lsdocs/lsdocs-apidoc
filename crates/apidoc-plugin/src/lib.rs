@@ -295,7 +295,7 @@ pub trait Language: Send + Sync + 'static {
     /// so, the likeliest first: Objective-C's `-[Shape count]` is a method,
     /// or else a property. Only items of these are then found by it, one of
     /// an earlier kind before others, or fit it as a pattern. A role that
-    /// takes items of the first kind takes those of the others too. It is given the
+    /// takes the last construct of the first kind takes the others too. It is given the
     /// names [`Language::read_name`] is. Empty, as by default, is any kind.
     fn kinds_in_name(&self, _name: &str) -> Vec<ItemKind> {
         Vec::new()
