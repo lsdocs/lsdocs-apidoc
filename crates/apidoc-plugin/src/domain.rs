@@ -1300,10 +1300,16 @@ fn role(
     let target = language.read_name(shown_target);
     let target = target.trim_start_matches('.').to_owned();
     let kinds = language.kinds_in_name(shown_target);
+    // A role of methods takes the property whose getter the name may be of.
+    let takes_likeliest = vocabulary
+        .constructs
+        .iter()
+        .any(|c| kinds.first() == Some(&c.kind) && takes.contains(&c.object_type));
     let resolve_any = |domain: &str, scope: &[String], is_no_constructor: bool| {
         crate::resolve_kinds(&kinds, |is_kind| {
             let accept = |e: &Entry| {
                 let is_taken = takes.is_empty()
+                    || takes_likeliest && kinds[1..].contains(&e.kind)
                     || takes.contains(&e.object_type)
                     || domain != language.domain() && takes_kind(vocabulary, &takes, e);
                 is_taken

@@ -83,7 +83,8 @@
 //!   placed doc comments alike. There a role also takes a type of a kind it
 //!   takes, if its object type has another name. A name that says what kind it
 //!   is of ([`Language::kinds_in_name`]) has no target if only an item of
-//!   another kind has that name. Item anchors are
+//!   another kind has that name; if it may be of several, a role that takes
+//!   the likeliest takes them all. Item anchors are
 //!   `<domain>.<qualified name>` (of items of one name, all but one with
 //!   their construct after it: `py.geo.solve-function` beside the module),
 //!   so `ref` and links by anchor work too;
@@ -293,7 +294,8 @@ pub trait Language: Send + Sync + 'static {
     /// The kinds of what `name` may name, where the way it is written says
     /// so, the likeliest first: Objective-C's `-[Shape count]` is a method,
     /// or else a property. Only items of these are then found by it, one of
-    /// an earlier kind before others, or fit it as a pattern. It is given the
+    /// an earlier kind before others, or fit it as a pattern. A role that
+    /// takes items of the first kind takes those of the others too. It is given the
     /// names [`Language::read_name`] is. Empty, as by default, is any kind.
     fn kinds_in_name(&self, _name: &str) -> Vec<ItemKind> {
         Vec::new()

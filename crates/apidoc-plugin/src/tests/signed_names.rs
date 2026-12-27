@@ -98,6 +98,38 @@ async fn a_role_leads_to_what_the_name_says() {
     );
 }
 
+/// A property is found by a role of methods if the name may be of its getter.
+#[tokio::test]
+async fn a_role_takes_all_that_the_name_may_be_of() {
+    let md = format!(
+        "{COUNTER}\n{{fk:meth}}`-Counter.step` {{fk:meth}}`-Counter.last` \
+         {{fk:attr}}`-Counter.step`\n"
+    );
+    let out = page(&md, json!({"items": items("")})).await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(
+        links(&out.documents[0].0.children),
+        [
+            "-Counter.step -> #fk.Counter.step",
+            // The method still comes first.
+            "-Counter.last() -> #fk.Counter.last-method",
+            "-Counter.step -> #fk.Counter.step",
+        ]
+    );
+    // One that does not say it, or says another kind, is as it was; and so
+    // is a role that takes no methods.
+    for (role, name) in [
+        ("meth", "Counter.step"),
+        ("meth", "+Counter.step"),
+        ("class", "-Counter.step"),
+    ] {
+        let md = format!("{COUNTER}\n{{fk:{role}}}`{name}`\n");
+        let out = page(&md, json!({"items": items("")})).await;
+        let found = links(&out.documents[0].0.children);
+        assert_eq!(found, [""; 0], "{role} {name}");
+    }
+}
+
 #[tokio::test]
 async fn an_auto_directive_places_what_the_name_says() {
     for (directive, shows, warning) in [
