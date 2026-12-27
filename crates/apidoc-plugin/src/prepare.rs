@@ -123,7 +123,8 @@ fn syntaxes<F: Family>(
 ) -> PluginResult<FileSyntaxes> {
     let root = ctx.project().root.as_deref();
     let mut out = FileSyntaxes::default();
-    let mut files: Vec<(&str, &str)> = Vec::new();
+    // With whether only an entry gives it a syntax.
+    let mut files: Vec<(&str, &str, bool)> = Vec::new();
     for top in items {
         let Some(domain) = top.domain.as_deref() else {
             continue;
@@ -132,9 +133,9 @@ fn syntaxes<F: Family>(
         // Of its merged comments too, which are in its own.
         let read = declared.flat_map(|i| {
             let own = i.location.as_ref().map(|l| l.file.as_str());
-            [own, i.docs_file.as_deref()]
+            [(own, false), (i.docs_file.as_deref(), true)]
         });
-        files.extend(read.flatten().map(|file| (domain, file)));
+        files.extend(read.filter_map(|(file, of_entry)| Some((domain, file?, of_entry))));
     }
     for group in groups {
         let domains = match group.domain.as_deref() {
@@ -142,10 +143,12 @@ fn syntaxes<F: Family>(
             None => family::domains(family),
         };
         let of_docs = group.location.iter().map(|l| l.file.as_str());
-        files.extend(of_docs.flat_map(|file| domains.iter().map(move |domain| (*domain, file))));
+        files.extend(
+            of_docs.flat_map(|file| domains.iter().map(move |domain| (*domain, file, false))),
+        );
     }
     let mut entries_of = BTreeMap::new();
-    for (domain, file) in files {
+    for (domain, file, of_entry) in files {
         let Some(language) = language_of(family, domain) else {
             continue;
         };
@@ -155,6 +158,9 @@ fn syntaxes<F: Family>(
             entries_of.insert(domain, entries);
         }
         let key = syntax::file_key(root, file);
+        if of_entry && !entries_of[domain].hold(&key) {
+            continue;
+        }
         let files = out.entry(domain.to_owned()).or_default();
         if let Entry::Vacant(place) = files.entry(key) {
             let found = entries_of[domain].syntax_of(language, options, Some(place.key()));

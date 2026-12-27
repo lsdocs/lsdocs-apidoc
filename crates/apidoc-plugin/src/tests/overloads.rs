@@ -531,6 +531,23 @@ async fn merged_comments_have_the_syntax_of_the_item() {
     assert_eq!(lines(&out, "fk.pkg.K")[1..], ["K."]);
 }
 
+/// A file that no entry names is read as the item's own is.
+#[tokio::test]
+async fn a_comment_from_a_file_without_settings() {
+    let f = json!({
+        "kind": "class", "path": ["pkg", "K"], "docs": "K.\n\n@ingroup more",
+        "docs_file": "other/base.fk", "location": {"file": "src/a.fk", "line": 1}
+    });
+    let options = json!({
+        "doc_style": "plain", "paths": [{"path": "src", "doc_style": "doxygen"}],
+        "items": [{"kind": "module", "path": ["pkg"], "members": [f]}]
+    });
+    let page = "```{fk:auto-group} more\n```\n";
+    let out = build_run(&[("guide.md", page)], options).await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(lines(&out, "fk.pkg.K")[1..], ["K."]);
+}
+
 /// An arrow in a type is no default.
 #[tokio::test]
 async fn overrides_with_arrow_types() {

@@ -471,7 +471,8 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
     /// The file `docs` comes from, if that is not `location`'s: the comment
-    /// of a method it overrides, for one. Its syntax is that file's. See
+    /// of a method it overrides, for one. Its syntax is that file's,
+    /// or that of `location`'s if the settings do not name that file. See
     /// [`Item::file_of_docs`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs_file: Option<String>,
