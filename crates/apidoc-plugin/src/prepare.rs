@@ -129,8 +129,12 @@ fn syntaxes<F: Family>(
             continue;
         };
         let declared = top.walk().into_iter().flat_map(Item::declarations);
-        let of_docs = declared.filter_map(Item::file_of_docs);
-        files.extend(of_docs.map(|file| (domain, file)));
+        // Of its merged comments too, which are in its own.
+        let read = declared.flat_map(|i| {
+            let own = i.location.as_ref().map(|l| l.file.as_str());
+            [own, i.docs_file.as_deref()]
+        });
+        files.extend(read.flatten().map(|file| (domain, file)));
     }
     for group in groups {
         let domains = match group.domain.as_deref() {

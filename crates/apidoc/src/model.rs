@@ -574,7 +574,7 @@ impl Item {
         self.merged_docs.extend(other.merged_docs);
         self.sections.extend(other.sections);
         self.deprecated = self.deprecated.take().or(other.deprecated);
-        if self.docs.is_none() {
+        if self.docs.is_none() && other.docs.is_some() {
             // Its places are in its own file.
             let is_same = file.as_ref() == self.location.as_ref().map(|l| &l.file);
             self.docs_file = file.filter(|_| !is_same);
@@ -856,6 +856,12 @@ mod tests {
         assert_eq!(introduced("b.h", None).file_of_docs(), Some("b.h"));
         assert_eq!(introduced("b.h", Some("c.h")).file_of_docs(), Some("c.h"));
         assert_eq!(introduced("b.h", Some("a.h")).docs_file, None);
+        // Nothing was taken: what a caller writes then is the item's.
+        let mut other = at("b.h");
+        other.add_overload(at("b.h"));
+        let mut item = at("a.h");
+        item.add_overload(other);
+        assert_eq!(item.file_of_docs(), Some("a.h"));
         // Each overload has its own.
         let mut item = at("a.h");
         item.docs_file = Some("c.h".to_owned());

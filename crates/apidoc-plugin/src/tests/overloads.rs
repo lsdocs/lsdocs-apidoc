@@ -513,6 +513,24 @@ async fn tags_of_merged_comments_count() {
     assert_eq!(lines(&out, "fk.pkg.K")[1..], ["K."]);
 }
 
+/// They are the item's other declarations, not of the file the shown one is
+/// from.
+#[tokio::test]
+async fn merged_comments_have_the_syntax_of_the_item() {
+    let twice = json!({
+        "kind": "class", "path": ["pkg", "K"], "docs": "K.", "docs_file": "other/base.fk",
+        "merged_docs": ["Also.\n\n@ingroup more"], "location": {"file": "src/a.fk", "line": 1}
+    });
+    let options = json!({
+        "doc_style": "doxygen", "paths": ["src", {"path": "other", "doc_style": "plain"}],
+        "items": [{"kind": "module", "path": ["pkg"], "members": [twice]}]
+    });
+    let page = "```{fk:auto-group} more\n```\n";
+    let out = build_run(&[("guide.md", page)], options).await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(lines(&out, "fk.pkg.K")[1..], ["K."]);
+}
+
 /// An arrow in a type is no default.
 #[tokio::test]
 async fn overrides_with_arrow_types() {
@@ -616,4 +634,5 @@ async fn a_comment_from_another_file() {
     let out = build(&g).await;
     let found: Vec<(String, u32)> = lint(&out).into_iter().map(|f| (f.1, f.2)).collect();
     assert_eq!(found, [("other/base.fk".to_owned(), 207)]);
+    assert_eq!(links(&out), 1);
 }
