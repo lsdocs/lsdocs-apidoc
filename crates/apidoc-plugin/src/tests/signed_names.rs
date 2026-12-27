@@ -98,6 +98,38 @@ async fn a_role_leads_to_what_the_name_says() {
     );
 }
 
+/// A property is found by a role of methods if the name may be of its getter.
+#[tokio::test]
+async fn a_role_takes_all_that_the_name_may_be_of() {
+    let md = format!(
+        "{COUNTER}\n{{fk:meth}}`-Counter.step` {{fk:meth}}`-Counter.last` \
+         {{fk:attr}}`-Counter.step`\n"
+    );
+    let out = page(&md, json!({"items": items("")})).await;
+    assert_eq!(warnings(&out), [""; 0]);
+    assert_eq!(
+        links(&out.documents[0].0.children),
+        [
+            "-Counter.step -> #fk.Counter.step",
+            // The method still comes first.
+            "-Counter.last() -> #fk.Counter.last-method",
+            "-Counter.step -> #fk.Counter.step",
+        ]
+    );
+    // One that does not say it, or says another kind, is as it was; and so
+    // is a role that takes no methods.
+    for (role, name) in [
+        ("meth", "Counter.step"),
+        ("meth", "+Counter.step"),
+        ("class", "-Counter.step"),
+    ] {
+        let md = format!("{COUNTER}\n{{fk:{role}}}`{name}`\n");
+        let out = page(&md, json!({"items": items("")})).await;
+        let found = links(&out.documents[0].0.children);
+        assert_eq!(found, [""; 0], "{role} {name}");
+    }
+}
+
 #[tokio::test]
 async fn an_auto_directive_places_what_the_name_says() {
     for (directive, shows, warning) in [
@@ -218,4 +250,52 @@ async fn a_name_that_says_another_kind_is_no_open_reference() {
         assert_eq!(pending(&out.documents[0].0).target, name[1..]);
         assert_eq!(warnings(&out), [""; 0]);
     }
+}
+
+/// [`Signs`], whose functions in classes are a construct of their own, and
+/// where `+Counter.step` may be a property.
+#[derive(Clone, Copy)]
+struct Finer;
+
+impl Language for Finer {
+    fn domain(&self) -> &str {
+        Signs.domain()
+    }
+    fn name(&self) -> &str {
+        Signs.name()
+    }
+    fn code_language(&self) -> &str {
+        Signs.code_language()
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        let mut vocabulary = Signs.vocabulary();
+        vocabulary
+            .constructs
+            .push(Construct::new("static", ItemKind::Function, "static"));
+        vocabulary.roles.push(RoleDecl::new("static", &["static"]));
+        vocabulary
+    }
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Signs.extract(options, root, run)
+    }
+    fn read_name<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        Signs.read_name(name)
+    }
+    fn kinds_in_name(&self, name: &str) -> Vec<ItemKind> {
+        match name.starts_with('+') {
+            true => vec![ItemKind::Function, ItemKind::Property],
+            false => Vec::new(),
+        }
+    }
+}
+
+/// It would not find the function in the class either.
+#[tokio::test]
+async fn a_role_of_other_functions_takes_no_property() {
+    let md = format!("{COUNTER}\n{{fk:static}}`+Counter.step` {{fk:func}}`+Counter.step`\n");
+    let out = build_with(Finer, &[("a.md", &md)], json!({"items": items("")})).await;
+    assert_eq!(
+        links(&out.documents[0].0.children),
+        ["+Counter.step -> #fk.Counter.step"]
+    );
 }
