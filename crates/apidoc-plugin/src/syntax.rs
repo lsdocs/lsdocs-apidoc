@@ -119,6 +119,12 @@ pub(crate) fn read_entries(options: &Value, option: &str) -> Result<Entries, Str
 }
 
 impl Entries {
+    /// Whether one holds `file`.
+    pub fn hold(&self, file: &str) -> bool {
+        let file = normalise(file);
+        self.0.iter().any(|e| holds(&e.path, &file))
+    }
+
     /// The syntax of `language`'s doc comments in `file`: as
     /// [`Entries::resolve`], but the preset `options` give the domain by
     /// default comes before the plugin-wide settings. An entry with a style

@@ -241,20 +241,32 @@ impl<'a, L: Language> Renderer<'a, L> {
     /// The syntax `item`'s doc comment is read in: its file's, or the
     /// preset's.
     pub fn syntax_of(&self, item: &Item) -> Cow<'_, FileSyntax> {
-        let of_file = self.syntax_of_file(item.file_of_docs());
+        let of_file = self.syntax_of_docs(item);
         match self.preset {
             Some(preset) => Cow::Owned(of_file.with_preset(preset)),
             None => Cow::Borrowed(of_file),
         }
     }
 
-    /// The syntax the settings give `file`.
-    fn syntax_of_file(&self, file: Option<&str>) -> &FileSyntax {
-        file.and_then(|file| {
-            self.files?
-                .get(&file_key(self.ctx.project().root.as_deref(), file))
-        })
-        .unwrap_or(&self.fallback)
+    /// The syntax the settings give the file of `item`'s doc comment, or
+    /// else, if no entry holds that, `item`'s own.
+    fn syntax_of_docs(&self, item: &Item) -> &FileSyntax {
+        let of_docs = item.docs_file.as_deref();
+        of_docs
+            .and_then(|file| self.known_syntax(file))
+            .unwrap_or_else(|| self.own_syntax(item))
+    }
+
+    /// The syntax the settings give `item`'s file.
+    fn own_syntax(&self, item: &Item) -> &FileSyntax {
+        let own = item.location.as_ref();
+        own.and_then(|l| self.known_syntax(&l.file))
+            .unwrap_or(&self.fallback)
+    }
+
+    fn known_syntax(&self, file: &str) -> Option<&FileSyntax> {
+        let key = file_key(self.ctx.project().root.as_deref(), file);
+        self.files?.get(&key)
     }
 
     /// The groups `item`'s doc comments (its overloads' included) tag it
@@ -263,7 +275,7 @@ impl<'a, L: Language> Renderer<'a, L> {
         let mut out: Vec<String> = Vec::new();
         for one in item.declarations() {
             // Those are in its own file, whatever the one shown is from.
-            let own = one.location.as_ref().map(|l| l.file.as_str());
+            let own = self.own_syntax(one);
             let merged = one.merged_docs.iter();
             let merged = merged.flat_map(|docs| self.without_tags(own, docs).1);
             let tagged = self.text(one).unwrap_or_default().1.into_iter();
@@ -279,17 +291,16 @@ impl<'a, L: Language> Renderer<'a, L> {
 
     /// `item`'s doc comment without its group tags, and their groups.
     pub fn text(&self, item: &Item) -> Option<(String, Vec<String>)> {
-        Some(self.without_tags(item.file_of_docs(), item.docs.as_deref()?))
+        Some(self.without_tags(self.syntax_of_docs(item), item.docs.as_deref()?))
     }
 
-    /// `docs`, a doc comment in `file`, without its group tags, and their
+    /// `docs`, a doc comment read as `of_file`, without its group tags, and their
     /// groups: those the settings read. What a preset reads as a tag too
     /// is not shown, but names no group.
-    fn without_tags(&self, file: Option<&str>, docs: &str) -> (String, Vec<String>) {
+    fn without_tags(&self, of_file: &FileSyntax, docs: &str) -> (String, Vec<String>) {
         let take = |docs: &str, syntax: &FileSyntax| {
             docstring::take_groups(docs, syntax.style, has_fences(syntax))
         };
-        let of_file = self.syntax_of_file(file);
         let (docs, groups) = take(docs, of_file);
         match self.preset {
             Some(preset) => (take(&docs, &of_file.with_preset(preset)).0, groups),
