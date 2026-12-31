@@ -3,10 +3,12 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use lsdocs_apidoc::SignatureLink;
 use lsdocs_plugin_sdk::doctree::{Custom, Document, Node, plain_text};
 use serde_json::{Value, json};
 
 use super::{block, body, build, items, shown_block};
+use crate::parts::own_name;
 
 /// The parts of the item `node` is: `item(signature body(item(signature)))`,
 /// without the nodes that are none.
@@ -347,4 +349,73 @@ async fn placed_in_a_doc_comment() {
         "item(signature body(item(signature) item(signature)))"
     );
     assert_eq!(title(&doc, "fk.Stack<Square>.push"), "Stack<Square>.push");
+}
+
+#[test]
+fn the_own_name_is_found() {
+    let link = |at: [u32; 2]| {
+        serde_json::from_value::<SignatureLink>(json!({"at": at, "target": ["T"], "role": "type"}))
+            .unwrap()
+    };
+    for (signature, name, links, expected) in [
+        ("class Greeter(Base)", "Greeter", vec![], Some([6, 13])),
+        ("fn x(x: X)", "x", vec![], Some([3, 4])),
+        ("Color Color()", "Color", vec![link([0, 5])], Some([6, 11])),
+        ("max_len(max)", "max", vec![], Some([8, 11])),
+        (
+            "bool operator==(const A&)",
+            "operator==",
+            vec![],
+            Some([5, 15]),
+        ),
+        ("~Shape()", "~Shape", vec![], Some([0, 6])),
+        (
+            "fn gr\u{f6}\u{df}e()",
+            "gr\u{f6}\u{df}e",
+            vec![],
+            Some([3, 10]),
+        ),
+        ("Self(int)", "Shape", vec![], None),
+        // A link that is not in the text is none.
+        ("f()", "f", vec![link([0, 99]), link([3, 0])], Some([0, 1])),
+        ("f()", "", vec![], None),
+    ] {
+        assert_eq!(own_name(signature, name, &links), expected, "{signature}");
+    }
+}
+
+/// The names marked in the signatures of `item`, as they are there.
+fn names(item: &Node) -> Vec<String> {
+    let signature = custom(&item.children()[1]);
+    let Node::CodeBlock(code) = &signature.children[0] else {
+        panic!("{signature:?}")
+    };
+    let names = signature.attrs.get("names").cloned().unwrap_or(json!([]));
+    let names: Vec<[usize; 2]> = serde_json::from_value(names).unwrap();
+    names
+        .iter()
+        .map(|&[start, end]| format!("{start}:{}", &code.value[start..end]))
+        .collect()
+}
+
+#[tokio::test]
+async fn names_of_overloads_count_from_the_code() {
+    let mut item = overloaded(["", "Both."]);
+    item["members"] = json!([]);
+    item["overloads"][0]["signature"]["text"] = json!("\u{fc} C(int)");
+    let text = "```{fk:auto-class} C\n```\n\n```{fk:method} D.m(x)\n```\n";
+    let doc = page(text, json!({"items": [item]})).await;
+    // The second line starts at byte 10.
+    assert_eq!(names(block(&doc, "fk.C")), ["3:C", "16:C"]);
+    assert_eq!(names(block(&doc, "fk.D.m")), ["0:m"]);
+}
+
+#[tokio::test]
+async fn a_signature_without_the_name() {
+    let items = json!([
+        {"kind": "function", "path": ["f"], "signature": {"text": "g()"}},
+    ]);
+    let doc = page("```{fk:auto-function} f\n```\n", json!({"items": items})).await;
+    let signature = custom(&block(&doc, "fk.f").children()[1]);
+    assert!(signature.attrs.is_empty(), "{signature:?}");
 }

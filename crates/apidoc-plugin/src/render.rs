@@ -686,6 +686,7 @@ impl<'a, L: Language> Renderer<'a, L> {
     fn signature(&self, items: &[&Item], page: &str, state: &State) -> Node {
         let mut value = String::new();
         let mut children = Vec::new();
+        let mut names = Vec::new();
         // Where the text after the last link starts.
         let mut rest = 0;
         for item in items {
@@ -694,6 +695,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             }
             let start = value.len();
             value.push_str(&self.language.signature(item));
+            names.extend(parts::name_at(self.language, item, start, &value));
             for one in self.language.signature_links(item) {
                 let [from, to] = one.at.map(|at| start + at as usize);
                 let (Some(before), Some(name)) = (value.get(rest..from), value.get(from..to))
@@ -722,7 +724,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             children,
             ..CodeBlock::default()
         };
-        parts::signature(code, Vec::new())
+        parts::signature(code, names)
     }
 
     /// `name`, which stands for `to` in the signature of `item`: a link if

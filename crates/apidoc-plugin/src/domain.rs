@@ -893,13 +893,15 @@ fn expand(
                         c.span,
                     ));
                 }
+                let value = language.signature(&item);
+                let names = parts::name_at(language, &item, 0, &value);
                 let code = CodeBlock {
                     span: c.span,
                     language: Some(language.code_language().to_owned()),
-                    value: language.signature(&item),
+                    value,
                     ..CodeBlock::default()
                 };
-                let mut signature = parts::signature(code, Vec::new());
+                let mut signature = parts::signature(code, names.into_iter().collect());
                 *signature.span_mut() = c.span;
                 children.push(signature);
                 let mut inner = item.path.clone();
