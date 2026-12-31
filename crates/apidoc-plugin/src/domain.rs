@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use lsdocs_apidoc::index::{Entry, Resolved, end_of_arguments, split_name};
 use lsdocs_apidoc::{DocStyle, Index, Item, ItemKind};
 use lsdocs_plugin_sdk::doctree::{
-    Custom, Directive as DirectiveNode, Document, Node, PendingReference, Span, Text,
+    CodeBlock, Custom, Directive as DirectiveNode, Document, Node, PendingReference, Span, Text,
 };
 use lsdocs_plugin_sdk::protocol::Diagnostic;
 use serde_json::{Value, json};
@@ -18,7 +18,8 @@ use crate::render::{Block, Renderer, api_item, code, field_title, link};
 use crate::showing::{self, Placed, Written};
 use crate::syntax::style_named;
 use crate::{
-    Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, is_of, reexports, warning,
+    Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, is_of, parts, reexports,
+    warning,
 };
 
 /// What a directive node of the domain is.
@@ -853,14 +854,17 @@ fn expand(
                         c.span,
                     ));
                 }
-                children.push(Node::CodeBlock(lsdocs_plugin_sdk::doctree::CodeBlock {
+                let code = CodeBlock {
                     span: c.span,
                     language: Some(language.code_language().to_owned()),
                     value: language.signature(&item),
-                    ..Default::default()
-                }));
+                    ..CodeBlock::default()
+                };
+                let mut signature = parts::signature(code, Vec::new());
+                *signature.span_mut() = c.span;
+                children.push(signature);
                 let mut inner = item.path.clone();
-                children.extend(expand(
+                let body = parts::body(expand(
                     language,
                     vocabulary,
                     std::mem::take(&mut c.children),
@@ -869,7 +873,11 @@ fn expand(
                     inside,
                     diagnostics,
                 ));
-                let mut node = api_item(language.domain(), &item, children);
+                children.extend(body.map(|mut body| {
+                    *body.span_mut() = c.span;
+                    body
+                }));
+                let mut node = api_item(language, &item, children);
                 *node.span_mut() = c.span;
                 out.push(node);
             }

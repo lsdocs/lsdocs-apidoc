@@ -224,6 +224,7 @@ mod images;
 mod items;
 mod names;
 mod pages;
+mod parts;
 mod prepare;
 pub mod reexports;
 mod render;
@@ -751,6 +752,10 @@ pub(crate) fn link_target(language: &impl Language, entry: &Entry) -> LinkTarget
 /// an override: two language plugins in one project do not clash.
 const NODES: &[&str] = &["api-item", "api-scope", render::MENTION];
 
+/// The node kinds of an item's parts, which only renderers read: overrides
+/// too.
+const PARTS: &[&str] = &["api-signature", "api-body", "api-field"];
+
 /// The `collect` hook.
 struct Collect<F> {
     family: Arc<F>,
@@ -976,11 +981,13 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
 }
 
 /// What the plugin defines: its domains' directives and roles
-/// (`syntax`), and the custom node kinds it inserts ([`NODES`]).
+/// (`syntax`), and the custom node kinds it inserts ([`NODES`]
+/// and [`PARTS`]).
 pub(crate) fn defines(syntax: Syntax) -> Defines {
     Defines {
         nodes: NODES
             .iter()
+            .chain(PARTS)
             .map(|kind| NodeDefinition {
                 name: format!("custom:{kind}"),
                 is_override: true,

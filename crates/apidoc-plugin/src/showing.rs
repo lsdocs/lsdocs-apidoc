@@ -14,6 +14,7 @@ use crate::domain::{self, AutoMiss};
 use crate::groups::Description;
 use crate::items::Items;
 use crate::names::Names;
+use crate::parts::is_empty_body;
 use crate::{Language, Placement, State, Vocabulary};
 
 /// An item: its domain and path.
@@ -438,4 +439,5 @@ fn settle_in(nodes: &mut Vec<Node>, inside: bool, strip: bool, seen: &mut Seen) 
         }
     }
     unwrap(nodes, GROUP_TEXT);
+    nodes.retain(|n| !is_empty_body(n));
 }

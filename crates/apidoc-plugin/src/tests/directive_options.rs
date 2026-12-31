@@ -5,7 +5,7 @@
 use lsdocs_plugin_sdk::doctree::{Document, Node, plain_text};
 use serde_json::{Value, json};
 
-use super::{block, build, build_run, links, shown_block};
+use super::{block, body, build, build_run, links, shown_block};
 
 /// The bold titles and the emphasized and code texts in `node`.
 fn marks(node: &Node) -> Vec<String> {
@@ -176,7 +176,7 @@ async fn summary_lists_the_members_before_them() {
     let out = build(&[("guide.md", page)], module()).await;
     let (guide, diagnostics) = &out[0];
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let shown = block(guide, "fk.pkg").children();
+    let shown = body(block(guide, "fk.pkg"));
     assert_eq!(summary(shown), TABLES);
     let first = |f: &dyn Fn(&Node) -> bool| shown.iter().position(f).unwrap();
     let table = first(&|n| matches!(n, Node::Table(_)));
@@ -192,7 +192,7 @@ async fn summary_lists_the_members_before_them() {
             "C -> #fk.pkg.C"
         ]
     );
-    assert!(summary(block(guide, "fk.pkg.C").children()).is_empty());
+    assert!(summary(body(block(guide, "fk.pkg.C"))).is_empty());
 }
 
 #[tokio::test]
@@ -203,14 +203,14 @@ async fn summary_without_members_links_to_where_they_are() {
     let pages = [("index.md", index), ("api/c.md", class), ("sub.md", sub)];
     let out = build(&pages, module()).await;
     let page = |name: &str| &out.iter().find(|(d, _)| d.source == name).unwrap().0;
-    let shown = block(page("index.md"), "fk.pkg").children();
+    let shown = body(block(page("index.md"), "fk.pkg"));
     assert_eq!(summary(shown), TABLES);
     assert_eq!(
         links(shown),
         ["C -> api/c.md#fk.pkg.C", "sub -> sub.md#fk.pkg.sub"]
     );
     assert!(!shown.iter().any(|n| matches!(n, Node::Custom(_))));
-    let shown = block(page("api/c.md"), "fk.pkg.C").children();
+    let shown = body(block(page("api/c.md"), "fk.pkg.C"));
     assert_eq!(summary(shown), ["Methods:", "m() | Goes."]);
 }
 
@@ -243,7 +243,7 @@ async fn summary_has_each_member_once() {
     members.as_array_mut().unwrap().push(overload);
     let page = "```{fk:auto-class} pkg.C\n:with-summary:\n```\n";
     let out = build(&[("guide.md", page)], options).await;
-    let shown = block(&out[0].0, "fk.pkg.C").children();
+    let shown = body(block(&out[0].0, "fk.pkg.C"));
     assert_eq!(summary(shown), ["Methods:", "a() | A.", "b() | B."]);
 }
 
@@ -323,7 +323,7 @@ async fn summary_links_to_no_other_item_of_the_name() {
     ]);
     let page = "```{fk:auto-module} pkg\n:with-summary:\n```\n";
     let out = build(&[("guide.md", page)], options).await;
-    let shown = block(&out[0].0, "fk.pkg").children();
+    let shown = body(block(&out[0].0, "fk.pkg"));
     assert_eq!(
         summary(shown),
         [
@@ -353,7 +353,7 @@ async fn summary_leaves_unresolved_references_as_text() {
     options["items"][0]["members"][1]["members"][0]["docs"] = json!("Like {fk:func}`gone`.");
     let page = "```{fk:auto-class} pkg.C\n:with-summary:\n```\n";
     let out = build(&[("guide.md", page)], options).await;
-    let shown = block(&out[0].0, "fk.pkg.C").children();
+    let shown = body(block(&out[0].0, "fk.pkg.C"));
     assert_eq!(summary(shown), ["Methods:", "m() | Like gone()."]);
     let pending = out[0].0.descendants();
     let pending = pending.filter(|n| matches!(n, Node::PendingReference(_)));
@@ -384,7 +384,7 @@ async fn shown_by_default(defaults: Value, flags: &str) -> (bool, usize) {
     let out = build(&[("guide.md", &page)], options).await;
     let (guide, diagnostics) = &out[0];
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let shown = block(guide, "fk.pkg").children();
+    let shown = body(block(guide, "fk.pkg"));
     let members = shown.iter().filter(|n| matches!(n, Node::Custom(_)));
     (!summary(shown).is_empty(), members.count())
 }
@@ -409,7 +409,7 @@ async fn default_flags_hold_in_doc_comments() {
     options["auto_directive_defaults"] = json!({"with-summary": true});
     options["items"][0]["docs"] = json!("The package.\n\n```{fk:auto-class} C\n```\n");
     let out = build(&[("guide.md", MODULE)], options).await;
-    let class = block(&out[0].0, "fk.pkg.C").children();
+    let class = body(block(&out[0].0, "fk.pkg.C"));
     assert_eq!(summary(class), ["Methods:", "m() | Goes."]);
 }
 

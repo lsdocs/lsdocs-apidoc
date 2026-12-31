@@ -6,7 +6,7 @@ use lsdocs_apidoc::placeholder;
 use lsdocs_plugin_sdk::doctree::{Node, plain_text};
 use serde_json::{Value, json};
 
-use super::{block, build, build_run, links, lint};
+use super::{block, body, build, build_run, links, lint};
 
 /// The module `pkg` with `helper` and `f`, whose doc comment is `docs`
 /// with `nodes` at its tokens.
@@ -245,7 +245,7 @@ async fn deprecation_and_sections_from_the_source() {
     let out = build_run(&[("a.md", page)], json!({"items": items})).await;
     let (doc, diagnostics) = &out.documents[0];
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let children = block(doc, "fk.pkg").children();
+    let children = body(block(doc, "fk.pkg"));
     let at = |what: &str, found: &dyn Fn(&Node) -> bool| {
         children
             .iter()
@@ -257,15 +257,14 @@ async fn deprecation_and_sections_from_the_source() {
             && plain_text(&a.children) == "Since 1.2: use that.")
     });
     let heading = at("section", &|n| matches!(n, Node::Section(_)));
-    let title = at(
-        "title",
-        &|n| matches!(n, Node::Paragraph(p) if plain_text(&p.children) == "Implements"),
-    );
+    let title = at("title", &|n| {
+        matches!(n, Node::Custom(c) if c.kind == "api-field"
+            && plain_text(c.children[0].children()) == "Implements")
+    });
     assert!(deprecated < heading && heading < title);
     assert_eq!(links(&children[title..]), ["pkg.f -> #fk.pkg.f"]);
     assert!(
-        block(doc, "fk.pkg.f")
-            .children()
+        body(block(doc, "fk.pkg.f"))
             .iter()
             .any(|n| matches!(n, Node::Admonition(a) if a.kind == "deprecated"))
     );
