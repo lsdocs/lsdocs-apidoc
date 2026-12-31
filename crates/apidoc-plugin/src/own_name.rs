@@ -64,7 +64,12 @@ impl OwnName<'_> {
         let (first, last) = (own().next(), own().next_back());
         match self.is_reexport {
             true => last.or(all.last()),
-            false => first.or(all.first()),
+            // One in brackets is of a type or a parameter, but in
+            // `void (*handler)(int handler)`.
+            false => own()
+                .find(|&&[start, _]| is_outside(&self.signature[..start]))
+                .or(first)
+                .or(all.first()),
         }
         .copied()
     }
@@ -110,7 +115,7 @@ impl OwnName<'_> {
             || is_from
             || before.ends_with('@')
             || self.is_keyword(before, after)
-            || self.is_before_name(after))
+            || !self.is_reexport && self.is_before_name(after))
     }
 
     /// Whether the name is a keyword between `before` and `after`: `async`
@@ -135,7 +140,7 @@ impl OwnName<'_> {
         for (at, c) in after.char_indices() {
             match c {
                 '<' => depth += 1,
-                '>' if last == '-' => {}
+                '>' if matches!(last, '-' | '=') => {}
                 '>' if depth > 0 => depth -= 1,
                 '>' if self.in_scope(&after[at + 1..]).is_some() => return true,
                 _ => {}
@@ -236,12 +241,31 @@ fn is_in_arguments(before: &str) -> bool {
     for c in before.chars() {
         match c {
             '<' => depth += 1,
-            '>' if last != '-' => depth = depth.saturating_sub(1),
+            '>' if !matches!(last, '-' | '=') => depth = depth.saturating_sub(1),
             _ => {}
         }
         last = c;
     }
     depth > 0
+}
+
+/// Whether what follows `before` is in no brackets.
+fn is_outside(before: &str) -> bool {
+    let (mut brackets, mut angles, mut last) = (0usize, 0usize, ' ');
+    for c in before.chars() {
+        match c {
+            '(' | '[' => brackets += 1,
+            ')' | ']' => brackets = brackets.saturating_sub(1),
+            // `<` may also compare in the others.
+            '<' if brackets == 0 => angles += 1,
+            '>' if brackets == 0 && !matches!(last, '-' | '=') => {
+                angles = angles.saturating_sub(1);
+            }
+            _ => {}
+        }
+        last = c;
+    }
+    brackets == 0 && angles == 0
 }
 
 /// Words that may be after a name.
