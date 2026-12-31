@@ -7,8 +7,8 @@ use lsdocs_apidoc::SignatureLink;
 use lsdocs_plugin_sdk::doctree::{Custom, Document, Node, plain_text};
 use serde_json::{Value, json};
 
-use super::{block, body, build, items, shown_block};
-use crate::parts::own_name;
+use super::{Fake, block, body, build, items, shown_block};
+use crate::{Language, OwnName};
 
 /// The parts of the item `node` is: `item(signature body(item(signature)))`,
 /// without the nodes that are none.
@@ -351,37 +351,232 @@ async fn placed_in_a_doc_comment() {
     assert_eq!(title(&doc, "fk.Stack<Square>.push"), "Stack<Square>.push");
 }
 
+/// `signature` with what is found of `name` in it as `[name]`; its links are
+/// what is in `{}`.
+fn found(signature: &str, name: &str, is_reexport: bool) -> String {
+    let mut text = String::new();
+    let mut links: Vec<SignatureLink> = Vec::new();
+    for c in signature.chars() {
+        let at = u32::try_from(text.len()).unwrap();
+        match c {
+            '{' => links.push(
+                serde_json::from_value(json!({"at": [at, at], "target": ["T"], "role": "type"}))
+                    .unwrap(),
+            ),
+            '}' => links.last_mut().unwrap().at[1] = at,
+            c => text.push(c),
+        }
+    }
+    let search = OwnName {
+        signature: &text,
+        name,
+        separators: &["::", "."],
+        links: &links,
+        is_reexport,
+    };
+    for [start, end] in search.find().into_iter().rev() {
+        text.insert(end as usize, ']');
+        text.insert(start as usize, '[');
+    }
+    text
+}
+
 #[test]
 fn the_own_name_is_found() {
-    let link = |at: [u32; 2]| {
-        serde_json::from_value::<SignatureLink>(json!({"at": at, "target": ["T"], "role": "type"}))
-            .unwrap()
-    };
-    for (signature, name, links, expected) in [
-        ("class Greeter(Base)", "Greeter", vec![], Some([6, 13])),
-        ("fn x(x: X)", "x", vec![], Some([3, 4])),
-        ("Color Color()", "Color", vec![link([0, 5])], Some([6, 11])),
-        ("max_len(max)", "max", vec![], Some([8, 11])),
+    for (name, signature, expected) in [
+        ("Greeter", "class Greeter(Base)", "class [Greeter](Base)"),
+        ("x", "fn x(x: X)", "fn [x](x: X)"),
+        ("Color", "{Color} Color()", "Color [Color]()"),
+        ("max", "max_len(max)", "max_len([max])"),
+        ("~Shape", "~Shape()", "[~Shape]()"),
         (
-            "bool operator==(const A&)",
-            "operator==",
-            vec![],
-            Some([5, 15]),
-        ),
-        ("~Shape()", "~Shape", vec![], Some([0, 6])),
-        (
-            "fn gr\u{f6}\u{df}e()",
             "gr\u{f6}\u{df}e",
-            vec![],
-            Some([3, 10]),
+            "fn gr\u{f6}\u{df}e()",
+            "fn [gr\u{f6}\u{df}e]()",
         ),
-        ("Self(int)", "Shape", vec![], None),
-        // A link that is not in the text is none.
-        ("f()", "f", vec![link([0, 99]), link([3, 0])], Some([0, 1])),
-        ("f()", "", vec![], None),
+        ("Shape", "Self(int)", "Self(int)"),
+        ("", "f()", "f()"),
+        // The scope it is in.
+        ("shapes", "module shapes.shapes", "module shapes.[shapes]"),
+        ("a", "module a.a.a", "module a.a.[a]"),
+        ("Shape", "Shape::Shape(int x)", "Shape::[Shape](int x)"),
+        ("Vec", "Vec<Vec<T>>::Vec()", "Vec<Vec<T>>::[Vec]()"),
+        ("a", "a.b", "[a].b"),
+        // A keyword, or a type.
+        (
+            "property",
+            "property property: int",
+            "property [property]: int",
+        ),
+        ("async", "async m.async()", "async m.[async]()"),
+        (
+            "stat",
+            "struct stat stat(int stat)",
+            "struct stat [stat](int stat)",
+        ),
+        ("protocol", "@protocol protocol", "@protocol [protocol]"),
+        (
+            "property",
+            "@property int property",
+            "@property int [property]",
+        ),
+        (
+            "Circle",
+            "class Circle extends Circle",
+            "class [Circle] extends Circle",
+        ),
+        (
+            "async",
+            "async function async()",
+            "async function [async]()",
+        ),
+        (
+            "static",
+            "static readonly static: T",
+            "static readonly [static]: T",
+        ),
+        ("fn", "pub fn r#fn(fn: u8)", "pub fn r#[fn](fn: u8)"),
+        ("enum", "enum (key) enum", "enum (key) [enum]"),
+        ("set", "void set (int set)", "void [set] (int set)"),
+        (
+            "type",
+            "class type extends type",
+            "class [type] extends type",
+        ),
+        ("new", "new (x: T): new", "[new] (x: T): new"),
+        // A macro is what follows `#define`.
+        ("stdin", "#define stdin stdin", "#define [stdin] stdin"),
+        ("Bar", "#define Bar ns::Bar", "#define [Bar] ns::Bar"),
+        ("define", "#define define 1", "#define [define] 1"),
+        // What looks like the arguments of a scope.
+        (
+            "Out",
+            "type Out = <fn() -> T as U>::Out;",
+            "type [Out] = <fn() -> T as U>::Out;",
+        ),
+        (
+            "type",
+            "using type = p<a >= 4, b>::type",
+            "using [type] = p<a >= 4, b>::type",
+        ),
+        ("f", "f<T>\nA<B>::c()", "[f]<T>\nA<B>::c()"),
+        ("x", "a<x<T>>::b x()", "a<x<T>>::b [x]()"),
+        ("x", "a<fn(x) -> T>::b x()", "a<fn(x) -> T>::b [x]()"),
+        ("Box", "Box::~Box(Box)", "Box::~[Box](Box)"),
+        ("a", "$a a$ a()", "$a a$ [a]()"),
+        // There is only the scope.
+        ("a", "a::b a::c", "[a]::b a::c"),
+        // A string.
+        ("f", "attr(\"f\") int f()", "attr(\"f\") int [f]()"),
+        ("a.hpp", "#include \"a.hpp\"", "#include \"[a.hpp]\""),
+        ("[\"a b\"]", "m[\"a b\"]: T", "m[[\"a b\"]]: T"),
+        // Other spaces.
+        (
+            "operator==",
+            "bool operator == (A)",
+            "bool [operator ==] (A)",
+        ),
+        ("Vec<bool>", "struct Vec< bool >", "struct [Vec< bool >]"),
+        ("operator bool", "operator  bool()", "[operator  bool]()"),
+        ("ab", "a b()", "a b()"),
+        ("a b", "ab()", "ab()"),
+        ("a", "{a} b", "a b"),
+        // Links in the name.
+        ("a B c D e", "a {B} c {D} e", "[a] B [c] D [e]"),
+        (
+            "operator Box *",
+            "operator {Box} *()",
+            "[operator] Box [*]()",
+        ),
+        (
+            "operator Box",
+            "explicit operator {Box}()",
+            "explicit [operator] Box()",
+        ),
     ] {
-        assert_eq!(own_name(signature, name, &links), expected, "{signature}");
+        assert_eq!(found(signature, name, false), expected);
     }
+}
+
+#[test]
+fn the_own_name_of_a_reexport_is_the_last() {
+    for (name, signature, expected) in [
+        (
+            "from",
+            "export { from } from \"a\"",
+            "export { [from] } from \"a\"",
+        ),
+        (
+            "from",
+            "export { T as from } from \"a\"",
+            "export { T as [from] } from \"a\"",
+        ),
+        (
+            "string",
+            "pub use std::string::T as string;",
+            "pub use std::string::T as [string];",
+        ),
+        ("json", "pub use json::json;", "pub use json::[json];"),
+        ("a", "from a.a import a", "from a.a import [a]"),
+        (
+            "a",
+            "export { a as a } from \"a\"",
+            "export { a as [a] } from \"a\"",
+        ),
+    ] {
+        // Not a link: `found` reads braces as one.
+        let signature = signature.replace(['{', '}'], "|");
+        let expected = expected.replace(['{', '}'], "|");
+        assert_eq!(found(&signature, name, true), expected);
+    }
+}
+
+#[test]
+fn links_in_any_order() {
+    // The second holds the third.
+    let links: Vec<SignatureLink> = [[8, 9], [2, 6], [4, 5]]
+        .map(|at| json!({"at": at, "target": ["T"], "role": "type"}))
+        .map(|link| serde_json::from_value(link).unwrap())
+        .into();
+    let search = OwnName {
+        signature: "a b::c d e",
+        name: "a b::c d e",
+        separators: &["::"],
+        links: &links,
+        is_reexport: false,
+    };
+    assert_eq!(search.find(), [[0, 1], [7, 8], [9, 10]]);
+}
+
+#[test]
+fn what_an_item_says_of_its_name() {
+    let name = |item: Value| Fake.signature_names(&serde_json::from_value(item).unwrap());
+    let link = json!({"at": [0, 1], "target": ["T"], "role": "type"});
+    let linked = json!({"kind": "function", "path": ["T"],
+        "signature": {"text": "T T()", "links": [link]}});
+    assert_eq!(name(linked), [[2, 3]]);
+    let reexport = json!({"kind": "function", "path": ["r"], "reexport_of": ["x", "r"],
+        "signature": {"text": "use r as r"}});
+    assert_eq!(name(reexport), [[9, 10]]);
+    let scoped = json!({"kind": "function", "path": ["s"], "signature": {"text": "s.s()"}});
+    assert_eq!(name(scoped), [[2, 3]]);
+}
+
+#[test]
+fn links_that_are_not_in_the_text_are_none() {
+    let links: Vec<SignatureLink> = [[0, 99], [3, 0], [0, 0]]
+        .map(|at| serde_json::from_value(json!({"at": at, "target": ["T"], "role": "type"})))
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let search = OwnName {
+        signature: "f()",
+        name: "f",
+        separators: &[],
+        links: &links,
+        is_reexport: false,
+    };
+    assert_eq!(search.find(), [[0, 1]]);
 }
 
 /// The names marked in the signatures of `item`, as they are there.

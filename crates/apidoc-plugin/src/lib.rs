@@ -167,9 +167,9 @@
 //!   `object_target`, `toc`.
 //! - `api-signature`: one `code_block`, of one signature or of several that
 //!   share the documentation below. `names` has the byte ranges (`[start,
-//!   end]`, the end not included) of the item's own name in the code, one
-//!   for each signature it was found in
-//!   ([`Language::signature_name`]); it is missing if there is none.
+//!   end]`, the end not included) of the item's own name in the code, for
+//!   each signature it was found in
+//!   ([`Language::signature_names`]); it is missing if there is none.
 //! - `api-body`: the documentation, and in the last one what a re-export is
 //!   of, the summary and the members, each an `api-item`.
 //! - `api-field`: a titled part of the documentation, its title first.
@@ -248,6 +248,7 @@ mod groups;
 mod images;
 mod items;
 mod names;
+mod own_name;
 mod pages;
 mod parts;
 mod prepare;
@@ -286,6 +287,7 @@ use lsdocs_plugin_sdk::protocol::{
 };
 use lsdocs_plugin_sdk::shape::{Inline, NamedShape, OutputPath, Shape as ShapeOf, Shaped, Target};
 use lsdocs_plugin_sdk::{Context, FILES, Plugin, PluginError, PluginResult, Setup, Shape};
+pub use own_name::OwnName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use vocabulary::{Alias, AliasOf, Construct, RoleDecl, ScopeKind, Vocabulary, object_type};
@@ -401,13 +403,20 @@ pub trait Language: Send + Sync + 'static {
     }
 
     /// The bytes of the item's own name in [`Language::signature`], from
-    /// start to end, for renderers to show it as such. By default, the first
-    /// time the last part of its path is there as a whole word, and is none
-    /// of [`Language::signature_links`]. `None` if it is not there.
-    fn signature_name(&self, item: &Item) -> Option<[u32; 2]> {
+    /// start to end, for renderers to show it as such; several if there is
+    /// something else in it (`moveBy:to:`), none if it is not there. By
+    /// default, where [`OwnName`] finds the last part of its path.
+    fn signature_names(&self, item: &Item) -> Vec<[u32; 2]> {
         let path = names::written(&item.path);
-        let name = path.last()?;
-        parts::own_name(&self.signature(item), name, &self.signature_links(item))
+        let name = path.last().map_or("", |name| name.as_ref());
+        let search = OwnName {
+            signature: &self.signature(item),
+            name,
+            separators: &[self.separator()],
+            links: &self.signature_links(item),
+            is_reexport: item.reexport_of.is_some(),
+        };
+        search.find()
     }
 
     /// Whether a re-export ([`Item::reexport_of`]) of an extracted item is

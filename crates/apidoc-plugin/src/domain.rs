@@ -894,7 +894,7 @@ fn expand(
                     ));
                 }
                 let value = language.signature(&item);
-                let names = parts::name_at(language, &item, 0, &value);
+                let names = parts::names_at(language, &item, 0, &value);
                 let code = CodeBlock {
                     span: c.span,
                     language: Some(language.code_language().to_owned()),
