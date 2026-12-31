@@ -464,6 +464,30 @@ fn the_own_name_is_found() {
         ("x", "a<fn(x) -> T>::b x()", "a<fn(x) -> T>::b [x]()"),
         ("Box", "Box::~Box(Box)", "Box::~[Box](Box)"),
         ("a", "$a a$ a()", "$a a$ [a]()"),
+        // Brackets.
+        (
+            "value",
+            "enable_if_t<is_x<T>::value, T> value(T t)",
+            "enable_if_t<is_x<T>::value, T> [value](T t)",
+        ),
+        (
+            "begin",
+            "decltype(declval<C>().begin()) begin(C &c)",
+            "decltype(declval<C>().begin()) [begin](C &c)",
+        ),
+        (
+            "aligned",
+            "attr((aligned(8))) int aligned",
+            "attr((aligned(8))) int [aligned]",
+        ),
+        ("key", "enum (key) key", "enum (key) [key]"),
+        (
+            "handler",
+            "void (*handler)(int handler)",
+            "void (*[handler])(int handler)",
+        ),
+        ("f", "a<() => f, f> f(f)", "a<() => f, f> [f](f)"),
+        ("f", "a<(b < c)> f(f)", "a<(b < c)> [f](f)"),
         // There is only the scope.
         ("a", "a::b a::c", "[a]::b a::c"),
         // A string.
@@ -501,6 +525,11 @@ fn the_own_name_is_found() {
 #[test]
 fn the_own_name_of_a_reexport_is_the_last() {
     for (name, signature, expected) in [
+        (
+            "from",
+            "export * as from from \"a\"",
+            "export * as [from] from \"a\"",
+        ),
         (
             "from",
             "export { from } from \"a\"",
