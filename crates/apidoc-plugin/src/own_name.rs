@@ -97,23 +97,50 @@ impl OwnName<'_> {
     /// Whether the name at a range is not a scope, a keyword, or in a string.
     fn is_own(&self, [start, end]: [usize; 2]) -> bool {
         let (before, after) = (&self.signature[..start], &self.signature[end..]);
-        let is_scope = self.in_scope(after).is_some() || self.is_in_arguments(after);
+        if before.trim_end().ends_with("#define") {
+            return true;
+        }
+        let is_scope = self.in_scope(after).is_some()
+            || is_in_arguments(before) && self.are_arguments_of_scope(after);
         let is_quoted = before.matches('"').count() % 2 == 1;
-        !(is_scope || is_quoted || before.ends_with('@') || self.is_before_name(after))
+        // `export { a } from "b"`, of an `a` called `from`.
+        let is_from = self.is_reexport && after.trim_start().starts_with(['"', '\'']);
+        !(is_scope
+            || is_quoted
+            || is_from
+            || before.ends_with('@')
+            || self.is_keyword(before, after)
+            || self.is_before_name(after))
+    }
+
+    /// Whether the name is a keyword between `before` and `after`: `async`
+    /// in `async function async()`, `enum` in `enum (key) enum`.
+    fn is_keyword(&self, before: &str, after: &str) -> bool {
+        let rest = after.trim_start();
+        if before.is_empty() && self.name == "enum" && rest.starts_with('(') {
+            return true;
+        }
+        let word = &rest[..rest.len() - rest.trim_start_matches(is_word).len()];
+        KEYWORDS.contains(&self.name)
+            && rest.len() < after.len()
+            && !word.is_empty()
+            && !AFTER_NAMES.contains(&word)
     }
 
     /// Whether `after` follows something in the arguments of a scope: `x` in
     /// `a<x>::b`.
-    fn is_in_arguments(&self, after: &str) -> bool {
+    fn are_arguments_of_scope(&self, after: &str) -> bool {
         let mut depth = 0usize;
+        let mut last = ' ';
         for (at, c) in after.char_indices() {
             match c {
                 '<' => depth += 1,
+                '>' if last == '-' => {}
                 '>' if depth > 0 => depth -= 1,
                 '>' if self.in_scope(&after[at + 1..]).is_some() => return true,
-                '(' | ')' | '\n' if depth == 0 => return false,
                 _ => {}
             }
+            last = c;
         }
         false
     }
@@ -149,6 +176,87 @@ impl OwnName<'_> {
     }
 }
 
+/// Words that may be before a name, in any of the languages.
+const KEYWORDS: &[&str] = &[
+    "abstract",
+    "accessor",
+    "alias",
+    "async",
+    "class",
+    "classmethod",
+    "const",
+    "constexpr",
+    "crate",
+    "declare",
+    "default",
+    "enum",
+    "explicit",
+    "export",
+    "extern",
+    "final",
+    "fn",
+    "function",
+    "get",
+    "inline",
+    "interface",
+    "let",
+    "local",
+    "mod",
+    "module",
+    "mut",
+    "namespace",
+    "override",
+    "package",
+    "private",
+    "property",
+    "protected",
+    "pub",
+    "public",
+    "readonly",
+    "set",
+    "static",
+    "staticmethod",
+    "struct",
+    "trait",
+    "type",
+    "typedef",
+    "union",
+    "unsafe",
+    "use",
+    "using",
+    "var",
+    "virtual",
+    "volatile",
+];
+
+/// Whether what follows `before` is in `<>`.
+fn is_in_arguments(before: &str) -> bool {
+    let mut depth = 0usize;
+    let mut last = ' ';
+    for c in before.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' if last != '-' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        last = c;
+    }
+    depth > 0
+}
+
+/// Words that may be after a name.
+const AFTER_NAMES: &[&str] = &[
+    "as",
+    "extends",
+    "final",
+    "for",
+    "from",
+    "implements",
+    "in",
+    "is",
+    "where",
+];
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
@@ -160,11 +268,15 @@ fn length(text: &str, name: &str) -> Option<usize> {
     let mut last: Option<char> = None;
     for part in name.split_whitespace() {
         for (i, c) in part.char_indices() {
-            let next = rest.trim_start();
+            // A name starts where it is looked for.
+            let next = match last {
+                None => rest,
+                Some(_) => rest.trim_start(),
+            };
             let is_spaced = next.len() < rest.len();
             let in_word = is_word(c) && last.is_some_and(is_word);
             let is_right = match last {
-                None => !is_spaced,
+                None => true,
                 Some(_) => !in_word || is_spaced == (i == 0),
             };
             rest = next.strip_prefix(c).filter(|_| is_right)?;

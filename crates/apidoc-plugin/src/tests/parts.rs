@@ -7,8 +7,8 @@ use lsdocs_apidoc::SignatureLink;
 use lsdocs_plugin_sdk::doctree::{Custom, Document, Node, plain_text};
 use serde_json::{Value, json};
 
-use super::{block, body, build, items, shown_block};
-use crate::OwnName;
+use super::{Fake, block, body, build, items, shown_block};
+use crate::{Language, OwnName};
 
 /// The parts of the item `node` is: `item(signature body(item(signature)))`,
 /// without the nodes that are none.
@@ -425,6 +425,47 @@ fn the_own_name_is_found() {
             "class Circle extends Circle",
             "class [Circle] extends Circle",
         ),
+        (
+            "async",
+            "async function async()",
+            "async function [async]()",
+        ),
+        (
+            "static",
+            "static readonly static: T",
+            "static readonly [static]: T",
+        ),
+        ("fn", "pub fn r#fn(fn: u8)", "pub fn r#[fn](fn: u8)"),
+        ("enum", "enum (key) enum", "enum (key) [enum]"),
+        ("set", "void set (int set)", "void [set] (int set)"),
+        (
+            "type",
+            "class type extends type",
+            "class [type] extends type",
+        ),
+        ("new", "new (x: T): new", "[new] (x: T): new"),
+        // A macro is what follows `#define`.
+        ("stdin", "#define stdin stdin", "#define [stdin] stdin"),
+        ("Bar", "#define Bar ns::Bar", "#define [Bar] ns::Bar"),
+        ("define", "#define define 1", "#define [define] 1"),
+        // What looks like the arguments of a scope.
+        (
+            "Out",
+            "type Out = <fn() -> T as U>::Out;",
+            "type [Out] = <fn() -> T as U>::Out;",
+        ),
+        (
+            "type",
+            "using type = p<a >= 4, b>::type",
+            "using [type] = p<a >= 4, b>::type",
+        ),
+        ("f", "f<T>\nA<B>::c()", "[f]<T>\nA<B>::c()"),
+        ("x", "a<x<T>>::b x()", "a<x<T>>::b [x]()"),
+        ("x", "a<fn(x) -> T>::b x()", "a<fn(x) -> T>::b [x]()"),
+        ("Box", "Box::~Box(Box)", "Box::~[Box](Box)"),
+        ("a", "$a a$ a()", "$a a$ [a]()"),
+        // There is only the scope.
+        ("a", "a::b a::c", "[a]::b a::c"),
         // A string.
         ("f", "attr(\"f\") int f()", "attr(\"f\") int [f]()"),
         ("a.hpp", "#include \"a.hpp\"", "#include \"[a.hpp]\""),
@@ -439,7 +480,9 @@ fn the_own_name_is_found() {
         ("operator bool", "operator  bool()", "[operator  bool]()"),
         ("ab", "a b()", "a b()"),
         ("a b", "ab()", "ab()"),
+        ("a", "{a} b", "a b"),
         // Links in the name.
+        ("a B c D e", "a {B} c {D} e", "[a] B [c] D [e]"),
         (
             "operator Box *",
             "operator {Box} *()",
@@ -459,6 +502,16 @@ fn the_own_name_is_found() {
 fn the_own_name_of_a_reexport_is_the_last() {
     for (name, signature, expected) in [
         (
+            "from",
+            "export { from } from \"a\"",
+            "export { [from] } from \"a\"",
+        ),
+        (
+            "from",
+            "export { T as from } from \"a\"",
+            "export { T as [from] } from \"a\"",
+        ),
+        (
             "string",
             "pub use std::string::T as string;",
             "pub use std::string::T as [string];",
@@ -476,6 +529,37 @@ fn the_own_name_of_a_reexport_is_the_last() {
         let expected = expected.replace(['{', '}'], "|");
         assert_eq!(found(&signature, name, true), expected);
     }
+}
+
+#[test]
+fn links_in_any_order() {
+    // The second holds the third.
+    let links: Vec<SignatureLink> = [[8, 9], [2, 6], [4, 5]]
+        .map(|at| json!({"at": at, "target": ["T"], "role": "type"}))
+        .map(|link| serde_json::from_value(link).unwrap())
+        .into();
+    let search = OwnName {
+        signature: "a b::c d e",
+        name: "a b::c d e",
+        separators: &["::"],
+        links: &links,
+        is_reexport: false,
+    };
+    assert_eq!(search.find(), [[0, 1], [7, 8], [9, 10]]);
+}
+
+#[test]
+fn what_an_item_says_of_its_name() {
+    let name = |item: Value| Fake.signature_names(&serde_json::from_value(item).unwrap());
+    let link = json!({"at": [0, 1], "target": ["T"], "role": "type"});
+    let linked = json!({"kind": "function", "path": ["T"],
+        "signature": {"text": "T T()", "links": [link]}});
+    assert_eq!(name(linked), [[2, 3]]);
+    let reexport = json!({"kind": "function", "path": ["r"], "reexport_of": ["x", "r"],
+        "signature": {"text": "use r as r"}});
+    assert_eq!(name(reexport), [[9, 10]]);
+    let scoped = json!({"kind": "function", "path": ["s"], "signature": {"text": "s.s()"}});
+    assert_eq!(name(scoped), [[2, 3]]);
 }
 
 #[test]
