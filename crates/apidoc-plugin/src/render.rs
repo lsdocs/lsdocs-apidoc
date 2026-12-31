@@ -35,6 +35,8 @@ pub(crate) struct Block {
     pub grouped: bool,
     /// What comes before the members.
     pub summary: Vec<Node>,
+    /// The path of the item it is shown in, if any.
+    pub within: Option<Vec<String>>,
 }
 
 /// Renders items, parsing doc comments through the host.
@@ -523,6 +525,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             members,
             grouped,
             summary,
+            within,
         } = shown;
         let domain = self.language.domain();
         let key = state.anchors.0.key(domain, item);
@@ -575,14 +578,36 @@ impl<'a, L: Language> Renderer<'a, L> {
                     members,
                     grouped,
                     summary: Vec::new(),
+                    within: Some(item.path.clone()),
                 };
                 below.push(self.auto(member, shown, page, state, parsed));
             }
         }
         children.extend(body(below));
         let mut block = api_item(self.language, item, children);
+        if target {
+            parts::list(&mut block, &self.title(item, within.as_deref(), state));
+        }
         showing::mark(&mut block, target.then_some(&anchor), grouped, &written);
         block
+    }
+
+    /// What `item` is called in the table of contents, shown in the one at
+    /// `within`: if that has it by a re-export, the name it has there.
+    fn title(&self, item: &Item, within: Option<&[String]>, state: &State) -> String {
+        let is_there = |path: &[String]| path.split_last().map(|(_, parent)| parent) == within;
+        let names = match within {
+            Some(_) if !is_there(&item.path) => {
+                state.names.0.of(self.language.domain(), &item.path)
+            }
+            _ => Vec::new(),
+        };
+        let path = names.iter().find(|name| is_there(name));
+        names::title(
+            path.unwrap_or(&item.path),
+            within,
+            self.language.separator(),
+        )
     }
 
     /// A link to what a re-export that stands on its own is a name of, if

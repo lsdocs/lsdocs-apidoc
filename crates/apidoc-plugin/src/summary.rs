@@ -30,7 +30,7 @@ impl<L: Language> Renderer<'_, L> {
     ) -> Vec<Node> {
         let rows = item.members.iter().flat_map(|member| {
             let items = self.summarized(member, state);
-            let name = self.name_in(&member.path, &item.path);
+            let name = names::name_in(&member.path, &item.path, self.language.separator());
             items.into_iter().map(move |item| Row {
                 name: name.clone(),
                 item,
@@ -99,24 +99,11 @@ impl<L: Language> Renderer<'_, L> {
         parsed: &Parsed,
     ) -> Vec<Node> {
         let rows = items.iter().map(|item| Row {
-            name: self.name_in(&item.path, &[]),
+            name: names::name_in(&item.path, &[], self.language.separator()),
             item,
             about: Vec::new(),
         });
         self.tables(rows.collect(), page, state, parsed).await
-    }
-
-    /// `path` as the members of `parent` are called: what differs of it.
-    /// That is more than the last part for one named by its own form of
-    /// the parent (`Stack<Square>::push`).
-    fn name_in(&self, path: &[String], parent: &[String]) -> String {
-        let around = parent.split_last().map_or(parent, |(_, around)| around);
-        let rest = path
-            .strip_prefix(parent)
-            .or_else(|| path.strip_prefix(around))
-            .filter(|rest| !rest.is_empty())
-            .unwrap_or(path);
-        names::written(rest).join(self.language.separator())
     }
 
     /// A titled table for each kind of item among `rows`, in the order

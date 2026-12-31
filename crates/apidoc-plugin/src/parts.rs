@@ -16,6 +16,22 @@ fn part(kind: &str, attr: Option<(&str, Value)>, children: Vec<Node>) -> Node {
     })
 }
 
+/// Asks for `node`, an `api-item` with an anchor, to be listed in its page's
+/// table of contents, as `title`.
+pub(crate) fn list(node: &mut Node, title: &str) {
+    if let Node::Custom(c) = node {
+        let toc = json!({
+            "title": title,
+            "name": c.attrs.get("name"),
+            "kind": c.attrs.get("item_kind"),
+        });
+        c.attrs.insert(TOC.to_owned(), toc);
+    }
+}
+
+/// The attribute by which any node asks to be listed.
+pub(crate) const TOC: &str = "toc";
+
 /// The signatures in `code`, one or several that share what is below them.
 /// `names` are the byte ranges of the item's own name in it.
 pub(crate) fn signature(code: CodeBlock, names: Vec<[u32; 2]>) -> Node {

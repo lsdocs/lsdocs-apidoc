@@ -18,8 +18,8 @@ use crate::render::{Block, Renderer, api_item, code, field_title, link};
 use crate::showing::{self, Placed, Written};
 use crate::syntax::style_named;
 use crate::{
-    Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, is_of, parts, reexports,
-    warning,
+    Construct, Language, Opaque, Placement, ScopeKind, State, Vocabulary, is_of, names, parts,
+    reexports, warning,
 };
 
 /// What a directive node of the domain is.
@@ -349,11 +349,31 @@ pub(crate) async fn expand_page<L: Language>(
         placed: false,
         diagnostics: Vec::new(),
     };
-    document.children = walk.nodes(children, Vec::new()).await;
+    document.children = walk.nodes(children, Vec::new(), None).await;
     document.sources = renderer.sources();
     diagnostics.append(&mut walk.diagnostics);
     diagnostics.extend(renderer.take_diagnostics());
     walk.placed
+}
+
+/// What the nodes being expanded are in.
+#[derive(Clone, Copy)]
+struct Around<'a> {
+    /// What their names may repeat the end of: the path of an item or a
+    /// module.
+    names: &'a [String],
+    /// The path of the item they are shown in.
+    item: Option<&'a [String]>,
+}
+
+impl<'a> Around<'a> {
+    /// In the item at `path`.
+    fn item(path: &'a [String]) -> Self {
+        Self {
+            names: path,
+            item: Some(path),
+        }
+    }
 }
 
 /// One page's expansion.
@@ -387,23 +407,28 @@ impl<L: Language> Expansion<'_, L> {
         });
     }
 
-    /// `nodes`, in `scope`, expanded.
+    /// `nodes`, in `scope` and shown in the item at `within`, expanded.
     fn nodes(
         &mut self,
         nodes: Vec<Node>,
         scope: Vec<String>,
+        within: Option<Vec<String>>,
     ) -> lsdocs_plugin_sdk::BoxFuture<'_, Vec<Node>> {
         Box::pin(async move {
             let language = self.language;
             let domain = language.domain();
             let mut inner = scope.clone();
             let mut problems = Vec::new();
+            let around = Around {
+                names: &scope,
+                item: within.as_deref(),
+            };
             let nodes = expand(
                 language,
                 &self.vocabulary,
                 nodes,
                 &mut inner,
-                &scope,
+                around,
                 &[],
                 &mut problems,
             );
@@ -418,6 +443,7 @@ impl<L: Language> Expansion<'_, L> {
                     mut placement,
                     grouped,
                     inside,
+                    within,
                     written,
                 } = auto;
                 placement.fill(&self.renderer.defaults);
@@ -489,7 +515,8 @@ impl<L: Language> Expansion<'_, L> {
                         showing::group_text(domain, &text.path, children, grouped, &written);
                     self.placed = true;
                     self.showing.push(shown.anchor.clone());
-                    blocks.extend(self.nodes(vec![block], text.path.clone()).await);
+                    let text = self.nodes(vec![block], text.path.clone(), within.clone());
+                    blocks.extend(text.await);
                     self.showing.pop();
                 }
                 fill_spans(&mut blocks, span);
@@ -528,6 +555,7 @@ impl<L: Language> Expansion<'_, L> {
                             members: placement.has_members(),
                             grouped,
                             summary,
+                            within: within.clone(),
                         },
                         self.page,
                         self.state,
@@ -537,7 +565,7 @@ impl<L: Language> Expansion<'_, L> {
                     let anchors = &self.state.anchors.0;
                     self.showing
                         .extend(shown.iter().map(|i| anchors.of(domain, i)));
-                    let mut expanded = self.nodes(vec![block], item.path.clone()).await;
+                    let mut expanded = self.nodes(vec![block], item.path.clone(), None).await;
                     fill_spans(&mut expanded, span);
                     self.showing.truncate(depth);
                     blocks.extend(expanded);
@@ -712,13 +740,14 @@ fn expand(
     vocabulary: &Vocabulary,
     nodes: Vec<Node>,
     scope: &mut Vec<String>,
-    enclosing: &[String],
+    around: Around<'_>,
     inside: &[Placed],
     diagnostics: &mut Vec<(Option<Written>, Diagnostic)>,
 ) -> Vec<Node> {
     let mut out = Vec::with_capacity(nodes.len());
     for mut node in nodes {
         let Node::Directive(c) = &mut node else {
+            let is_item = matches!(&node, Node::Custom(c) if c.kind == "api-item");
             // A placed item's block: its doc comment is in its scope.
             let item_scope = match &node {
                 // Of any domain: `generate` scopes them the same way.
@@ -748,7 +777,13 @@ fn expand(
                         vocabulary,
                         std::mem::take(children),
                         &mut item.clone(),
-                        &item,
+                        match is_item {
+                            true => Around::item(&item),
+                            false => Around {
+                                names: &item,
+                                ..around
+                            },
+                        },
                         inside,
                         diagnostics,
                     ),
@@ -757,7 +792,7 @@ fn expand(
                         vocabulary,
                         std::mem::take(children),
                         scope,
-                        enclosing,
+                        around,
                         inside,
                         diagnostics,
                     ),
@@ -780,7 +815,7 @@ fn expand(
                 out.push(scope_marker(c.span, language.domain(), scope));
             }
             Some(Directive::Describe(construct)) if construct.scope == ScopeKind::Names => {
-                let named = nested_name(language, enclosing, argument(c));
+                let named = nested_name(language, around.names, argument(c));
                 if !flag(c, "noindex") {
                     out.push(crate::object_target(
                         language,
@@ -802,7 +837,10 @@ fn expand(
                         vocabulary,
                         children,
                         &mut named.clone(),
-                        &named,
+                        Around {
+                            names: &named,
+                            ..around
+                        },
                         inside,
                         diagnostics,
                     ));
@@ -826,13 +864,14 @@ fn expand(
                     vocabulary,
                     children,
                     scope,
-                    enclosing,
+                    around,
                     inside,
                     diagnostics,
                 ));
             }
             Some(Directive::Describe(construct)) => {
-                let Some(item) = described_item(language, &construct, c, scope, enclosing) else {
+                let Some(item) = described_item(language, &construct, c, scope, around.names)
+                else {
                     let problem = warning(
                         c.span,
                         format!("{}: cannot read the signature {:?}", c.name, argument(c)),
@@ -869,7 +908,7 @@ fn expand(
                     vocabulary,
                     std::mem::take(&mut c.children),
                     &mut inner,
-                    &item.path,
+                    Around::item(&item.path),
                     inside,
                     diagnostics,
                 ));
@@ -878,6 +917,10 @@ fn expand(
                     body
                 }));
                 let mut node = api_item(language, &item, children);
+                if !flag(c, "noindex") {
+                    let title = names::title(&item.path, around.item, language.separator());
+                    parts::list(&mut node, &title);
+                }
                 *node.span_mut() = c.span;
                 out.push(node);
             }
@@ -896,13 +939,14 @@ fn expand(
                     let message = format!("{}: unknown `dialect-preset` {unknown}", c.name);
                     diagnostics.push((written.clone(), warning(c.span, message)));
                 }
-                let around = written.as_ref().and_then(|w| w.preset);
-                placement.preset.0 = placement.preset.0.or(around);
+                let of_comment = written.as_ref().and_then(|w| w.preset);
+                placement.preset.0 = placement.preset.0.or(of_comment);
                 let auto = Auto {
                     // What a doc comment places ranks as its item.
                     grouped: inside.last().map_or(placement.group, |p| p.grouped),
                     placement,
                     inside: inside.iter().map(Placed::anchor_key).collect(),
+                    within: around.item.map(<[String]>::to_vec),
                     written,
                 };
                 out.push(Node::Custom(Custom {
@@ -923,7 +967,7 @@ fn expand(
                     vocabulary,
                     children,
                     scope,
-                    enclosing,
+                    around,
                     inside,
                     diagnostics,
                 );
@@ -942,6 +986,8 @@ struct Auto {
     grouped: bool,
     /// The placed items it is in the doc comments of.
     inside: Vec<AnchorKey>,
+    /// The path of the item it is in, one described by hand included.
+    within: Option<Vec<String>>,
     /// Where the innermost's doc comment is.
     written: Option<Written>,
 }

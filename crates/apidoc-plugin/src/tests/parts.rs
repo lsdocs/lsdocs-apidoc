@@ -224,3 +224,127 @@ async fn the_item_has_its_full_name() {
     assert_eq!(name("fk.pkg.Greeter.greet"), "pkg.Greeter.greet");
     assert_eq!(name("fk.other.f"), "other.f");
 }
+
+/// What the item `id` asks to be listed as.
+fn toc(doc: &Document, id: &str) -> Value {
+    custom(block(doc, id)).attrs["toc"].clone()
+}
+
+fn title(doc: &Document, id: &str) -> String {
+    toc(doc, id)["title"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn listed_items_have_a_title() {
+    let doc = page(
+        "```{fk:auto-module} pkg\n```\n\n```{fk:auto-module} pkg.sub\n```\n",
+        json!({"items": items()}),
+    )
+    .await;
+    let entry =
+        |title: &str, name: &str, kind: &str| json!({"title": title, "name": name, "kind": kind});
+    assert_eq!(toc(&doc, "fk.pkg"), entry("pkg", "pkg", "module"));
+    assert_eq!(
+        toc(&doc, "fk.pkg.Greeter"),
+        entry("Greeter", "pkg.Greeter", "class")
+    );
+    assert_eq!(
+        toc(&doc, "fk.pkg.Greeter.greet"),
+        entry("greet", "pkg.Greeter.greet", "method")
+    );
+    // In no other on the page.
+    assert_eq!(toc(&doc, "fk.pkg.sub"), entry("sub", "pkg.sub", "module"));
+}
+
+#[tokio::test]
+async fn described_items_have_a_title() {
+    // A module directive is no item its content is in.
+    let text = "`````{fk:module} pkg\n````{fk:class} a.Stack\n\
+                ```{fk:method} push()\n```\n````\n`````\n";
+    let doc = page(text, json!({"items": []})).await;
+    assert_eq!(title(&doc, "fk.pkg.a.Stack"), "Stack");
+    assert_eq!(title(&doc, "fk.pkg.a.Stack.push"), "push");
+}
+
+fn stack() -> Value {
+    let push = |class: &str| json!({"kind": "method", "path": [class, "push"]});
+    json!([
+        {"kind": "class", "path": ["Stack"], "members": [push("Stack"), push("Stack<Square>")]},
+        {"kind": "class", "path": ["Stack<Circle>"], "members": [push("Stack<Circle>")]},
+    ])
+}
+
+#[tokio::test]
+async fn a_member_of_a_specialization() {
+    let text = "```{fk:auto-class} Stack\n```\n\n```{fk:auto-class} Stack<Circle>\n```\n";
+    let doc = page(text, json!({"items": stack()})).await;
+    assert_eq!(title(&doc, "fk.Stack.push"), "push");
+    assert_eq!(title(&doc, "fk.Stack<Square>.push"), "Stack<Square>.push");
+    assert_eq!(title(&doc, "fk.Stack<Circle>.push"), "push");
+    // In a class described by hand too.
+    let text = "````{fk:class} Stack\n```{fk:auto-method} Stack<Square>.push\n```\n````\n";
+    let doc = page(text, json!({"items": stack()})).await;
+    assert_eq!(title(&doc, "fk.Stack<Square>.push"), "Stack<Square>.push");
+}
+
+/// One shown for its re-export has the name it has there, as in a summary.
+#[tokio::test]
+async fn a_reexported_item() {
+    let items = json!([{"kind": "module", "path": ["geo"], "members": [
+        {"kind": {"other": "re-export"}, "path": ["geo", "Box"], "reexport_of": ["geo", "shapes", "Square"]},
+        {"kind": "module", "path": ["geo", "shapes"], "members": [
+            {"kind": "class", "path": ["geo", "shapes", "Square"]}
+        ]}
+    ]}]);
+    let doc = page("```{fk:auto-module} geo\n```\n", json!({ "items": items })).await;
+    let expected = json!({"title": "Box", "name": "geo.shapes.Square", "kind": "class"});
+    assert_eq!(toc(&doc, "fk.geo.shapes.Square"), expected);
+}
+
+#[tokio::test]
+async fn a_second_showing_is_not_listed() {
+    // The doc comment describes one more by hand.
+    let mut items = items();
+    let docs = "Greets.\n\n```{fk:method} wave()\n```\n";
+    items[0]["members"][0]["docs"] = json!(docs);
+    let text = format!(
+        "{GREETER}\n```{{fk:auto-group}} g\n```\n\n```{{fk:function}} f()\n:noindex:\n```\n"
+    );
+    items[0]["members"][0]["groups"] = json!(["g"]);
+    let doc = page(&text, json!({ "items": items })).await;
+    let shown: Vec<(&str, bool, bool)> = doc
+        .descendants()
+        .filter_map(|n| match n {
+            Node::Custom(c) if c.kind == "api-item" => Some((
+                c.attrs["name"].as_str().unwrap(),
+                matches!(c.children[0], Node::ObjectTarget(_)),
+                c.attrs.contains_key("toc"),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("pkg.Greeter", true, true),
+            ("pkg.Greeter.wave", true, true),
+            ("pkg.Greeter.greet", true, true),
+            ("pkg.Greeter", false, false),
+            ("pkg.Greeter.wave", false, false),
+            ("pkg.Greeter.greet", false, false),
+            ("f", false, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn placed_in_a_doc_comment() {
+    let mut items = stack();
+    items[0]["docs"] = json!("Holds.\n\n```{fk:auto-method} Stack<Square>.push\n```\n");
+    let doc = page("```{fk:auto-class} Stack\n```\n", json!({ "items": items })).await;
+    assert_eq!(
+        shape(block(&doc, "fk.Stack")),
+        "item(signature body(item(signature) item(signature)))"
+    );
+    assert_eq!(title(&doc, "fk.Stack<Square>.push"), "Stack<Square>.push");
+}
