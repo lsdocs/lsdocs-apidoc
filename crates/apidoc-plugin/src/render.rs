@@ -695,7 +695,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             }
             let start = value.len();
             value.push_str(&self.language.signature(item));
-            names.extend(parts::name_at(self.language, item, start, &value));
+            names.extend(parts::names_at(self.language, item, start, &value));
             for one in self.language.signature_links(item) {
                 let [from, to] = one.at.map(|at| start + at as usize);
                 let (Some(before), Some(name)) = (value.get(rest..from), value.get(from..to))

@@ -1,7 +1,7 @@
 //! The parts of an item on a page, for the renderers: its signatures, what
 //! is below each, and the titled parts of the documentation.
 
-use lsdocs_apidoc::{Item, SignatureLink};
+use lsdocs_apidoc::Item;
 use lsdocs_plugin_sdk::doctree::{CodeBlock, Custom, Node};
 use serde_json::{Value, json};
 
@@ -43,42 +43,20 @@ pub(crate) fn signature(code: CodeBlock, names: Vec<[u32; 2]>) -> Node {
 }
 
 /// Where the own name of `item` is in `code`, in which its signature starts
-/// at `start`. `None` if it has none, or `language` finds it where there is
-/// no text.
-pub(crate) fn name_at(
+/// at `start`: what `language` says, but for where there is no text.
+pub(crate) fn names_at(
     language: &impl Language,
     item: &Item,
     start: usize,
     code: &str,
-) -> Option<[u32; 2]> {
-    let [from, to] = language.signature_name(item)?.map(|at| start + at as usize);
-    code.get(from..to).filter(|name| !name.is_empty())?;
-    Some([u32::try_from(from).ok()?, u32::try_from(to).ok()?])
-}
-
-/// Where `name`, an item's own, is in its `signature`: the first time it is
-/// there as a whole word and is none of `links`, the names of other items.
-pub(crate) fn own_name(signature: &str, name: &str, links: &[SignatureLink]) -> Option<[u32; 2]> {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    // `operator==` ends with whatever comes next.
-    let (starts, ends) = (name.starts_with(is_word), name.ends_with(is_word));
-    let is_link = |start: usize, end: usize| {
-        links.iter().any(|link| {
-            let [from, to] = link.at.map(|at| at as usize);
-            signature.get(from..to).is_some() && from < end && start < to
-        })
+) -> Vec<[u32; 2]> {
+    let range = |at: [u32; 2]| {
+        let [from, to] = at.map(|at| start + at as usize);
+        code.get(from..to).filter(|name| !name.is_empty())?;
+        Some([u32::try_from(from).ok()?, u32::try_from(to).ok()?])
     };
-    let (start, _) = signature.char_indices().find(|&(start, _)| {
-        let (before, rest) = signature.split_at(start);
-        rest.strip_prefix(name).is_some_and(|after| {
-            !(name.is_empty()
-                || starts && before.ends_with(is_word)
-                || ends && after.starts_with(is_word)
-                || is_link(start, start + name.len()))
-        })
-    })?;
-    let end = u32::try_from(start + name.len()).ok()?;
-    Some([u32::try_from(start).ok()?, end])
+    let names = language.signature_names(item);
+    names.into_iter().filter_map(range).collect()
 }
 
 /// What is below a signature: documentation, and the items in this one.
