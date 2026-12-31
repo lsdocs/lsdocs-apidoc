@@ -7,7 +7,7 @@ use lsdocs_plugin_sdk::doctree::{Node, plain_text};
 use lsdocs_plugin_sdk::testing::TestRun;
 use serde_json::{Value, json};
 
-use super::{block, build_run, links};
+use super::{block, body, build_run, links};
 
 fn function(path: &[&str], docs: &str) -> Value {
     json!({"kind": "function", "path": path, "docs": docs})
@@ -42,7 +42,7 @@ fn warnings(out: &TestRun) -> Vec<String> {
 
 /// The paragraphs, terms and code blocks shown for `anchor`.
 fn lines(out: &TestRun, anchor: &str) -> Vec<String> {
-    block(&out.documents[0].0, anchor).children()[2..]
+    body(block(&out.documents[0].0, anchor))
         .iter()
         .flat_map(Node::descendants)
         .filter_map(|n| match n {

@@ -18,6 +18,7 @@ mod pages;
 mod pages_layout;
 mod pages_templates;
 mod parentheses;
+mod parts;
 mod placed_directives;
 mod reexports;
 mod signature_links;
@@ -254,6 +255,14 @@ fn block<'a>(doc: &'a Document, id: &str) -> &'a Node {
                 && matches!(c.children.first(), Some(Node::ObjectTarget(t)) if t.id == id))
         })
         .unwrap_or_else(|| panic!("no block for {id} in {doc:#?}"))
+}
+
+/// What is below the last signature of `item`, an `api-item`.
+fn body(item: &Node) -> &[Node] {
+    match item.children().last() {
+        Some(Node::Custom(c)) if c.kind == "api-body" => &c.children,
+        _ => &[],
+    }
 }
 
 #[tokio::test]
@@ -867,7 +876,10 @@ fn declares_hooks() {
         json!([
             {"name": "custom:api-item", "override": true},
             {"name": "custom:api-scope", "override": true},
-            {"name": "custom:api-mention", "override": true}
+            {"name": "custom:api-mention", "override": true},
+            {"name": "custom:api-signature", "override": true},
+            {"name": "custom:api-body", "override": true},
+            {"name": "custom:api-field", "override": true}
         ])
     );
     // The directives and roles are the syntax the legacy declaration gave

@@ -23,8 +23,9 @@ use serde_json::json;
 
 use crate::defaults::AutoDefaults;
 use crate::images::Images;
+use crate::parts::{body, field};
 use crate::syntax::{Entries, FileSyntax, FileSyntaxes, file_key};
-use crate::{Language, Options, State, domain, names, showing, warning};
+use crate::{Language, Options, State, domain, names, parts, showing, warning};
 
 /// What an item's block has besides its own documentation.
 pub(crate) struct Block {
@@ -34,6 +35,8 @@ pub(crate) struct Block {
     pub grouped: bool,
     /// What comes before the members.
     pub summary: Vec<Node>,
+    /// The path of the item it is shown in, if any.
+    pub within: Option<Vec<String>>,
 }
 
 /// Renders items, parsing doc comments through the host.
@@ -506,9 +509,9 @@ impl<'a, L: Language> Renderer<'a, L> {
     }
 
     /// `item` for a hand-written page (`<domain>:auto`), with what `shown`
-    /// says: a block with its signature, documentation, summary and
-    /// members' blocks (no heading). It has an anchor
-    /// where links go to it.
+    /// says: a block with its signatures, each followed by its
+    /// documentation, and below the last also the summary and the members'
+    /// blocks (no heading). It has an anchor where links go to it.
     /// The doc comments come parsed, as `generate` parsed them for `page`.
     pub fn auto(
         &self,
@@ -522,6 +525,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             members,
             grouped,
             summary,
+            within,
         } = shown;
         let domain = self.language.domain();
         let key = state.anchors.0.key(domain, item);
@@ -547,13 +551,16 @@ impl<'a, L: Language> Renderer<'a, L> {
                 None,
             ));
         }
+        // What is below the last signature.
+        let mut below = Vec::new();
         for (signatures, documented) in self.layout(item) {
+            children.extend(body(std::mem::take(&mut below)));
             children.push(self.signature(&signatures, page, state));
             let Some(one) = documented else {
                 continue;
             };
             if item.overloads.is_empty() {
-                children.extend(self.documentation(one, page, parsed, &state.index.0, &written));
+                below = self.documentation(one, page, parsed, &state.index.0, &written);
                 continue;
             }
             let written = showing::Written {
@@ -561,23 +568,46 @@ impl<'a, L: Language> Renderer<'a, L> {
                 ..written.clone()
             };
             let nodes = self.documentation(one, page, parsed, &state.index.0, &written);
-            children.push(showing::overload(nodes, &written));
+            below.push(showing::overload(nodes, &written));
         }
-        children.extend(self.reexport(item, page, state));
-        children.extend(summary);
+        below.extend(self.reexport(item, page, state));
+        below.extend(summary);
         if members {
             for member in state.listing(self.preset).listed(item, domain) {
                 let shown = Block {
                     members,
                     grouped,
                     summary: Vec::new(),
+                    within: Some(item.path.clone()),
                 };
-                children.push(self.auto(member, shown, page, state, parsed));
+                below.push(self.auto(member, shown, page, state, parsed));
             }
         }
-        let mut block = api_item(domain, item, children);
+        children.extend(body(below));
+        let mut block = api_item(self.language, item, children);
+        if target {
+            parts::list(&mut block, &self.title(item, within.as_deref(), state));
+        }
         showing::mark(&mut block, target.then_some(&anchor), grouped, &written);
         block
+    }
+
+    /// What `item` is called in the table of contents, shown in the one at
+    /// `within`: if that has it by a re-export, the name it has there.
+    fn title(&self, item: &Item, within: Option<&[String]>, state: &State) -> String {
+        let is_there = |path: &[String]| path.split_last().map(|(_, parent)| parent) == within;
+        let names = match within {
+            Some(_) if !is_there(&item.path) => {
+                state.names.0.of(self.language.domain(), &item.path)
+            }
+            _ => Vec::new(),
+        };
+        let path = names.iter().find(|name| is_there(name));
+        names::title(
+            path.unwrap_or(&item.path),
+            within,
+            self.language.separator(),
+        )
     }
 
     /// A link to what a re-export that stands on its own is a name of, if
@@ -656,6 +686,7 @@ impl<'a, L: Language> Renderer<'a, L> {
     fn signature(&self, items: &[&Item], page: &str, state: &State) -> Node {
         let mut value = String::new();
         let mut children = Vec::new();
+        let mut names = Vec::new();
         // Where the text after the last link starts.
         let mut rest = 0;
         for item in items {
@@ -664,6 +695,7 @@ impl<'a, L: Language> Renderer<'a, L> {
             }
             let start = value.len();
             value.push_str(&self.language.signature(item));
+            names.extend(parts::name_at(self.language, item, start, &value));
             for one in self.language.signature_links(item) {
                 let [from, to] = one.at.map(|at| start + at as usize);
                 let (Some(before), Some(name)) = (value.get(rest..from), value.get(from..to))
@@ -686,12 +718,13 @@ impl<'a, L: Language> Renderer<'a, L> {
         if !children.is_empty() && rest < value.len() {
             children.push(text(&value[rest..]));
         }
-        Node::CodeBlock(CodeBlock {
+        let code = CodeBlock {
             language: Some(self.language.code_language().to_owned()),
             value,
             children,
             ..CodeBlock::default()
-        })
+        };
+        parts::signature(code, names)
     }
 
     /// `name`, which stands for `to` in the signature of `item`: a link if
@@ -836,35 +869,27 @@ impl<'a, L: Language> Renderer<'a, L> {
                 })],
             }));
         }
-        let fields: [(&str, &[Entry]); 4] = [
-            ("Parameters", &docs.params),
-            ("Type parameters", &docs.type_params),
-            ("Raises", &docs.raises),
-            ("Attributes", &docs.attributes),
+        let fields: [(&str, &str, &[Entry]); 7] = [
+            ("parameters", "Parameters", &docs.params),
+            ("type-parameters", "Type parameters", &docs.type_params),
+            ("returns", "Returns", docs.returns.as_slice()),
+            ("return-values", "Return values", &docs.return_values),
+            ("yields", "Yields", docs.yields.as_slice()),
+            ("raises", "Raises", &docs.raises),
+            ("attributes", "Attributes", &docs.attributes),
         ];
-        for (title, entries) in fields.iter().take(2) {
-            out.extend(shown.entry_list(title, entries));
-        }
-        for (title, entry) in [("Returns", &docs.returns), ("Yields", &docs.yields)] {
-            if let Some(entry) = entry {
-                out.extend(shown.entry_list(title, std::slice::from_ref(entry)));
-            }
-            if title == "Returns" {
-                out.extend(shown.entry_list("Return values", &docs.return_values));
-            }
-        }
-        for (title, entries) in fields.iter().skip(2) {
-            out.extend(shown.entry_list(title, entries));
+        for (name, title, entries) in fields {
+            out.extend(shown.entry_list(name, title, entries));
         }
         if !docs.examples.is_empty() {
-            out.push(field_title(if docs.examples.len() > 1 {
+            let mut examples = vec![field_title(if docs.examples.len() > 1 {
                 "Examples"
             } else {
                 "Example"
-            }));
+            })];
             for example in &docs.examples {
                 if let Some(title) = &example.title {
-                    out.push(Node::Paragraph(Paragraph {
+                    examples.push(Node::Paragraph(Paragraph {
                         span: None,
                         children: vec![Node::Emphasis(Emphasis {
                             span: None,
@@ -873,15 +898,16 @@ impl<'a, L: Language> Renderer<'a, L> {
                     }));
                 }
                 if example.code {
-                    out.push(Node::CodeBlock(CodeBlock {
+                    examples.push(Node::CodeBlock(CodeBlock {
                         language: Some(self.language.code_language().to_owned()),
                         value: written(&example.text),
                         ..CodeBlock::default()
                     }));
                 } else {
-                    out.extend(get(&example.text));
+                    examples.extend(get(&example.text));
                 }
             }
+            out.push(field("examples", examples));
         }
         // Sections of one title are one.
         let mut sections: Vec<(&String, Vec<Node>)> = Vec::new();
@@ -916,19 +942,21 @@ impl<'a, L: Language> Renderer<'a, L> {
                     children,
                 }));
             } else {
-                out.push(field_title(&written(title)));
-                out.extend(children);
+                let mut section = vec![field_title(&written(title))];
+                section.extend(children);
+                out.push(field("section", section));
             }
         }
         if !docs.see_also.is_empty() {
-            out.push(field_title("See also"));
+            let mut see_also = vec![field_title("See also")];
             let mut places = locator.locate_related(&docs);
             if self.file(item).is_none() {
                 places.fill(None);
             }
             // Names and URLs are at their places in the file, like the rest.
             let named = |node| self.for_page(item, vec![node]);
-            out.extend(self.related(&docs.see_also, &get, &places, &named));
+            see_also.extend(self.related(&docs.see_also, &get, &places, &named));
+            out.push(field("see-also", see_also));
         }
         let problems = self.resolve(&mut out, item, page, index);
         for problem in problems.into_iter().filter_map(|p| place.locate(p)) {
@@ -1438,10 +1466,11 @@ impl Shown<'_> {
         term
     }
 
-    /// A titled list of entries: their terms and descriptions.
-    fn entry_list(&self, title: &str, entries: &[Entry]) -> Vec<Node> {
+    /// The field `name`, a titled list of entries: their terms and
+    /// descriptions. `None` without entries.
+    fn entry_list(&self, name: &str, title: &str, entries: &[Entry]) -> Option<Node> {
         if entries.is_empty() {
-            return Vec::new();
+            return None;
         }
         let mut items = Vec::new();
         for entry in entries {
@@ -1454,25 +1483,25 @@ impl Shown<'_> {
                 children: (self.parsed)(&entry.text),
             }));
         }
-        vec![
-            field_title(title),
-            Node::DefinitionList(DefinitionList {
-                span: None,
-                children: items,
-            }),
-        ]
+        let list = Node::DefinitionList(DefinitionList {
+            span: None,
+            children: items,
+        });
+        Some(field(name, vec![field_title(title), list]))
     }
 }
 
 /// A custom block holding a hand-placed item.
-pub(crate) fn api_item(domain: &str, item: &Item, children: Vec<Node>) -> Node {
+pub(crate) fn api_item(language: &impl Language, item: &Item, children: Vec<Node>) -> Node {
+    let path = names::written(&item.path);
     Node::Custom(Custom {
         span: None,
         kind: "api-item".into(),
         attrs: [
             ("item_kind".to_owned(), json!(item.kind.label())),
-            ("scope".to_owned(), json!(names::written(&item.path))),
-            ("domain".to_owned(), json!(domain)),
+            ("name".to_owned(), json!(path.join(language.separator()))),
+            ("scope".to_owned(), json!(path)),
+            ("domain".to_owned(), json!(language.domain())),
         ]
         .into(),
         children,

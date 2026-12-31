@@ -156,6 +156,31 @@
 //! not document is a `pending_reference` that is `optional`: another plugin
 //! may know it, and nothing is reported if none does.
 //!
+//! An item on a page, placed or described by hand, is a `custom` node that
+//! says what its parts are, for any renderer:
+//!
+//! - `api-item`: the item. It holds its `object_target`, if links go to
+//!   this showing, then one or more `api-signature`, each followed by an
+//!   `api-body` if there is anything below it. Its attributes are `name`
+//!   (the qualified name, as the language writes it: `geo::Point`), `scope`
+//!   (the same as a list), `item_kind`, `domain` and, with an
+//!   `object_target`, `toc`.
+//! - `api-signature`: one `code_block`, of one signature or of several that
+//!   share the documentation below. `names` has the byte ranges (`[start,
+//!   end]`, the end not included) of the item's own name in the code, one
+//!   for each signature it was found in
+//!   ([`Language::signature_name`]); it is missing if there is none.
+//! - `api-body`: the documentation, and in the last one what a re-export is
+//!   of, the summary and the members, each an `api-item`.
+//! - `api-field`: a titled part of the documentation, its title first.
+//!   `name` is `parameters`, `type-parameters`, `returns`, `return-values`,
+//!   `yields`, `raises`, `attributes`, `examples`, `see-also`, or `section`
+//!   for one with a title of its own.
+//!
+//! `toc` asks for the item to be listed in the page's table of contents
+//! (by transform-toc): `title` is its name in the item it is shown in,
+//! `name` its full name and `kind` what it is.
+//!
 //! The extraction runs in the background: the first hook of a session
 //! (`pages`, `collect`, or `generate` if no page has a directive) starts
 //! [`Family::extract`] on a blocking thread, and the hooks wait for it.
@@ -224,6 +249,7 @@ mod images;
 mod items;
 mod names;
 mod pages;
+mod parts;
 mod prepare;
 pub mod reexports;
 mod render;
@@ -372,6 +398,16 @@ pub trait Language: Send + Sync + 'static {
     fn signature_links(&self, item: &Item) -> Vec<SignatureLink> {
         let signature = item.signature.as_ref();
         signature.map_or_else(Vec::new, |s| s.links.clone())
+    }
+
+    /// The bytes of the item's own name in [`Language::signature`], from
+    /// start to end, for renderers to show it as such. By default, the first
+    /// time the last part of its path is there as a whole word, and is none
+    /// of [`Language::signature_links`]. `None` if it is not there.
+    fn signature_name(&self, item: &Item) -> Option<[u32; 2]> {
+        let path = names::written(&item.path);
+        let name = path.last()?;
+        parts::own_name(&self.signature(item), name, &self.signature_links(item))
     }
 
     /// Whether a re-export ([`Item::reexport_of`]) of an extracted item is
@@ -751,6 +787,10 @@ pub(crate) fn link_target(language: &impl Language, entry: &Entry) -> LinkTarget
 /// an override: two language plugins in one project do not clash.
 const NODES: &[&str] = &["api-item", "api-scope", render::MENTION];
 
+/// The node kinds of an item's parts, which only renderers read: overrides
+/// too.
+const PARTS: &[&str] = &["api-signature", "api-body", "api-field"];
+
 /// The `collect` hook.
 struct Collect<F> {
     family: Arc<F>,
@@ -976,11 +1016,13 @@ pub fn family<F: Family>(family: F, version: &str) -> Plugin {
 }
 
 /// What the plugin defines: its domains' directives and roles
-/// (`syntax`), and the custom node kinds it inserts ([`NODES`]).
+/// (`syntax`), and the custom node kinds it inserts ([`NODES`]
+/// and [`PARTS`]).
 pub(crate) fn defines(syntax: Syntax) -> Defines {
     Defines {
         nodes: NODES
             .iter()
+            .chain(PARTS)
             .map(|kind| NodeDefinition {
                 name: format!("custom:{kind}"),
                 is_override: true,

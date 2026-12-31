@@ -6,7 +6,7 @@ use lsdocs_apidoc::placeholder;
 use lsdocs_plugin_sdk::doctree::{Node, plain_text};
 use serde_json::{Value, json};
 
-use super::{block, build, build_run, links, lint};
+use super::{block, body, build, build_run, links, lint};
 
 const PLACE: &str = "```{fk:auto-function} pkg.f\n```\n\n```{fk:auto-function} pkg.helper\n```\n";
 
@@ -31,7 +31,7 @@ async fn shown(docs: &str, style: &str) -> Vec<Node> {
     let out = build(&[("guide.md", PLACE)], options(docs, style)).await;
     let (guide, diagnostics) = &out[0];
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    block(guide, "fk.pkg.f").children()[2..].to_vec()
+    body(block(guide, "fk.pkg.f")).to_vec()
 }
 
 /// The text of each paragraph, term, description and code block.

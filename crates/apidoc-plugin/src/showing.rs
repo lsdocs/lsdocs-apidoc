@@ -14,6 +14,7 @@ use crate::domain::{self, AutoMiss};
 use crate::groups::Description;
 use crate::items::Items;
 use crate::names::Names;
+use crate::parts::{TOC, is_empty_body};
 use crate::{Language, Placement, State, Vocabulary};
 
 /// An item: its domain and path.
@@ -418,6 +419,10 @@ fn settle_in(nodes: &mut Vec<Node>, inside: bool, strip: bool, seen: &mut Seen) 
                     strip = !target.is_some_and(|anchor| seen.items.insert(anchor));
                     inside = true;
                 }
+                // Without its anchor, there is nothing to list.
+                if strip && custom.kind == "api-item" {
+                    custom.attrs.remove(TOC);
+                }
             }
             Node::Section(n) if strip => n.id = None,
             Node::Section(n) if inside => {
@@ -438,4 +443,5 @@ fn settle_in(nodes: &mut Vec<Node>, inside: bool, strip: bool, seen: &mut Seen) 
         }
     }
     unwrap(nodes, GROUP_TEXT);
+    nodes.retain(|n| !is_empty_body(n));
 }

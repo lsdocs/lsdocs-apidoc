@@ -6,7 +6,7 @@ use lsdocs_plugin_sdk::doctree::{Document, Node, plain_text};
 use lsdocs_plugin_sdk::testing::TestRun;
 use serde_json::{Value, json};
 
-use super::{build_family, build_run, find, links, lint};
+use super::{body, build_family, build_run, find, links, lint};
 
 /// `pkg` with `read` and `write` in the group `io`, and `other`.
 fn items() -> Value {
@@ -152,12 +152,8 @@ async fn in_a_doc_comment_its_file_wins() {
     options["items"][0]["docs"] = json!(group("io", ""));
     let md = "```{fk:auto-module} pkg\n```\n";
     let out = build_run(&[("a.md", md)], options).await;
-    let Node::Custom(module) = &page(&out, "a.md").children[0] else {
-        panic!()
-    };
-    let shown = outline(&module.children);
     assert_eq!(
-        shown[2..],
+        outline(body(&page(&out, "a.md").children[0])),
         ["Own", "In a.", "[pkg.read]", "[pkg.write]", "[pkg.other]"]
     );
     assert_eq!(warnings(&out), [""; 0]);
@@ -433,11 +429,8 @@ async fn members_placed_by_a_text() {
         .unwrap()
         .push(json!({"kind": "function", "path": ["pkg", "send"], "groups": ["net"]}));
     let out = build_run(&[("a.md", "```{fk:auto-module} pkg\n```\n")], options).await;
-    let Node::Custom(module) = &page(&out, "a.md").children[0] else {
-        panic!()
-    };
     assert_eq!(
-        outline(&module.children)[2..],
+        outline(body(&page(&out, "a.md").children[0])),
         [
             "First:",
             "[pkg.other]",

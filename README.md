@@ -14,6 +14,20 @@ The API documentation framework:
 The language packages are lsdocs-apidoc-python, -typescript, -rust and
 -clang.
 
+On a page, an item is a `custom` node, and so are its parts, for renderers
+to tell them apart (the documentation of `crates/apidoc-plugin/src/lib.rs`
+has them in full):
+
+| Node | What | Attributes |
+|---|---|---|
+| `api-item` | An item: its `object_target`, if links go here, its signatures and what is below each. | `name`, `scope`, `item_kind`, `domain`, and `toc` with an `object_target` |
+| `api-signature` | A `code_block` of one or more signatures. | `names`: where the item's own name is in it |
+| `api-body` | What is below a signature: documentation and members. | |
+| `api-field` | A titled part of the documentation, its title first. | `name`: `parameters`, `returns`, ... |
+
+`toc` (`title`, `name`, `kind`) asks for the item to be in the page's table
+of contents.
+
 The plugin's settings and output are described in the lsdocs
 documentation (https://lsdocs.github.io, "API documentation").
 
@@ -53,7 +67,8 @@ documentation (https://lsdocs.github.io, "API documentation").
   their directive and role definitions clash, and the collections
   `apidoc-<domain>-described`, `apidoc-<domain>-placed` and
   `apidoc-<domain>-index`, named by domain, mix both instances' entries.
-  The node kinds `custom:api-item`, `custom:api-scope` and
+  The node kinds `custom:api-item`, `custom:api-signature`,
+  `custom:api-body`, `custom:api-field`, `custom:api-scope` and
   `custom:api-mention` are shared by every language plugin, so each
   defines them as an override (the host logs which one wins at `info`).
 - Roles resolve in `apply` against the plugin's own index (scoped, then

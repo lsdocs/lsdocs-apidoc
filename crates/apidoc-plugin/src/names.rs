@@ -44,6 +44,26 @@ pub(crate) fn written(path: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// `path` as what is shown with `parent` is called: what differs of it.
+/// That is more than the last part for one named by its own form of the
+/// parent (`Stack<Square>::push`).
+pub(crate) fn name_in(path: &[String], parent: &[String], separator: &str) -> String {
+    let around = parent.split_last().map_or(parent, |(_, around)| around);
+    let rest = path
+        .strip_prefix(parent)
+        .or_else(|| path.strip_prefix(around))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(path);
+    written(rest).join(separator)
+}
+
+/// What `path` is called in a table of contents, in the item at `within`,
+/// or, in none, in its own parent.
+pub(crate) fn title(path: &[String], within: Option<&[String]>, separator: &str) -> String {
+    let parent = path.split_last().map_or(path, |(_, parent)| parent);
+    name_in(path, within.unwrap_or(parent), separator)
+}
+
 /// Sets the re-exports aside that share the path of another item, in the
 /// domains whose re-exports are names.
 pub(crate) fn set_aside<F: Family>(family: &F, items: &mut [Item]) {
