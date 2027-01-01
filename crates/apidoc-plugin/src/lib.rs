@@ -1035,6 +1035,7 @@ pub(crate) fn defines(syntax: Syntax) -> Defines {
             .map(|kind| NodeDefinition {
                 name: format!("custom:{kind}"),
                 is_override: true,
+                ..NodeDefinition::default()
             })
             .collect(),
         directives: syntax
