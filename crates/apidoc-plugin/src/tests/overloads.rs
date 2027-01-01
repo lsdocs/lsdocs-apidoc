@@ -50,7 +50,7 @@ fn warnings(out: &TestRun) -> Vec<String> {
 }
 
 /// What is shown for `anchor`: signatures and code, paragraphs, terms and
-/// the titles of admonitions.
+/// the titles (else the kinds) of admonitions.
 fn lines(out: &TestRun, anchor: &str) -> Vec<String> {
     block(&out.documents[0].0, anchor)
         .descendants()
@@ -58,7 +58,7 @@ fn lines(out: &TestRun, anchor: &str) -> Vec<String> {
             Node::Paragraph(p) => Some(plain_text(&p.children)),
             Node::DefinitionTerm(t) => Some(format!("{}:", plain_text(&t.children))),
             Node::CodeBlock(c) => Some(format!("|{}", c.value.trim_end())),
-            Node::Admonition(a) => a.title.clone().map(|t| format!("!{t}")),
+            Node::Admonition(a) => Some(format!("!{}", a.title.as_ref().unwrap_or(&a.kind))),
             _ => None,
         })
         .collect()
@@ -141,7 +141,7 @@ async fn deprecation_is_of_one_overload() {
     old["deprecated"] = json!("Use B.");
     let overloads = vec![old.clone(), overload(&["B"], "")];
     let out = run("plain", vec![overloaded("", overloads)], PLACE).await;
-    let expected = ["|f(p0: A)", "!Deprecated", "Use B.", "|f(p0: B)"];
+    let expected = ["|f(p0: A)", "!deprecated", "Use B.", "|f(p0: B)"];
     assert_eq!(lines(&out, "fk.pkg.f"), expected);
     let overloads = vec![overload(&["B"], ""), old, overload(&["C"], "C.")];
     let out = run("plain", vec![overloaded("", overloads)], PLACE).await;
@@ -150,7 +150,7 @@ async fn deprecation_is_of_one_overload() {
         [
             "|f(p0: B)",
             "|f(p0: A)",
-            "!Deprecated",
+            "!deprecated",
             "Use B.",
             "|f(p0: C)",
             "C."
