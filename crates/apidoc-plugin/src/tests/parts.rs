@@ -148,6 +148,36 @@ async fn an_item_described_by_hand() {
     assert_eq!(shape(block(&doc, "fk.h")), "item(signature)");
 }
 
+/// A title that is only the kind's name is the renderer's to give.
+#[tokio::test]
+async fn an_admonition_named_as_its_kind_has_no_title() {
+    let docs = "Does.\n\nNote:\n    Mind.\n\nNotes:\n    More.\n\nWarnings:\n    Hot.\n";
+    let item = json!({
+        "kind": "function", "path": ["pkg", "f"], "docs": docs, "deprecated": "Use g.",
+    });
+    let doc = page(
+        "```{fk:auto-function} pkg.f\n```\n",
+        json!({"items": [item], "doc_style": "google"}),
+    )
+    .await;
+    let titles: Vec<_> = doc
+        .descendants()
+        .filter_map(|n| match n {
+            Node::Admonition(a) => Some((a.kind.as_str(), a.title.as_deref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            ("deprecated", None),
+            ("note", None),
+            ("note", Some("Notes")),
+            ("warning", Some("Warnings")),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn each_titled_part_is_a_field() {
     let jsdoc = "Does.\n\n@param a A.\n@typeParam T A type.\n@returns It.\n@yields More.\n\

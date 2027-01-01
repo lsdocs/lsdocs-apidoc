@@ -852,7 +852,9 @@ impl<'a, L: Language> Renderer<'a, L> {
             out.push(Node::Admonition(Admonition {
                 span: None,
                 kind: "deprecated".into(),
-                title: Some("Deprecated".into()),
+                // The renderer's, so that a setting can change it.
+                title: None,
+                collapsible: None,
                 children: get(reason),
             }));
         }
@@ -935,10 +937,13 @@ impl<'a, L: Language> Renderer<'a, L> {
                     | "error"
                     | "todo"
             ) {
+                let singular = kind.trim_end_matches('s');
                 out.push(Node::Admonition(Admonition {
                     span: None,
-                    kind: kind.trim_end_matches('s').to_owned(),
-                    title: Some(title.clone()),
+                    kind: singular.to_owned(),
+                    // One that is only the kind's name is the renderer's.
+                    title: (singular != kind).then(|| title.clone()),
+                    collapsible: None,
                     children,
                 }));
             } else {
@@ -1124,6 +1129,11 @@ fn restore_verbatim(node: &mut Node, docs_nodes: &[RecordedNode]) {
         // The title of the heading it is for, as that is shown.
         Node::ObjectTarget(n) => {
             if let Some(title) = n.display.as_mut().filter(|t| t.contains(TOKEN)) {
+                *title = plain_text(&split_text(title, docs_nodes, &mut Vec::new()));
+            }
+        }
+        Node::Admonition(n) => {
+            if let Some(title) = n.title.as_mut().filter(|t| t.contains(TOKEN)) {
                 *title = plain_text(&split_text(title, docs_nodes, &mut Vec::new()));
             }
         }

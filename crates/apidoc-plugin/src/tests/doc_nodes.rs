@@ -175,7 +175,7 @@ async fn language_adjusts_parsed_code_blocks() {
 
 #[tokio::test]
 async fn language_adjusts_code_directives() {
-    let docs = "```{code-block} sample\n:linenos:\n\na\n```\n\n- ```{sourcecode} sample\n  b\n  ```\n\n```{code-block} sh\nc\n```\n\n```{code-block}\nd\n```\n\n```{note} sample\ne\n```\n";
+    let docs = "```{code-block} sample\n:linenos:\n\na\n```\n\n- ```{sourcecode} sample\n  b\n  ```\n\n```{code-block} sh\nc\n```\n\n```{code-block}\nd\n```\n\n```{aside} sample\ne\n```\n";
     let out = build(
         &[("guide.md", PLACE)],
         json!({"items": items_with(docs, json!([]))}),
@@ -209,7 +209,8 @@ async fn language_adjusts_code_directives() {
 async fn tokens_in_verbatim_text_are_restored() {
     let token = placeholder(0);
     let docs = format!(
-        "`{token}`\n\n```sh\n{token}\n```\n\n```{{nope}} {token}\n:option: {token}\n\n{token}\n```\n"
+        "`{token}`\n\n```sh\n{token}\n```\n\n```{{nope}} {token}\n:option: {token}\n\n{token}\n```\n\n\
+         ```{{admonition}} See {token}\nText.\n```\n"
     );
     let nodes = json!([{
         "node": {"kind": "role", "domain": "fk", "role": "func", "target": "helper"},
@@ -224,6 +225,12 @@ async fn tokens_in_verbatim_text_are_restored() {
     assert!(!shown.contains('\u{E000}'), "{shown}");
     // The span, the fence, and the directive's argument, option and content.
     assert_eq!(shown.matches("[`helper`]").count(), 5, "{shown}");
+    // An admonition's title is text: what the reference shows.
+    let title = out[0].0.descendants().find_map(|n| match n {
+        Node::Admonition(a) => a.title.as_deref(),
+        _ => None,
+    });
+    assert_eq!(title, Some("See helper"));
 }
 
 /// What the extractor says of an item is shown outside the headings of
