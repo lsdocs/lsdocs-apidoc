@@ -782,7 +782,24 @@ impl<'a, L: Language> Renderer<'a, L> {
         if item.docs_nodes.is_empty() {
             return nodes;
         }
-        let (nodes, diagnostics) = put_nodes(nodes, &item.docs_nodes);
+        let unnamed = |recorded: &RecordedNode| {
+            matches!(recorded.node, DocNode::CodeBlock { language: None, .. })
+        };
+        let mut recorded = Cow::Borrowed(&item.docs_nodes);
+        if recorded.iter().any(unnamed) {
+            for recorded in recorded.to_mut().iter_mut().filter(|r| unnamed(r)) {
+                let DocNode::CodeBlock { language, code } = &mut recorded.node else {
+                    continue;
+                };
+                let mut block = CodeBlock {
+                    value: std::mem::take(code),
+                    ..CodeBlock::default()
+                };
+                self.language.code_block(&mut block);
+                (*language, *code) = (block.language, block.value);
+            }
+        }
+        let (nodes, diagnostics) = put_nodes(nodes, &recorded);
         for d in diagnostics {
             self.push(d);
         }

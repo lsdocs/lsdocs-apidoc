@@ -371,7 +371,8 @@ pub enum DocNode {
     },
     /// A block of code.
     CodeBlock {
-        /// Its language, if known.
+        /// Its language. Without one it is code in the API's; `text` is for
+        /// what is not code.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         language: Option<String>,
         /// The code.
