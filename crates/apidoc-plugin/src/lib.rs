@@ -353,9 +353,14 @@ pub trait Language: Send + Sync + 'static {
     /// as a directive (`code-block`, `code`, `sourcecode`) is passed with
     /// the directive's argument as its language; options naming lines
     /// (`emphasize-lines`) then count those left. A block the
-    /// extractor recorded as a node ([`lsdocs_apidoc::DocNode`]) is not
-    /// passed. Does nothing by default.
-    fn code_block(&self, _block: &mut CodeBlock) {}
+    /// extractor recorded as a node ([`lsdocs_apidoc::DocNode`]) is passed
+    /// only if it has no language. By default, a block without one gets
+    /// [`Language::code_language`].
+    fn code_block(&self, block: &mut CodeBlock) {
+        block
+            .language
+            .get_or_insert_with(|| self.code_language().to_owned());
+    }
 
     /// The setting listing what to extract (`paths`, `crates`): its table
     /// entries may set `doc_format` and `doc_style` for the files under

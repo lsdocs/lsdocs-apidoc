@@ -6,7 +6,8 @@ use lsdocs_apidoc::placeholder;
 use lsdocs_plugin_sdk::doctree::{Node, plain_text};
 use serde_json::{Value, json};
 
-use super::{block, body, build, build_run, links, lint};
+use super::{Extracted, Fake, Language, Path, Run, Vocabulary};
+use super::{block, body, build, build_run, build_with, links, lint};
 
 /// The module `pkg` with `helper` and `f`, whose doc comment is `docs`
 /// with `nodes` at its tokens.
@@ -171,6 +172,72 @@ async fn language_adjusts_parsed_code_blocks() {
         .collect();
     // The signature's, the parsed ones', and the recorded one's.
     assert_eq!(languages, ["text", "fake", "fake", "sh", "sample"]);
+}
+
+/// [`Fake`], as a language that does not say what its code blocks are.
+#[derive(Clone, Copy)]
+struct Plain;
+
+impl Language for Plain {
+    fn domain(&self) -> &str {
+        Fake.domain()
+    }
+    fn name(&self) -> &str {
+        Fake.name()
+    }
+    fn code_language(&self) -> &str {
+        "plain"
+    }
+    fn vocabulary(&self) -> Vocabulary {
+        Fake.vocabulary()
+    }
+    fn extract(&self, options: &Value, root: &Path, run: &Run) -> Result<Extracted, String> {
+        Fake.extract(options, root, run)
+    }
+}
+
+/// A block that names no language is the API's, however it is written.
+#[tokio::test]
+async fn code_blocks_are_the_languages_by_default() {
+    let markdown = format!(
+        "```\na\n```\n\n```sh\nb\n```\n\n- One:\n\n  ```text\n  c\n  ```\n\n\
+         ```{{code-block}}\nd\n```\n\n{}\n\n    f\n",
+        placeholder(0)
+    );
+    let rst = "One::\n\n  a\n\n.. code-block:: sh\n\n   b\n\n.. code::\n\n   c\n\n>>> d\n";
+    let recorded = json!([{"node": {"kind": "code-block", "code": "e"}, "original": "e"}]);
+    for (format, docs, recorded, expected) in [
+        (
+            "md",
+            markdown.as_str(),
+            recorded,
+            ["plain a", "sh b", "text c", "plain d", "plain e", "plain f"].as_slice(),
+        ),
+        (
+            "rst",
+            rst,
+            json!([]),
+            &["plain a", "sh b", "plain c", "pycon >>> d"],
+        ),
+    ] {
+        let options = json!({"items": items_with(docs, recorded), "doc_format": format});
+        let run = build_with(Plain, &[("guide.md", PLACE)], options).await;
+        let f = block(&run.documents[0].0, "fk.pkg.f");
+        let blocks: Vec<String> = f
+            .descendants()
+            .filter_map(|n| match n {
+                Node::CodeBlock(c) => Some((&c.language, &c.value)),
+                Node::Directive(d) => Some((&d.argument, d.content.as_ref()?)),
+                _ => None,
+            })
+            .map(|(language, code)| {
+                let language = language.as_deref().unwrap_or("-");
+                format!("{language} {}", code.trim_end())
+            })
+            .collect();
+        // The signature goes first.
+        assert_eq!(blocks[1..], *expected, "{format}");
+    }
 }
 
 #[tokio::test]
